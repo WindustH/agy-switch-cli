@@ -208,6 +208,8 @@ impl StaticCliAllowlist {
             "yesterday",
             "all",
             "auto",
+            "cli",
+            "app",
             "dual",
             "file",
             "keyring",

@@ -3,9 +3,11 @@ use crate::domain::token::{
     extract_email_hint_from_jwt, sanitize_email_hint, token_digest, TokenRecord,
 };
 use crate::error::{format_safe_json_error, CliError, CliResult};
-use crate::paths::hex_encode;
+use crate::paths::{hex_encode, SlotKind};
 use crate::session::backend::SlotInspectState;
 use crate::store::repository::StoreSnapshot;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use rand::RngCore;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -85,6 +87,115 @@ pub fn serialize_session_payload(token: &TokenRecord) -> CliResult<String> {
 /// `switch` or `run`.
 pub fn serialize_session_payload_for_account(account: &AccountRecord) -> CliResult<String> {
     serialize_session_payload_with_meta(&account.token, None, Some(account.email.as_str()))
+}
+
+/// Generate a 43-character unpadded Base64URL `writer_id` from 32 cryptographically random bytes
+/// matching Antigravity App 2.x `~/.gemini/jetski-standalone-oauth-token`.
+pub fn generate_app_writer_id() -> String {
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// Serialize the active slot payload for the requested `SlotKind`:
+/// - `SlotKind::Cli`: identical to `serialize_session_payload_for_account` (`antigravity-oauth-token`);
+/// - `SlotKind::App`: Antigravity App 2.x standalone/WSL2 format (`jetski-standalone-oauth-token`)
+///   with `token.expires_in`, `auth_method`, `id_token_email`, and a fresh 43-char random `writer_id`.
+pub fn serialize_session_payload_for_slot(
+    account: &AccountRecord,
+    slot_kind: SlotKind,
+    now_unix: i64,
+) -> CliResult<String> {
+    match slot_kind {
+        SlotKind::Cli => serialize_session_payload_for_account(account),
+        SlotKind::App => serialize_app_session_payload(
+            &account.token,
+            None,
+            Some(account.email.as_str()),
+            now_unix,
+        ),
+    }
+}
+
+/// Strict serializer for Antigravity App 2.x `~/.gemini/jetski-standalone-oauth-token`.
+pub fn serialize_app_session_payload(
+    token: &TokenRecord,
+    auth_method: Option<&str>,
+    id_token_email: Option<&str>,
+    now_unix: i64,
+) -> CliResult<String> {
+    let access_token = validate_optional_session_secret_field(
+        Some(token.access_token.as_str()),
+        "access_token",
+        "Session token payload",
+    )
+    .map_err(CliError::data)?
+    .unwrap_or("");
+    let refresh_token = validate_required_session_secret_field(
+        &token.refresh_token,
+        "refresh_token",
+        "Session token payload",
+    )
+    .map_err(CliError::data)?;
+    let _ = validate_optional_session_secret_field(
+        token.id_token.as_deref(),
+        "id_token",
+        "Session token payload",
+    )
+    .map_err(CliError::data)?;
+    if token.expiry_timestamp <= 0 {
+        return Err(CliError::data(format!(
+            "Invalid token expiry_timestamp ({}): must be positive Unix seconds.",
+            token.expiry_timestamp
+        )));
+    }
+    let expiry_rfc3339 = crate::domain::clock::format_unix_rfc3339_micros_utc(
+        token.expiry_timestamp,
+    )
+    .ok_or_else(|| {
+        CliError::data(format!(
+            "Out-of-range token expiry_timestamp ({}).",
+            token.expiry_timestamp
+        ))
+    })?;
+    let expires_in = token.expiry_timestamp.saturating_sub(now_unix).max(0);
+
+    #[derive(Serialize)]
+    struct AppTokenDetails<'a> {
+        access_token: &'a str,
+        token_type: &'a str,
+        refresh_token: &'a str,
+        expiry: String,
+        expires_in: i64,
+    }
+
+    #[derive(Serialize)]
+    struct AppPayload<'a> {
+        token: AppTokenDetails<'a>,
+        auth_method: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id_token_email: Option<&'a str>,
+        writer_id: String,
+    }
+
+    let effective_auth_method = auth_method
+        .and_then(|s| sanitize_bounded_meta_field(s, MAX_AUTH_METHOD_BYTES))
+        .unwrap_or_else(|| "consumer".to_string());
+    let effective_email = id_token_email.and_then(sanitize_email_hint);
+
+    serde_json::to_string(&AppPayload {
+        token: AppTokenDetails {
+            access_token,
+            token_type: "Bearer",
+            refresh_token,
+            expiry: expiry_rfc3339,
+            expires_in,
+        },
+        auth_method: &effective_auth_method,
+        id_token_email: effective_email.as_deref(),
+        writer_id: generate_app_writer_id(),
+    })
+    .map_err(|_| CliError::data("Failed to serialize session credential payload."))
 }
 
 /// Strict serializer for `antigravity-oauth-token` payloads with optional metadata (`auth_method`
@@ -777,5 +888,60 @@ mod tests {
         .unwrap();
         let parsed_over = parse_session_payload_bytes(&overlong_meta_json).unwrap();
         assert_eq!(parsed_over.email_hint, None);
+    }
+
+    #[test]
+    fn app_slot_payload_serializes_expires_in_and_random_43char_writer_id_and_round_trips() {
+        let now = 1_800_000_000i64;
+        let acc = AccountRecord::new(
+            "acc-0001".into(),
+            "alice@example.com".into(),
+            sample_token(now + 3599),
+            now,
+        );
+
+        // Cli slot preserves exact v1.3.0 schema (no expires_in / writer_id)
+        let cli_raw = serialize_session_payload_for_slot(&acc, SlotKind::Cli, now).unwrap();
+        let cli_val: serde_json::Value = serde_json::from_str(&cli_raw).unwrap();
+        assert!(cli_val["token"].get("expires_in").is_none());
+        assert!(cli_val.get("writer_id").is_none());
+
+        // App slot serializes exact jetski-standalone-oauth-token schema with random 43-char Base64URL writer_id
+        let app_raw_1 = serialize_session_payload_for_slot(&acc, SlotKind::App, now).unwrap();
+        let app_raw_2 = serialize_session_payload_for_slot(&acc, SlotKind::App, now).unwrap();
+        let v1: serde_json::Value = serde_json::from_str(&app_raw_1).unwrap();
+        let v2: serde_json::Value = serde_json::from_str(&app_raw_2).unwrap();
+        assert_eq!(v1["token"]["access_token"], "fixture-access");
+        assert_eq!(v1["token"]["token_type"], "Bearer");
+        assert_eq!(v1["token"]["refresh_token"], "fixture-refresh");
+        assert_eq!(v1["token"]["expires_in"], 3599);
+        assert_eq!(v1["auth_method"], "consumer");
+        assert_eq!(v1["id_token_email"], "alice@example.com");
+        assert!(v1.get("id_token").is_none());
+
+        let w1 = v1["writer_id"].as_str().unwrap();
+        let w2 = v2["writer_id"].as_str().unwrap();
+        assert_eq!(w1.len(), 43);
+        assert_eq!(w2.len(), 43);
+        assert_ne!(w1, w2);
+        assert!(w1
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')));
+
+        // Round-trip parsing via existing extractors
+        let parsed = parse_session_payload_bytes(app_raw_1.as_bytes()).unwrap();
+        assert_eq!(parsed.email_hint.as_deref(), Some("alice@example.com"));
+        assert_eq!(parsed.refresh_token_digest, token_digest("fixture-refresh"));
+        let extracted = extract_session_token_from_bytes(app_raw_1.as_bytes(), "app slot").unwrap();
+        assert_eq!(extracted.email_hint.as_deref(), Some("alice@example.com"));
+        assert_eq!(extracted.expiry_unix, Some(now + 3599));
+
+        // Expired / transfer-bundle epoch-1 token clamps `expires_in` to 0
+        let mut exp_acc = acc;
+        exp_acc.token.access_token = String::new();
+        exp_acc.token.expiry_timestamp = 1;
+        let exp_raw = serialize_session_payload_for_slot(&exp_acc, SlotKind::App, now).unwrap();
+        let exp_val: serde_json::Value = serde_json::from_str(&exp_raw).unwrap();
+        assert_eq!(exp_val["token"]["expires_in"], 0);
     }
 }

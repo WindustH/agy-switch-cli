@@ -2341,6 +2341,14 @@ pub fn read_headless_config_readonly(
             )));
         }
     }
+    if let Some(ref raw_slot) = cfg.slot {
+        if !matches!(raw_slot.as_str(), "auto" | "cli" | "app") {
+            return Err(CliError::data(format!(
+                "Unsupported `slot` setting in '{}'. Supported values: `auto`, `cli`, `app`.",
+                path.display()
+            )));
+        }
+    }
     let mut warnings = Vec::new();
     let mode = meta.permissions().mode() & 0o777;
     let has_sensitive_cfg = !cfg.oauth.clients.is_empty()

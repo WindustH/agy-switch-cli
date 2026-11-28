@@ -1,9 +1,11 @@
+use crate::paths::normalize_components;
 use crate::store::fs_atomic::ensure_private_dir;
 use regex::Regex;
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -233,19 +235,54 @@ pub async fn probe_local_agy_version_isolated() -> Result<(PathBuf, String), Str
     }
 }
 
-pub fn resolve_agy_executable() -> Option<PathBuf> {
-    if let Some(explicit) = std::env::var_os("AGY_SWITCH_CLI_AGY_BIN").filter(|v| !v.is_empty()) {
-        let p = PathBuf::from(explicit);
-        return p.is_file().then_some(p);
+/// Pure read-only detection of a Windows Subsystem for Linux (WSL2) environment.
+pub fn is_wsl_environment() -> bool {
+    if std::env::var_os("WSL_DISTRO_NAME").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("WSL_INTEROP").is_some_and(|v| !v.is_empty())
+    {
+        return true;
     }
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
+    fs::read_to_string("/proc/sys/kernel/osrelease")
+        .ok()
+        .is_some_and(|s| s.to_ascii_lowercase().contains("microsoft"))
+}
+
+/// Returns `true` for Windows DrvFs mount paths under WSL (`/mnt/<drive>` or `/mnt/<drive>/...`
+/// where `<drive>` is a single ASCII letter such as `c`, `d`, `C`).
+pub(crate) fn is_wsl_drvfs_path(path: &Path) -> bool {
+    let norm = normalize_components(path);
+    let mut comps = norm.components();
+    matches!(comps.next(), Some(Component::RootDir))
+        && matches!(comps.next(), Some(Component::Normal(mnt)) if mnt == OsStr::new("mnt"))
+        && matches!(comps.next(), Some(Component::Normal(drive)) if {
+            let s = drive.to_string_lossy();
+            s.len() == 1 && s.as_bytes()[0].is_ascii_alphabetic()
+        })
+}
+
+pub(crate) fn resolve_agy_executable_in_path(
+    path_var: &OsStr,
+    skip_wsl_drvfs: bool,
+) -> Option<PathBuf> {
+    for dir in std::env::split_paths(path_var) {
+        if skip_wsl_drvfs && is_wsl_drvfs_path(&dir) {
+            continue;
+        }
         let candidate = dir.join("agy");
         if candidate.is_file() {
             return Some(candidate);
         }
     }
     None
+}
+
+pub fn resolve_agy_executable() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("AGY_SWITCH_CLI_AGY_BIN").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(explicit);
+        return p.is_file().then_some(p);
+    }
+    let path_var = std::env::var_os("PATH")?;
+    resolve_agy_executable_in_path(&path_var, is_wsl_environment())
 }
 
 pub const ANTIGRAVITY_APP_DIR_ENV: &str = "AGY_SWITCH_CLI_ANTIGRAVITY_APP_DIR";
@@ -422,7 +459,47 @@ fn display_path_for_install_dir(dir: &Path) -> PathBuf {
     }
 }
 
-/// Purely read-only, zero-subprocess detection of an installed Linux desktop Antigravity App.
+fn parse_semver_key(ver: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = ver.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// Pure read-only detection of a WSL2/remote Antigravity App backend under
+/// `$HOME/.antigravity-server/bin/<semver>/language_server`.
+pub(crate) fn probe_antigravity_server_dir(home_dir: &Path) -> Option<(PathBuf, String)> {
+    let bin_root = home_dir.join(".antigravity-server").join("bin");
+    let entries = fs::read_dir(&bin_root).ok()?;
+    let mut best: Option<((u64, u64, u64), PathBuf, String)> = None;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let Some(ver_name) = dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(ver) = parse_semver_triplet(ver_name) else {
+            continue;
+        };
+        let Some(key) = parse_semver_key(&ver) else {
+            continue;
+        };
+        let ls_bin = dir.join("language_server");
+        if !ls_bin.is_file() {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(best_key, _, _)| key > *best_key) {
+            best = Some((key, ls_bin, ver));
+        }
+    }
+    best.map(|(_, path, ver)| (path, ver))
+}
+
+/// Purely read-only, zero-subprocess detection of an installed Linux desktop Antigravity App
+/// (or WSL2 `~/.antigravity-server/bin/<ver>/language_server` backend).
 /// Never spawns Electron/GUI binaries and never fails `status` if the desktop app is absent.
 pub fn probe_local_antigravity_app_for_status() -> LocalAntigravityAppProbeOutcome {
     if let Some(explicit_dir) = std::env::var_os(ANTIGRAVITY_APP_DIR_ENV).filter(|v| !v.is_empty())
@@ -438,7 +515,11 @@ pub fn probe_local_antigravity_app_for_status() -> LocalAntigravityAppProbeOutco
     }
 
     if let Some(path_var) = std::env::var_os("PATH") {
+        let skip_drvfs = is_wsl_environment();
         for dir in std::env::split_paths(&path_var) {
+            if skip_drvfs && is_wsl_drvfs_path(&dir) {
+                continue;
+            }
             let candidate = dir.join("antigravity");
             if !candidate.is_file() {
                 continue;
@@ -477,6 +558,16 @@ pub fn probe_local_antigravity_app_for_status() -> LocalAntigravityAppProbeOutco
                 path: display_path_for_install_dir(dir),
                 version,
             };
+        }
+    }
+
+    if let Some(home) = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir)
+    {
+        if let Some((path, version)) = probe_antigravity_server_dir(&home) {
+            return LocalAntigravityAppProbeOutcome::Detected { path, version };
         }
     }
 
@@ -566,5 +657,57 @@ mod tests {
         fs::create_dir_all(bad_dir.join("resources")).unwrap();
         fs::write(bad_dir.join("resources/app.asar"), b"\x04\x00\x00\x00\xff").unwrap();
         assert_eq!(probe_antigravity_app_install_dir(&bad_dir), None);
+    }
+
+    #[test]
+    fn wsl_drvfs_path_filter_skips_windows_mounts_and_probes_antigravity_server_versions() {
+        assert!(is_wsl_drvfs_path(Path::new("/mnt/c")));
+        assert!(is_wsl_drvfs_path(Path::new("/mnt/c/Users/alice/bin")));
+        assert!(is_wsl_drvfs_path(Path::new("/mnt/D/Apps/Antigravity/bin")));
+        assert!(is_wsl_drvfs_path(Path::new("/mnt/c/../d/bin")));
+        assert!(!is_wsl_drvfs_path(Path::new("/mnt/data/bin")));
+        assert!(!is_wsl_drvfs_path(Path::new("/usr/local/bin")));
+        assert!(!is_wsl_drvfs_path(Path::new("/home/alice/.local/bin")));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_linux_bin = tmp.path().join("linux_bin");
+        fs::create_dir_all(&fake_linux_bin).unwrap();
+        let linux_agy = fake_linux_bin.join("agy");
+        fs::write(&linux_agy, b"#!/bin/sh\necho 1.5.17\n").unwrap();
+
+        let path_val = std::env::join_paths([
+            PathBuf::from("/mnt/c/Users/alice/AppData/Local/Antigravity/bin"),
+            fake_linux_bin.clone(),
+        ])
+        .unwrap();
+        assert_eq!(
+            resolve_agy_executable_in_path(&path_val, true),
+            Some(linux_agy)
+        );
+        let only_drvfs = std::env::join_paths([PathBuf::from("/mnt/c/Windows/System32")]).unwrap();
+        assert_eq!(resolve_agy_executable_in_path(&only_drvfs, true), None);
+
+        // Antigravity WSL server probe selects highest semver directory containing `language_server`
+        let home = tmp.path().join("wsl_home");
+        fs::create_dir_all(home.join(".antigravity-server/bin/2.33.0")).unwrap();
+        fs::write(
+            home.join(".antigravity-server/bin/2.33.0/language_server"),
+            b"bin",
+        )
+        .unwrap();
+        fs::create_dir_all(home.join(".antigravity-server/bin/2.36.0")).unwrap();
+        fs::write(
+            home.join(".antigravity-server/bin/2.36.0/language_server"),
+            b"bin",
+        )
+        .unwrap();
+        // Version directory without `language_server` is ignored
+        fs::create_dir_all(home.join(".antigravity-server/bin/9.9.9")).unwrap();
+        let (detected_path, detected_ver) = probe_antigravity_server_dir(&home).unwrap();
+        assert_eq!(detected_ver, "2.36.0");
+        assert_eq!(
+            detected_path,
+            home.join(".antigravity-server/bin/2.36.0/language_server")
+        );
     }
 }

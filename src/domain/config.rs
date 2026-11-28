@@ -18,6 +18,9 @@ pub struct HeadlessConfig {
     /// Optional credential backend preference (`auto`, `dual`, `file`, or `keyring`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
+    /// Optional credential slot preference (`auto`, `cli`, or `app`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<String>,
     #[serde(default)]
     pub network: NetworkConfig,
     #[serde(default)]
@@ -29,6 +32,7 @@ impl Default for HeadlessConfig {
         Self {
             schema_version: STORE_SCHEMA_VERSION,
             backend: None,
+            slot: None,
             network: NetworkConfig::default(),
             oauth: OAuthFileConfig::default(),
         }
@@ -45,12 +49,23 @@ fn sanitize_backend_for_debug(raw: &str) -> &'static str {
     }
 }
 
+fn sanitize_slot_for_debug(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => "auto",
+        "cli" => "cli",
+        "app" => "app",
+        _ => "[INVALID_SLOT]",
+    }
+}
+
 impl fmt::Debug for HeadlessConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let safe_backend = self.backend.as_deref().map(sanitize_backend_for_debug);
+        let safe_slot = self.slot.as_deref().map(sanitize_slot_for_debug);
         f.debug_struct("HeadlessConfig")
             .field("schema_version", &self.schema_version)
             .field("backend", &safe_backend)
+            .field("slot", &safe_slot)
             .field("network", &self.network)
             .field("oauth", &self.oauth)
             .finish()
@@ -156,6 +171,7 @@ mod tests {
         let cfg = HeadlessConfig {
             schema_version: 1,
             backend: Some("auto".into()),
+            slot: Some("auto".into()),
             network: NetworkConfig {
                 proxy_url: Some("socks5h://proxyuser:PROXY_PASS_SECRET@127.0.0.1:1080".into()),
                 no_proxy: Some("internal.corp".into()),

@@ -576,12 +576,12 @@ async fn quota_and_quota_all_evaluate_all_pools_without_policy_and_render_four_s
         "Expected Model groups header: {txt_groups}"
     );
     assert!(
-        txt_groups.contains("  Gemini Models         : Gemini 4 Hydrogen, Gemini 3.8 Flash"),
-        "Expected aligned Gemini Models line: {txt_groups}"
+        txt_groups.contains("  Gemini         : · Gemini 4 Hydrogen  · Gemini 3.8 Flash"),
+        "Expected aligned Gemini 6B line: {txt_groups}"
     );
     assert!(
-        txt_groups.contains("  Claude and GPT models : Claude Sonnet 4.6, GPT-OSS 120B"),
-        "Expected aligned Claude and GPT models line: {txt_groups}"
+        txt_groups.contains("  Claude/GPT     : · Claude Sonnet 4.6  · GPT-OSS 120B"),
+        "Expected aligned Claude/GPT 6B line: {txt_groups}"
     );
     assert!(!txt_groups.contains("Models within this group:"));
     assert!(!txt_groups.contains("MODELS WITHIN THIS GROUP:"));

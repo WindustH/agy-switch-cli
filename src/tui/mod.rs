@@ -1,8 +1,10 @@
 use crate::cli::dto::{
-    extract_quota_group_descriptions, extract_supported_models, format_bar_and_pct, format_pct,
-    format_relative_age, format_reset_local, format_runtime_state_human,
-    format_session_identity_human, format_unix_local_minute, format_window_label, terminal_text,
-    AccountViewDto,
+    extract_display_quota_groups, extract_supported_models, format_bar_and_pct,
+    format_bar_and_pct_with_blocks, format_compact_reset_duration,
+    format_model_groups_bullet_lines, format_pct, format_relative_age, format_reset_parts,
+    format_runtime_state_human, format_session_identity_human, format_unix_local_minute,
+    format_window_label, group_supported_models_by_family, terminal_text, AccountViewDto,
+    DisplayQuotaGroup,
 };
 use crate::domain::account::DisableReasonCode;
 use crate::domain::quota::{
@@ -683,7 +685,7 @@ pub async fn run_interactive_tui(
                     session_id: &session_id,
                     rotated_active_id: rotated_active_id.as_deref(),
                     runtime_st: &runtime_st,
-                    backend_tag: backend.name(),
+                    backend_tag: tui_session_backend_tag(repo, backend),
                     marked_ids: &marked_ids,
                     detail_view,
                     detail_scroll: &mut detail_scroll,
@@ -1341,7 +1343,7 @@ fn run_single_switch_in_tui(
         session_id,
         rotated_active_id,
         runtime_st,
-        backend_tag: backend.name(),
+        backend_tag: tui_session_backend_tag(repo, backend),
         marked_ids,
         detail_view,
         detail_scroll,
@@ -1377,6 +1379,17 @@ fn run_single_switch_in_tui(
     }
 }
 
+fn tui_session_backend_tag(
+    repo: &StoreRepository,
+    backend: &dyn CredentialBackend,
+) -> &'static str {
+    if repo.paths().slot_kind.is_app() {
+        "app"
+    } else {
+        backend.name()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_single_refresh_in_tui(
     repo: &StoreRepository,
@@ -1398,6 +1411,14 @@ async fn run_single_refresh_in_tui(
     sigint: &mut Option<tokio::signal::unix::Signal>,
     sighup: &mut Option<tokio::signal::unix::Signal>,
 ) -> bool {
+    if repo.paths().slot_kind.is_app() {
+        transient_status.set_info(
+            "Quota refresh requires --slot cli (official agy /usage reads cli slot).".into(),
+            Instant::now(),
+        );
+        return false;
+    }
+    let session_tag = tui_session_backend_tag(repo, backend);
     let refreshing_msg = format!(
         "Refreshing active quota for {} via official agy...",
         terminal_text(&target.email)
@@ -1407,7 +1428,7 @@ async fn run_single_refresh_in_tui(
         session_id,
         rotated_active_id,
         runtime_st,
-        backend_tag: backend.name(),
+        backend_tag: session_tag,
         marked_ids,
         detail_view,
         detail_scroll,
@@ -1466,7 +1487,7 @@ async fn run_single_refresh_in_tui(
                         session_id,
                         rotated_active_id,
                         runtime_st,
-                        backend_tag: backend.name(),
+                        backend_tag: tui_session_backend_tag(repo, backend),
                         marked_ids,
                         detail_view,
                         detail_scroll,
@@ -1928,16 +1949,23 @@ fn format_compact_age(updated_unix: i64, now_unix: i64) -> String {
     }
 }
 
-fn format_compact_reset_duration(reset_unix: i64, now_unix: i64) -> String {
-    let rem = reset_unix.saturating_sub(now_unix);
-    if rem <= 0 {
-        "expired".into()
-    } else if rem >= 86_400 {
-        format!("{}d{:02}h", rem / 86_400, (rem % 86_400) / 3600)
-    } else if rem >= 3600 {
-        format!("{}h{:02}m", rem / 3600, (rem % 3600) / 60)
+fn format_ultra_compact_age(updated_unix: i64, now_unix: i64) -> String {
+    if updated_unix <= 0 {
+        return "?".into();
+    }
+    let diff = now_unix.saturating_sub(updated_unix);
+    if diff < -30 {
+        "fut".into()
+    } else if diff <= 2 {
+        "now".into()
+    } else if diff < 60 {
+        format!("{diff}s")
+    } else if diff < 3600 {
+        format!("{}m", diff / 60)
+    } else if diff < 86_400 {
+        format!("{}h", diff / 3600)
     } else {
-        format!("{}m", (rem / 60).max(1))
+        format!("{}d", diff / 86_400)
     }
 }
 
@@ -2028,10 +2056,206 @@ fn format_last_used_cell(
     "never".into()
 }
 
+struct PoolHeaderBuckets {
+    name: &'static str,
+    short_tag: &'static str,
+    short_5h: Option<(i32, String)>,
+    weekly: Option<(i32, String)>,
+}
+
 struct ActiveQuotaHeader {
     label: String,
+    short_label: String,
     expanded_lines: Vec<String>,
     compact_summary: String,
+    pools: Vec<PoolHeaderBuckets>,
+}
+
+impl ActiveQuotaHeader {
+    /// Width-aware expanded Quota header renderer (4 tiers):
+    /// 1. Full wide (`cols` fits standard `Quota (3h ago) : Gemini      5h ... · Weekly ...`);
+    /// 2. Compact 2-row inline (`Quota (3h) : Gemini     5h ... · Wk ...`, <= 62 cols even with `(expired)`);
+    /// 3. Standalone `Quota (...):` header + indented full (`<= 50` cols) or short `Gem`/`3P` (`<= 43` cols) pool rows;
+    /// 4. Ultra-narrow split `5h` / `Wk` onto separate lines so neither countdown is ever truncated.
+    fn render_expanded_lines(&self, label_w: usize, cols: usize) -> Vec<String> {
+        if self.pools.is_empty() {
+            let indent = " ".repeat(label_w + 3);
+            return self
+                .expanded_lines
+                .iter()
+                .enumerate()
+                .map(|(idx, qline)| {
+                    if idx == 0 {
+                        truncate_to_cols(&format!("{:<label_w$} : {qline}", self.label), cols)
+                    } else {
+                        truncate_to_cols(&format!("{indent}{qline}"), cols)
+                    }
+                })
+                .collect();
+        }
+
+        // Tier 1: full wide layout aligned with `Session` / `Runtime` colons
+        let indent_wide = " ".repeat(label_w + 3);
+        let tier1: Vec<String> = self
+            .expanded_lines
+            .iter()
+            .enumerate()
+            .map(|(idx, qline)| {
+                if idx == 0 {
+                    format!("{:<label_w$} : {qline}", self.label)
+                } else {
+                    format!("{indent_wide}{qline}")
+                }
+            })
+            .collect();
+        if tier1.iter().all(|l| display_width(l) <= cols) {
+            return tier1;
+        }
+
+        let max_5h_rst_w = self
+            .pools
+            .iter()
+            .filter_map(|p| {
+                p.short_5h
+                    .as_ref()
+                    .map(|(_, rst)| display_width(&format!("({rst})")))
+            })
+            .max()
+            .unwrap_or(0);
+        let max_wk_rst_w = self
+            .pools
+            .iter()
+            .filter_map(|p| {
+                p.weekly
+                    .as_ref()
+                    .map(|(_, rst)| display_width(&format!("({rst})")))
+            })
+            .max()
+            .unwrap_or(0);
+
+        let format_compact_pool_line = |pool_label: &str, pool_w: usize, p: &PoolHeaderBuckets| {
+            let padded_pool = format!("{pool_label:<pool_w$}");
+            match (&p.short_5h, &p.weekly) {
+                (Some((p5, r5)), Some((pw, rw))) => {
+                    let r5_tag = format!("({r5})");
+                    let r5_pad = max_5h_rst_w.saturating_sub(display_width(&r5_tag));
+                    let rw_tag = format!("({rw})");
+                    let rw_pad = max_wk_rst_w.saturating_sub(display_width(&rw_tag));
+                    format!(
+                        "{padded_pool} 5h {} {}{r5_tag} · Wk {} {}{rw_tag}",
+                        format_pct_padded(Some(*p5)),
+                        " ".repeat(r5_pad),
+                        format_pct_padded(Some(*pw)),
+                        " ".repeat(rw_pad),
+                    )
+                }
+                (None, Some((pw, rw))) => {
+                    let rw_tag = format!("({rw})");
+                    let rw_pad = max_wk_rst_w.saturating_sub(display_width(&rw_tag));
+                    format!(
+                        "{padded_pool} Wk {} {}{rw_tag}",
+                        format_pct_padded(Some(*pw)),
+                        " ".repeat(rw_pad),
+                    )
+                }
+                (Some((p5, r5)), None) => {
+                    let r5_tag = format!("({r5})");
+                    let r5_pad = max_5h_rst_w.saturating_sub(display_width(&r5_tag));
+                    format!(
+                        "{padded_pool} 5h {} {}{r5_tag}",
+                        format_pct_padded(Some(*p5)),
+                        " ".repeat(r5_pad),
+                    )
+                }
+                (None, None) => String::new(),
+            }
+        };
+
+        // Tier 2: compact inline 2-row header (`Quota (3h) : Gemini     5h ... · Wk ...`)
+        let short_pfx = format!("{} : ", self.short_label);
+        let short_indent = " ".repeat(display_width(&short_pfx));
+        let tier2: Vec<String> = self
+            .pools
+            .iter()
+            .enumerate()
+            .map(|(idx, p)| {
+                let body = format_compact_pool_line(p.name, 10, p);
+                if idx == 0 {
+                    format!("{short_pfx}{body}")
+                } else {
+                    format!("{short_indent}{body}")
+                }
+            })
+            .collect();
+        if tier2.iter().all(|l| display_width(l) <= cols) {
+            return tier2;
+        }
+
+        // Tier 3A: standalone `Quota (...):` header + indented full pool names (<= 50 cols)
+        let hdr_line = truncate_to_cols(&format!("{}:", self.label), cols);
+        let mut tier3a = Vec::with_capacity(self.pools.len() + 1);
+        tier3a.push(hdr_line.clone());
+        for p in &self.pools {
+            tier3a.push(format!("  {}", format_compact_pool_line(p.name, 10, p)));
+        }
+        if tier3a.iter().all(|l| display_width(l) <= cols) {
+            return tier3a;
+        }
+
+        // Tier 3B: standalone `Quota (...):` header + short pool tags `Gem`/`3P` (<= 43 / 41 cols)
+        for ind in ["  ", ""] {
+            let mut tier3b = Vec::with_capacity(self.pools.len() + 1);
+            tier3b.push(hdr_line.clone());
+            for p in &self.pools {
+                tier3b.push(format!(
+                    "{ind}{}",
+                    format_compact_pool_line(p.short_tag, 3, p)
+                ));
+            }
+            if tier3b.iter().all(|l| display_width(l) <= cols) {
+                return tier3b;
+            }
+        }
+
+        // Tier 4: ultra-narrow split `5h` and `Wk` onto separate indented lines
+        let mut tier4 = Vec::with_capacity(self.pools.len() * 2 + 1);
+        tier4.push(truncate_to_cols(&format!("{}:", self.short_label), cols));
+        for p in &self.pools {
+            let mut wrote_first = false;
+            if let Some((p5, r5)) = &p.short_5h {
+                let r5_tag = format!("({r5})");
+                let r5_pad = max_5h_rst_w.saturating_sub(display_width(&r5_tag));
+                tier4.push(truncate_to_cols(
+                    &format!(
+                        "  {:<3} 5h {} {}{r5_tag}",
+                        p.short_tag,
+                        format_pct_padded(Some(*p5)),
+                        " ".repeat(r5_pad),
+                    ),
+                    cols,
+                ));
+                wrote_first = true;
+            }
+            if let Some((pw, rw)) = &p.weekly {
+                let rw_tag = format!("({rw})");
+                let rw_pad = max_wk_rst_w.saturating_sub(display_width(&rw_tag));
+                let lead = if wrote_first {
+                    "      ".to_string()
+                } else {
+                    format!("  {:<3} ", p.short_tag)
+                };
+                tier4.push(truncate_to_cols(
+                    &format!(
+                        "{lead}Wk {} {}{rw_tag}",
+                        format_pct_padded(Some(*pw)),
+                        " ".repeat(rw_pad),
+                    ),
+                    cols,
+                ));
+            }
+        }
+        tier4
+    }
 }
 
 fn resolve_rotated_selected_active_id(
@@ -2086,38 +2310,43 @@ fn build_active_quota_header(
     let Some(acc) = active_acc else {
         return ActiveQuotaHeader {
             label: "Quota".into(),
+            short_label: "Quota".into(),
             expanded_lines: vec!["— (no active account)".into()],
             compact_summary: "—".into(),
+            pools: Vec::new(),
         };
     };
     let Some(ref q) = acc.quota else {
         return ActiveQuotaHeader {
             label: "Quota".into(),
+            short_label: "Quota".into(),
             expanded_lines: vec!["— (press 'r' on * to refresh)".into()],
             compact_summary: "—".into(),
+            pools: Vec::new(),
         };
     };
     if is_empty_quota_placeholder(q) {
         return ActiveQuotaHeader {
             label: "Quota".into(),
+            short_label: "Quota".into(),
             expanded_lines: vec!["— (press 'r' on * to refresh)".into()],
             compact_summary: "—".into(),
+            pools: Vec::new(),
         };
     }
     let label = format!("Quota ({})", format_compact_age(q.last_updated, now_unix));
+    let short_label = format!(
+        "Quota ({})",
+        format_ultra_compact_age(q.last_updated, now_unix)
+    );
     if q.is_forbidden {
         return ActiveQuotaHeader {
             label,
+            short_label,
             expanded_lines: vec!["forbidden (HTTP 403)".into()],
             compact_summary: "forbidden".into(),
+            pools: Vec::new(),
         };
-    }
-
-    struct PoolHeaderBuckets {
-        name: &'static str,
-        short_tag: &'static str,
-        short_5h: Option<(i32, String)>,
-        weekly: Option<(i32, String)>,
     }
 
     let extract_bucket_reset = |b: &crate::domain::quota::QuotaBucket| -> String {
@@ -2183,17 +2412,28 @@ fn build_active_quota_header(
     if pools.is_empty() {
         return ActiveQuotaHeader {
             label,
+            short_label,
             expanded_lines: vec!["— (no quota buckets cached)".into()],
             compact_summary: "—".into(),
+            pools,
         };
     }
 
-    let max_5h_w = pools
+    let max_5h_rst_w = pools
         .iter()
         .filter_map(|p| {
-            p.short_5h.as_ref().map(|(pct, rst)| {
-                display_width(&format!("5h {} ({rst})", format_pct_padded(Some(*pct))))
-            })
+            p.short_5h
+                .as_ref()
+                .map(|(_, rst)| display_width(&format!("({rst})")))
+        })
+        .max()
+        .unwrap_or(0);
+    let max_wk_rst_w = pools
+        .iter()
+        .filter_map(|p| {
+            p.weekly
+                .as_ref()
+                .map(|(_, rst)| display_width(&format!("({rst})")))
         })
         .max()
         .unwrap_or(0);
@@ -2203,13 +2443,17 @@ fn build_active_quota_header(
     for p in &pools {
         match (&p.short_5h, &p.weekly) {
             (Some((p5, r5)), Some((pw, rw))) => {
-                let s5 = format!("5h {} ({r5})", format_pct_padded(Some(*p5)));
-                let pad = max_5h_w.saturating_sub(display_width(&s5));
+                let r5_tag = format!("({r5})");
+                let r5_pad = max_5h_rst_w.saturating_sub(display_width(&r5_tag));
+                let rw_tag = format!("({rw})");
+                let rw_pad = max_wk_rst_w.saturating_sub(display_width(&rw_tag));
                 expanded_lines.push(format!(
-                    "{:<10}  {s5}{}  · Weekly {} ({rw})",
+                    "{:<10}  5h {} {}{r5_tag}  · Weekly {} {}{rw_tag}",
                     p.name,
-                    " ".repeat(pad),
-                    format_pct_padded(Some(*pw))
+                    format_pct_padded(Some(*p5)),
+                    " ".repeat(r5_pad),
+                    format_pct_padded(Some(*pw)),
+                    " ".repeat(rw_pad),
                 ));
                 compact_parts.push(format!(
                     "{} {}/{}",
@@ -2219,18 +2463,24 @@ fn build_active_quota_header(
                 ));
             }
             (None, Some((pw, rw))) => {
+                let rw_tag = format!("({rw})");
+                let rw_pad = max_wk_rst_w.saturating_sub(display_width(&rw_tag));
                 expanded_lines.push(format!(
-                    "{:<10}  Weekly {} ({rw})",
+                    "{:<10}  Weekly {} {}{rw_tag}",
                     p.name,
-                    format_pct_padded(Some(*pw))
+                    format_pct_padded(Some(*pw)),
+                    " ".repeat(rw_pad),
                 ));
                 compact_parts.push(format!("{} {}", p.short_tag, format_pct(Some(*pw))));
             }
             (Some((p5, r5)), None) => {
+                let r5_tag = format!("({r5})");
+                let r5_pad = max_5h_rst_w.saturating_sub(display_width(&r5_tag));
                 expanded_lines.push(format!(
-                    "{:<10}  5h {} ({r5})",
+                    "{:<10}  5h {} {}{r5_tag}",
                     p.name,
-                    format_pct_padded(Some(*p5))
+                    format_pct_padded(Some(*p5)),
+                    " ".repeat(r5_pad),
                 ));
                 compact_parts.push(format!("{} {}", p.short_tag, format_pct(Some(*p5))));
             }
@@ -2240,8 +2490,10 @@ fn build_active_quota_header(
 
     ActiveQuotaHeader {
         label,
+        short_label,
         expanded_lines,
         compact_summary: compact_parts.join(" · "),
+        pools,
     }
 }
 
@@ -2597,148 +2849,77 @@ fn split_grapheme_chunks(s: &str, max_cols: usize) -> Vec<String> {
     chunks
 }
 
-fn wrap_family_models_lines(family_label: &str, items: &[&str], max_cols: usize) -> Vec<String> {
-    if items.is_empty() || max_cols == 0 {
+fn clamp_detail_lines_by_grapheme(lines: Vec<String>, max_cols: usize) -> Vec<String> {
+    if max_cols == 0 {
         return Vec::new();
     }
-    let inline_prefix = format!("  {:<10} : ", family_label);
-    let inline_prefix_w = display_width(&inline_prefix);
-    let mut out = Vec::new();
-    let (first_prefix, cont_indent, content_budget) = if max_cols >= inline_prefix_w + 8 {
-        (
-            inline_prefix,
-            " ".repeat(inline_prefix_w),
-            max_cols - inline_prefix_w,
-        )
-    } else {
-        out.push(truncate_to_cols(&format!("  {family_label}:"), max_cols));
-        let indent = if max_cols >= 6 { "    " } else { "" };
-        let indent_w = display_width(indent);
-        (
-            indent.to_string(),
-            indent.to_string(),
-            max_cols.saturating_sub(indent_w).max(1),
-        )
-    };
-
-    let mut cur_line = String::new();
-    let mut first = true;
-    let push_line = |out: &mut Vec<String>, first: &mut bool, text: String| {
-        if *first {
-            out.push(format!("{first_prefix}{text}"));
-            *first = false;
-        } else {
-            out.push(format!("{cont_indent}{text}"));
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        if display_width(&line) <= max_cols {
+            out.push(line);
+            continue;
         }
-    };
-
-    for (idx, item) in items.iter().enumerate() {
-        let token = if idx + 1 < items.len() {
-            format!("{item},")
-        } else {
-            (*item).to_string()
-        };
-        if !cur_line.is_empty()
-            && display_width(&cur_line) + 1 + display_width(&token) <= content_budget
-        {
-            cur_line.push(' ');
-            cur_line.push_str(&token);
-        } else {
-            if !cur_line.is_empty() {
-                push_line(&mut out, &mut first, std::mem::take(&mut cur_line));
-            }
-            if display_width(&token) <= content_budget {
-                cur_line = token;
+        // Preserve leading label prefix (e.g. `  Claude/GPT : `) or indentation when wrapping an
+        // ultra-long single token inside an extreme narrow TUI card.
+        let (first_prefix, cont_indent, tail) = if let Some(pos) = line.find(" : ") {
+            let pfx = &line[..pos + 3];
+            let pfx_w = display_width(pfx);
+            if max_cols >= pfx_w + 4 {
+                (pfx.to_string(), " ".repeat(pfx_w), &line[pos + 3..])
             } else {
-                let mut chunks = split_grapheme_chunks(&token, content_budget);
-                if let Some(last) = chunks.pop() {
-                    for chunk in chunks {
-                        push_line(&mut out, &mut first, chunk);
-                    }
-                    cur_line = last;
-                }
+                let trimmed_lbl = line[..pos].trim_end();
+                out.push(truncate_to_cols(&format!("{trimmed_lbl}:"), max_cols));
+                let ind = if max_cols >= 6 { "    " } else { "" };
+                (ind.to_string(), ind.to_string(), &line[pos + 3..])
+            }
+        } else {
+            let leading_spaces = line.chars().take_while(|c| *c == ' ').count();
+            let ind = if leading_spaces + 4 <= max_cols {
+                &line[..leading_spaces]
+            } else {
+                ""
+            };
+            (ind.to_string(), ind.to_string(), &line[ind.len()..])
+        };
+        let content_budget = max_cols.saturating_sub(display_width(&first_prefix)).max(1);
+        for (idx, chunk) in split_grapheme_chunks(tail, content_budget)
+            .into_iter()
+            .enumerate()
+        {
+            if idx == 0 {
+                out.push(format!("{first_prefix}{chunk}"));
+            } else {
+                out.push(format!("{cont_indent}{chunk}"));
             }
         }
-    }
-    if !cur_line.is_empty() {
-        push_line(&mut out, &mut first, cur_line);
     }
     out
 }
 
-fn wrap_labeled_text_lines(
-    label: &str,
-    label_width: usize,
-    text: &str,
+fn format_detail_model_groups_lines(
+    groups: &[DisplayQuotaGroup],
+    label_w: usize,
     max_cols: usize,
 ) -> Vec<String> {
-    let clean_label = terminal_text(label);
-    let words: Vec<String> = terminal_text(text)
-        .split_whitespace()
-        .map(ToString::to_string)
-        .collect();
-    if words.is_empty() || max_cols == 0 {
+    if max_cols == 0 || groups.is_empty() {
         return Vec::new();
     }
-    let pad = label_width.saturating_sub(display_width(&clean_label));
-    let inline_prefix = format!("  {clean_label}{} : ", " ".repeat(pad));
-    let inline_prefix_w = display_width(&inline_prefix);
-    let mut out = Vec::new();
-    let (first_prefix, cont_indent, content_budget) = if max_cols >= inline_prefix_w + 8 {
-        (
-            inline_prefix,
-            " ".repeat(inline_prefix_w),
-            max_cols - inline_prefix_w,
-        )
-    } else {
-        out.push(truncate_to_cols(&format!("  {clean_label}:"), max_cols));
-        let indent = if max_cols >= 6 { "    " } else { "" };
-        let indent_w = display_width(indent);
-        (
-            indent.to_string(),
-            indent.to_string(),
-            max_cols.saturating_sub(indent_w).max(1),
-        )
-    };
+    let raw = format_model_groups_bullet_lines(groups, label_w, Some(max_cols));
+    clamp_detail_lines_by_grapheme(raw, max_cols)
+}
 
-    let mut cur_line = String::new();
-    let mut first = true;
-    let push_line = |out: &mut Vec<String>, first: &mut bool, line_text: String| {
-        if *first {
-            out.push(format!("{first_prefix}{line_text}"));
-            *first = false;
-        } else {
-            out.push(format!("{cont_indent}{line_text}"));
-        }
-    };
-
-    for word in words {
-        if !cur_line.is_empty()
-            && display_width(&cur_line) + 1 + display_width(&word) <= content_budget
-        {
-            cur_line.push(' ');
-            cur_line.push_str(&word);
-        } else {
-            if !cur_line.is_empty() {
-                push_line(&mut out, &mut first, std::mem::take(&mut cur_line));
-            }
-            if display_width(&word) <= content_budget {
-                cur_line = word;
-            } else {
-                let mut chunks = split_grapheme_chunks(&word, content_budget);
-                if let Some(last) = chunks.pop() {
-                    for chunk in chunks {
-                        push_line(&mut out, &mut first, chunk);
-                    }
-                    cur_line = last;
-                }
-            }
-        }
+#[cfg(test)]
+fn wrap_family_models_lines(family_label: &str, items: &[&str], max_cols: usize) -> Vec<String> {
+    if items.is_empty() || max_cols == 0 {
+        return Vec::new();
     }
-    if !cur_line.is_empty() {
-        push_line(&mut out, &mut first, cur_line);
-    }
-    out
+    let groups = vec![DisplayQuotaGroup {
+        label: family_label.to_string(),
+        content: crate::cli::dto::GroupDisplayContent::Models(
+            items.iter().map(|s| (*s).to_string()).collect(),
+        ),
+    }];
+    format_detail_model_groups_lines(&groups, 10, max_cols)
 }
 
 fn build_account_detail_lines(
@@ -2857,7 +3038,22 @@ fn build_account_detail_lines(
 
     lines.push(String::new());
     lines.push("Quotas  :".into());
-    let mut rendered_any_bucket = false;
+    struct DetailQuotaRow {
+        pool_label: &'static str,
+        first_in_pool: bool,
+        win: String,
+        pct: Option<i32>,
+        reset_dt: String,
+        reset_paren: Option<String>,
+    }
+    struct PoolBucketRow {
+        sort_key: u8,
+        win: String,
+        pct: Option<i32>,
+        reset_dt: String,
+        reset_paren: Option<String>,
+    }
+    let mut detail_quota_rows: Vec<DetailQuotaRow> = Vec::new();
     if let Some(ref q) = acc.quota {
         if let Some(ref groups) = q.quota_groups {
             for (target_pool, pool_label) in [
@@ -2865,7 +3061,7 @@ fn build_account_detail_lines(
                 (QuotaPool::ThirdParty, "Claude/GPT"),
                 (QuotaPool::Argon, "Argon"),
             ] {
-                let mut rows_for_pool: Vec<(u8, String, Option<i32>, String)> = Vec::new();
+                let mut rows_for_pool: Vec<PoolBucketRow> = Vec::new();
                 for g in groups {
                     for b in &g.buckets {
                         if quota_pool(&b.bucket_id, &g.display_name) != Some(target_pool) {
@@ -2883,31 +3079,251 @@ fn build_account_detail_lines(
                             b.remaining_fraction,
                             b.remaining_fraction_known,
                         );
-                        let reset_str = if is_unused_full_bucket_reset_time(
+                        let (reset_dt, reset_paren) = if is_unused_full_bucket_reset_time(
                             &b.reset_time,
                             b.remaining_fraction,
                             b.remaining_fraction_known,
                         ) {
-                            "—".into()
+                            ("—".into(), None)
                         } else {
-                            format_reset_local(&b.reset_time, now_unix)
+                            format_reset_parts(&b.reset_time, now_unix)
                         };
-                        rows_for_pool.push((sort_key, win, pct, reset_str));
+                        rows_for_pool.push(PoolBucketRow {
+                            sort_key,
+                            win,
+                            pct,
+                            reset_dt,
+                            reset_paren,
+                        });
                     }
                 }
-                rows_for_pool.sort_by_key(|r| r.0);
-                for (i, (_, win, pct, reset_str)) in rows_for_pool.into_iter().enumerate() {
-                    rendered_any_bucket = true;
-                    let prefix = if i == 0 {
-                        format!("  {pool_label:<11}")
-                    } else {
-                        "             ".to_string()
-                    };
-                    let bar = format_bar_and_pct(pct);
-                    lines.push(format!("{prefix}  {win:<6}  {bar}   resets {reset_str}"));
+                rows_for_pool.sort_by_key(|r| r.sort_key);
+                for (i, row) in rows_for_pool.into_iter().enumerate() {
+                    detail_quota_rows.push(DetailQuotaRow {
+                        pool_label,
+                        first_in_pool: i == 0,
+                        win: row.win,
+                        pct: row.pct,
+                        reset_dt: row.reset_dt,
+                        reset_paren: row.reset_paren,
+                    });
                 }
             }
         }
+    }
+    let rendered_any_bucket = !detail_quota_rows.is_empty();
+    if rendered_any_bucket {
+        let max_paren_w = detail_quota_rows
+            .iter()
+            .filter_map(|r| r.reset_paren.as_deref())
+            .map(display_width)
+            .max()
+            .unwrap_or(0);
+        let format_reset_aligned = |dt: &str, paren: Option<&str>, gap: &str| -> String {
+            match paren {
+                Some(p) => {
+                    let pad = max_paren_w.saturating_sub(display_width(p));
+                    format!("{dt}{gap}{}{p}", " ".repeat(pad))
+                }
+                None => dt.to_string(),
+            }
+        };
+        fn dt_no_year_of(dt: &str) -> &str {
+            if dt.len() >= 16 && dt.as_bytes()[4] == b'-' && dt.is_char_boundary(5) {
+                &dt[5..]
+            } else {
+                dt
+            }
+        }
+        fn dt_compact_of<'a>(dt: &'a str, win: &str) -> &'a str {
+            if dt.len() >= 16
+                && dt.as_bytes()[4] == b'-'
+                && dt.is_char_boundary(5)
+                && dt.is_char_boundary(10)
+                && dt.is_char_boundary(11)
+                && dt.is_char_boundary(16)
+            {
+                if win == "5h" {
+                    &dt[11..16]
+                } else {
+                    &dt[5..10]
+                }
+            } else {
+                dt
+            }
+        }
+        fn short_pool_of(pool_label: &'static str) -> &'static str {
+            match pool_label {
+                "Gemini" => "Gem",
+                "Claude/GPT" => "3P",
+                "Argon" => "Arg",
+                other => other,
+            }
+        }
+        fn short_win_of(win: &str) -> &str {
+            if win == "Weekly" {
+                "Wk"
+            } else {
+                win
+            }
+        }
+        let fits_inner = |cand: &[String]| cand.iter().all(|l| display_width(l) <= inner_width);
+
+        // Data-driven width-budget tiers: select the richest layout whose actual rendered lines
+        // (accounting for `(expired)` or other wide countdowns) ALL fit strictly within `inner_width`.
+        let mut chosen: Option<Vec<String>> = None;
+
+        // Tier 1: full `YYYY-MM-DD HH:MM`, 10-block bar (double-gap first, then single-gap)
+        for gap in ["  ", " "] {
+            let cand: Vec<String> = detail_quota_rows
+                .iter()
+                .map(|row| {
+                    let prefix = if row.first_in_pool {
+                        format!("  {:<10}", row.pool_label)
+                    } else {
+                        "            ".to_string()
+                    };
+                    let bar = format_bar_and_pct(row.pct);
+                    let reset_col =
+                        format_reset_aligned(&row.reset_dt, row.reset_paren.as_deref(), gap);
+                    format!("{prefix}  {:<6} {bar}{gap}{reset_col}", row.win)
+                })
+                .collect();
+            if fits_inner(&cand) {
+                chosen = Some(cand);
+                break;
+            }
+        }
+
+        // Tier 2: no-year `MM-DD HH:MM`, 10-block double-gap first (exact 60 cols for normal Ultra),
+        // then single-gap shrinking bar from 10 down to 6 blocks (exact 60 cols w/ 10-block for Pro `(expired)`).
+        if chosen.is_none() {
+            let tier2_configs: &[(usize, &str)] = &[
+                (10, "  "),
+                (10, " "),
+                (9, " "),
+                (8, " "),
+                (7, " "),
+                (6, " "),
+            ];
+            for &(blocks, gap) in tier2_configs {
+                let cand: Vec<String> = detail_quota_rows
+                    .iter()
+                    .map(|row| {
+                        let prefix = if row.first_in_pool {
+                            format!("  {:<10}", row.pool_label)
+                        } else {
+                            "            ".to_string()
+                        };
+                        let bar = format_bar_and_pct_with_blocks(row.pct, blocks);
+                        let dt = dt_no_year_of(&row.reset_dt);
+                        let reset_col = format_reset_aligned(dt, row.reset_paren.as_deref(), gap);
+                        format!("{prefix}  {:<6} {bar}{gap}{reset_col}", row.win)
+                    })
+                    .collect();
+                if fits_inner(&cand) {
+                    chosen = Some(cand);
+                    break;
+                }
+            }
+        }
+
+        // Tier 3: compact `MM-DD`/`HH:MM`, full pool & window, bar shrinking 6 -> 4 blocks (covers inner_width = 48)
+        if chosen.is_none() {
+            for blocks in (4..=6).rev() {
+                let cand: Vec<String> = detail_quota_rows
+                    .iter()
+                    .map(|row| {
+                        let prefix = if row.first_in_pool {
+                            format!("  {:<10}", row.pool_label)
+                        } else {
+                            "            ".to_string()
+                        };
+                        let bar = format_bar_and_pct_with_blocks(row.pct, blocks);
+                        let dt = dt_compact_of(&row.reset_dt, &row.win);
+                        let reset_col = format_reset_aligned(dt, row.reset_paren.as_deref(), " ");
+                        format!("{prefix} {:<6} {bar} {reset_col}", row.win)
+                    })
+                    .collect();
+                if fits_inner(&cand) {
+                    chosen = Some(cand);
+                    break;
+                }
+            }
+        }
+
+        // Tier 4: short pool `Gem`/`3P` + `Wk`/`5h` + 4..3-block bar (36 cols w/ `(expired)` <= inner_width 40)
+        if chosen.is_none() {
+            for blocks in (3..=4).rev() {
+                let cand: Vec<String> = detail_quota_rows
+                    .iter()
+                    .map(|row| {
+                        let prefix = if row.first_in_pool {
+                            format!("  {:<3}", short_pool_of(row.pool_label))
+                        } else {
+                            "     ".to_string()
+                        };
+                        let bar = format_bar_and_pct_with_blocks(row.pct, blocks);
+                        let dt = dt_compact_of(&row.reset_dt, &row.win);
+                        let reset_col = format_reset_aligned(dt, row.reset_paren.as_deref(), " ");
+                        format!("{prefix} {:<2} {bar} {reset_col}", short_win_of(&row.win))
+                    })
+                    .collect();
+                if fits_inner(&cand) {
+                    chosen = Some(cand);
+                    break;
+                }
+            }
+        }
+
+        // Tier 5: compact bar-less single line (<= 28 cols even with `(expired)`)
+        if chosen.is_none() {
+            let cand: Vec<String> = detail_quota_rows
+                .iter()
+                .map(|row| {
+                    let prefix = if row.first_in_pool {
+                        format!("  {:<3}", short_pool_of(row.pool_label))
+                    } else {
+                        "     ".to_string()
+                    };
+                    let dt = dt_compact_of(&row.reset_dt, &row.win);
+                    let reset_col = format_reset_aligned(dt, row.reset_paren.as_deref(), " ");
+                    format!(
+                        "{prefix} {:<2} {} {reset_col}",
+                        short_win_of(&row.win),
+                        format_pct_padded(row.pct)
+                    )
+                })
+                .collect();
+            if fits_inner(&cand) {
+                chosen = Some(cand);
+            }
+        }
+
+        // Tier 6: two-line fallback for ultra-narrow boxes (< 28 cols) so time & countdown never clip
+        let final_rows = chosen.unwrap_or_else(|| {
+            let mut fallback = Vec::with_capacity(detail_quota_rows.len() * 2);
+            for row in &detail_quota_rows {
+                let prefix = if row.first_in_pool {
+                    format!("  {:<3}", short_pool_of(row.pool_label))
+                } else {
+                    "     ".to_string()
+                };
+                fallback.push(format!(
+                    "{prefix} {:<2} {}",
+                    short_win_of(&row.win),
+                    format_pct_padded(row.pct)
+                ));
+                let dt = dt_compact_of(&row.reset_dt, &row.win);
+                let reset_line = match row.reset_paren.as_deref() {
+                    Some(paren) => format!("    {dt} {paren}"),
+                    None => format!("    {dt}"),
+                };
+                fallback.push(reset_line);
+            }
+            fallback
+        });
+        lines.extend(final_rows);
     }
     if !rendered_any_bucket {
         if is_selected {
@@ -2934,44 +3350,27 @@ fn build_account_detail_lines(
             let models = extract_supported_models(q);
             if !models.is_empty() {
                 lines.push(format!("Models ({} available):", models.len()));
-                let mut gemini = Vec::new();
-                let mut third_party = Vec::new();
-                let mut other = Vec::new();
-                for m in &models {
-                    let lower = m.to_ascii_lowercase();
-                    if lower.starts_with("gemini") {
-                        gemini.push(m.as_str());
-                    } else if lower.starts_with("claude") || lower.starts_with("gpt") {
-                        third_party.push(m.as_str());
-                    } else {
-                        other.push(m.as_str());
-                    }
-                }
-                for (family, items) in [
-                    ("Gemini", gemini),
-                    ("Claude/GPT", third_party),
-                    ("Other", other),
-                ] {
-                    lines.extend(wrap_family_models_lines(family, &items, inner_width));
-                }
+                let family_groups = group_supported_models_by_family(&models);
+                lines.extend(format_detail_model_groups_lines(
+                    &family_groups,
+                    10,
+                    inner_width,
+                ));
             } else {
-                let group_descs = extract_quota_group_descriptions(q);
-                if !group_descs.is_empty() {
+                let display_groups = extract_display_quota_groups(q);
+                if !display_groups.is_empty() {
                     lines.push("Groups  :".into());
-                    let group_label_w = group_descs
+                    let group_label_w = display_groups
                         .iter()
-                        .map(|(name, _)| display_width(name))
+                        .map(|g| display_width(&g.label))
                         .max()
                         .unwrap_or(10)
                         .clamp(10, 26);
-                    for (group_name, desc) in &group_descs {
-                        lines.extend(wrap_labeled_text_lines(
-                            group_name,
-                            group_label_w,
-                            desc,
-                            inner_width,
-                        ));
-                    }
+                    lines.extend(format_detail_model_groups_lines(
+                        &display_groups,
+                        group_label_w,
+                        inner_width,
+                    ));
                 } else {
                     lines.push("Models  : none reported".into());
                 }
@@ -3134,6 +3533,7 @@ fn build_dashboard_frame_full(
     let clean_backend_tag = match backend_tag.trim().to_ascii_lowercase().as_str() {
         "dual" | "secret_service_dual" => "dual",
         "keyring" | "secret_service_keyring" => "keyring",
+        "app" | "app/file" => "app",
         _ => "file",
     };
 
@@ -3188,17 +3588,7 @@ fn build_dashboard_frame_full(
     };
 
     if use_expanded_quota_header {
-        let indent = " ".repeat(label_w + 3);
-        for (idx, qline) in quota_hdr.expanded_lines.iter().enumerate() {
-            if idx == 0 {
-                status_header_lines.push(truncate_to_cols(
-                    &format!("{:<label_w$} : {qline}", quota_hdr.label),
-                    cols,
-                ));
-            } else {
-                status_header_lines.push(truncate_to_cols(&format!("{indent}{qline}"), cols));
-            }
-        }
+        status_header_lines.extend(quota_hdr.render_expanded_lines(label_w, cols));
     } else if show_folded_quota_line {
         if use_two_line_header {
             status_header_lines.push(truncate_to_cols(
@@ -4216,7 +4606,9 @@ mod tests {
         assert!(
             frame.contains("Quota (2m ago) : Gemini      5h  97% (1h04m)  · Weekly  97% (5d21h)")
         );
-        assert!(frame.contains("                 Claude/GPT  5h 100% (—)      · Weekly 100% (—)"));
+        assert!(
+            frame.contains("                 Claude/GPT  5h 100%     (—)  · Weekly 100%     (—)")
+        );
         assert!(frame.contains("Last Used (dur)"));
         assert!(frame.contains("active (42m)"));
         assert!(frame.contains("10m ago (40m)"));
@@ -4351,12 +4743,14 @@ mod tests {
             26,
         );
         assert!(detail_active.contains("Groups  :"));
-        assert!(detail_active.contains("gemini-3.1-pro"));
+        assert!(detail_active.contains("  Gemini     : · gemini-3.1-pro"));
+        assert!(detail_active.contains("  Claude/GPT : · claude-sonnet-4-6"));
         assert!(!detail_active.contains("Models within this group:"));
         assert!(!detail_active.contains("Plan    :"));
         assert!(!detail_active.contains("Policy:"));
         assert!(detail_active.contains("State   : ok · Last used: active (42m)"));
-        assert!(detail_active.contains("resets —"));
+        assert!(!detail_active.contains("resets "));
+        assert!(detail_active.contains("[██████████] 100%  —"));
         assert!(!detail_active.contains("1970-01-01"));
         assert!(detail_active.contains("r refresh"));
         assert!(!detail_active.contains("used after snapshot"));
@@ -5872,7 +6266,8 @@ mod tests {
         }
         assert!(top_detail.contains("Account : alice@example.com (primary)"));
         assert!(top_detail.contains("Quotas  :"));
-        assert!(top_detail.contains("resets "));
+        assert!(!top_detail.contains("resets "));
+        assert!(top_detail.contains("[██████████]"));
         let top_border_0 = top_lines
             .iter()
             .copied()
@@ -6170,16 +6565,333 @@ mod tests {
             let joined_tail: String = wrapped
                 .iter()
                 .map(|l| {
-                    l.strip_prefix("  Claude/GPT : ")
+                    let s = l
+                        .strip_prefix("  Claude/GPT : ")
                         .or_else(|| l.strip_prefix("  Claude/GPT:"))
                         .unwrap_or(l)
-                        .trim()
+                        .trim();
+                    s.strip_prefix("· ").unwrap_or(s)
                 })
                 .collect();
             assert_eq!(
                 joined_tail, long_model,
                 "wrapped chunks lost characters at width {width}: {wrapped:?}"
             );
+        }
+    }
+
+    #[test]
+    fn v131_tui_header_right_align_detail_3tier_quotas_and_6b_groups_and_models() {
+        let now = 1_795_886_700i64;
+        let mut acc = make_synthetic_account(1);
+        let mut q = crate::domain::quota::QuotaObservation::new(
+            now - 120,
+            crate::domain::quota::QuotaSourceEnv::OfficialCli,
+        );
+        q.quota_groups = Some(vec![
+            crate::domain::quota::QuotaGroup {
+                display_name: "Gemini Models".into(),
+                description: Some(
+                    "Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Argon, Gemini 4 Hydrogen, Orchestrator (Neon), Orchestrator (Carbon), Orchestrator (Argon), Gemini 3.8 Flash".into(),
+                ),
+                buckets: vec![
+                    crate::domain::quota::QuotaBucket {
+                        bucket_id: "gemini-weekly".into(),
+                        window: "weekly".into(),
+                        remaining_fraction: 0.95,
+                        remaining_fraction_known: Some(true),
+                        reset_time: "2026-12-05T12:45:00Z".into(),
+                        display_name: None,
+                        description: None,
+                    },
+                    crate::domain::quota::QuotaBucket {
+                        bucket_id: "gemini-5h".into(),
+                        window: "5h".into(),
+                        remaining_fraction: 0.83,
+                        remaining_fraction_known: Some(true),
+                        reset_time: "2026-11-28T17:45:00Z".into(),
+                        display_name: None,
+                        description: None,
+                    },
+                ],
+            },
+            crate::domain::quota::QuotaGroup {
+                display_name: "Claude and GPT models".into(),
+                description: Some(
+                    "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5, GPT-OSS 120B"
+                        .into(),
+                ),
+                buckets: vec![
+                    crate::domain::quota::QuotaBucket {
+                        bucket_id: "claude-weekly".into(),
+                        window: "weekly".into(),
+                        remaining_fraction: 1.0,
+                        remaining_fraction_known: Some(true),
+                        reset_time: "2026-12-02T11:46:00Z".into(),
+                        display_name: None,
+                        description: None,
+                    },
+                    crate::domain::quota::QuotaBucket {
+                        bucket_id: "claude-5h".into(),
+                        window: "5h".into(),
+                        remaining_fraction: 1.0,
+                        remaining_fraction_known: Some(true),
+                        reset_time: "2026-11-28T19:21:00Z".into(),
+                        display_name: None,
+                        description: None,
+                    },
+                ],
+            },
+        ]);
+        acc.quota = Some(q);
+
+        // 1. TUI Quota header right-aligns BOTH 5h and Weekly `(dur)` closing parens!
+        let hdr = build_active_quota_header(Some(&acc), now);
+        assert_eq!(hdr.expanded_lines.len(), 2);
+        assert_eq!(
+            hdr.expanded_lines[0].find(" · "),
+            hdr.expanded_lines[1].find(" · "),
+            "5h column right-alignment mismatch: {:?}",
+            hdr.expanded_lines
+        );
+        assert_eq!(
+            display_width(&hdr.expanded_lines[0]),
+            display_width(&hdr.expanded_lines[1]),
+            "Weekly column right-alignment mismatch: {:?}",
+            hdr.expanded_lines
+        );
+        assert!(hdr.expanded_lines[0].contains("5h  83%   (20m)"));
+        assert!(hdr.expanded_lines[1].contains("5h 100% (1h56m)"));
+
+        // 2. Detail card `Quotas` 3-tier adaptation (wide >= 68, mid 58..68, narrow < 58) with ZERO truncation
+        let wide_lines = build_account_detail_lines(&acc, true, false, now, 76);
+        let wide_q: Vec<&String> = wide_lines
+            .iter()
+            .filter(|l| l.contains("[████████"))
+            .collect();
+        assert_eq!(wide_q.len(), 4);
+        for l in &wide_q {
+            assert!(!l.contains("resets "));
+            assert!(l.contains("2026-"), "wide tier should keep year: {l}");
+            assert!(display_width(l) <= 76);
+        }
+        assert_eq!(display_width(wide_q[0]), display_width(wide_q[1]));
+
+        let mid_lines = build_account_detail_lines(&acc, true, false, now, 60);
+        let mid_q: Vec<&String> = mid_lines
+            .iter()
+            .filter(|l| l.contains("[████████"))
+            .collect();
+        assert_eq!(mid_q.len(), 4);
+        for l in &mid_q {
+            assert!(!l.contains("2026-"), "mid tier drops YYYY-: {l}");
+            assert!(
+                display_width(l) <= 60,
+                "mid tier quota row exceeded 60 cols: {l}"
+            );
+            assert!(l.ends_with(')'), "mid tier preserves countdown: {l}");
+        }
+        assert_eq!(display_width(mid_q[0]), display_width(mid_q[1]));
+
+        let narrow_lines = build_account_detail_lines(&acc, true, false, now, 50);
+        let narrow_q: Vec<&String> = narrow_lines
+            .iter()
+            .filter(|l| l.contains("[████"))
+            .collect();
+        assert_eq!(narrow_q.len(), 4);
+        for l in &narrow_q {
+            assert!(
+                display_width(l) <= 50,
+                "narrow tier quota row exceeded 50 cols: {l}"
+            );
+            assert!(l.ends_with(')'), "narrow tier preserves countdown: {l}");
+        }
+
+        // 3. Detail card `Groups` (wide 2-col vs mid 1-col graceful fallback) + `Session [app]` header tag
+        assert!(wide_lines
+            .contains(&"  Gemini     : · Gemini 4 Neon         · Gemini 4 Carbon".to_string()));
+        assert!(wide_lines
+            .contains(&"  Claude/GPT : · Claude Opus 5.5       · Claude Sonnet 5.5".to_string()));
+        assert!(mid_lines.contains(&"  Gemini     : · Gemini 4 Neon".to_string()));
+        assert!(mid_lines.contains(&"               · Orchestrator (Carbon)".to_string()));
+
+        let sess = crate::domain::account::SessionIdentity::Matched {
+            account_id: acc.id.clone(),
+            email: acc.email.clone(),
+            expiry: "2099-01-01T00:00:00Z".into(),
+        };
+        let mut off = 0usize;
+        let mut d_off = 0usize;
+        let marks = HashSet::new();
+        let app_frame = build_dashboard_frame_full(
+            &mut TuiFrameView {
+                accounts: std::slice::from_ref(&acc),
+                session_id: &sess,
+                rotated_active_id: None,
+                runtime_st: &crate::domain::account::RuntimeState::Idle,
+                backend_tag: "app",
+                marked_ids: &marks,
+                detail_view: false,
+                detail_scroll: &mut d_off,
+                cursor_idx: 0,
+                scroll_offset: &mut off,
+                transient_notice: None,
+                now_unix: now,
+            },
+            100,
+            20,
+        );
+        assert!(app_frame.contains("Session [app]"));
+    }
+
+    #[test]
+    fn synthetic_v131_r2_p2_04_05_narrow_tui_header_and_detail_expired_zero_truncation() {
+        let now = 1_795_886_700i64;
+        let mut acc = make_synthetic_account(2);
+        let mut q = crate::domain::quota::QuotaObservation::new(
+            now - 3 * 3600,
+            crate::domain::quota::QuotaSourceEnv::OfficialCli,
+        );
+        q.quota_groups = Some(vec![
+            crate::domain::quota::QuotaGroup {
+                display_name: "Gemini Models".into(),
+                description: Some(
+                    "Custom  double  space  description  that  wraps  across  narrow  detail  cards"
+                        .into(),
+                ),
+                buckets: vec![
+                    crate::domain::quota::QuotaBucket {
+                        bucket_id: "gemini-weekly".into(),
+                        window: "weekly".into(),
+                        remaining_fraction: 0.95,
+                        remaining_fraction_known: Some(true),
+                        reset_time: "2026-12-05T12:45:00Z".into(),
+                        display_name: None,
+                        description: None,
+                    },
+                    crate::domain::quota::QuotaBucket {
+                        bucket_id: "gemini-5h".into(),
+                        window: "5h".into(),
+                        remaining_fraction: 0.83,
+                        remaining_fraction_known: Some(true),
+                        reset_time: "2026-11-28T17:45:00Z".into(),
+                        display_name: None,
+                        description: None,
+                    },
+                ],
+            },
+            crate::domain::quota::QuotaGroup {
+                display_name: "Claude and GPT models".into(),
+                description: Some(
+                    "Models within this group: Claude Sonnet 4.6, Claude Opus 4.6, GPT-OSS 120B"
+                        .into(),
+                ),
+                buckets: vec![
+                    crate::domain::quota::QuotaBucket {
+                        bucket_id: "claude-weekly".into(),
+                        window: "weekly".into(),
+                        remaining_fraction: 0.75,
+                        remaining_fraction_known: Some(true),
+                        reset_time: "2026-11-28T02:00:00Z".into(), // expired!
+                        display_name: None,
+                        description: None,
+                    },
+                    crate::domain::quota::QuotaBucket {
+                        bucket_id: "claude-5h".into(),
+                        window: "5h".into(),
+                        remaining_fraction: 1.0,
+                        remaining_fraction_known: Some(true),
+                        reset_time: "2026-11-28T19:21:00Z".into(),
+                        display_name: None,
+                        description: None,
+                    },
+                ],
+            },
+        ]);
+        acc.quota = Some(q);
+
+        // 1. P2-04: Main header preserves BOTH 5h & Weekly/Wk countdowns without truncation across 100/64/52/44 cols!
+        let sess = crate::domain::account::SessionIdentity::Matched {
+            account_id: acc.id.clone(),
+            email: acc.email.clone(),
+            expiry: "2099-01-01T00:00:00Z".into(),
+        };
+        let marks = HashSet::new();
+        for (cols, rows) in [(100u16, 26u16), (64, 24), (52, 20), (44, 16)] {
+            let mut off = 0usize;
+            let mut d_off = 0usize;
+            let frame = build_dashboard_frame_full(
+                &mut TuiFrameView {
+                    accounts: std::slice::from_ref(&acc),
+                    session_id: &sess,
+                    rotated_active_id: None,
+                    runtime_st: &crate::domain::account::RuntimeState::Idle,
+                    backend_tag: "file",
+                    marked_ids: &marks,
+                    detail_view: false,
+                    detail_scroll: &mut d_off,
+                    cursor_idx: 0,
+                    scroll_offset: &mut off,
+                    transient_notice: None,
+                    now_unix: now,
+                },
+                cols,
+                rows,
+            );
+            for line in frame.lines() {
+                assert!(
+                    display_width(line) <= cols as usize,
+                    "frame line exceeded {cols} cols: {line}"
+                );
+            }
+            assert!(
+                frame.contains("(20m)")
+                    && frame.contains("(6d19h)")
+                    && frame.contains("(1h56m)")
+                    && frame.contains("(expired)"),
+                "TUI main header truncated countdown at {cols}x{rows}:\n{frame}"
+            );
+        }
+
+        // 2. P2-05: Detail card `Quotas` with `(expired)` has ZERO `…` truncation at 100/64/52/44 cols (inner 96/60/48/40)!
+        for cols in [100usize, 64, 52, 44] {
+            let mut scroll = 0usize;
+            let card = render_detail_card_lines(&acc, true, false, &mut scroll, now, cols, 22);
+            let card_text = card.join("\n");
+            let quota_rows: Vec<&String> = card
+                .iter()
+                .filter(|l| {
+                    l.contains("95%")
+                        || l.contains("83%")
+                        || l.contains("75%")
+                        || l.contains("100%")
+                })
+                .collect();
+            assert_eq!(
+                quota_rows.len(),
+                4,
+                "expected 4 quota rows at cols={cols}:\n{card_text}"
+            );
+            for qr in &quota_rows {
+                assert!(
+                    !qr.contains('…'),
+                    "detail quota row truncated with ellipsis at cols={cols}: {qr}"
+                );
+            }
+            assert!(
+                card_text.contains("(6d19h)")
+                    && card_text.contains("(20m)")
+                    && card_text.contains("(expired)")
+                    && card_text.contains("(1h56m)"),
+                "detail card lost countdown at cols={cols}:\n{card_text}"
+            );
+            // Also verify P2-02 inside TUI detail card `Groups` at 64 cols:
+            if cols == 64 {
+                assert!(
+                    card_text.contains("Custom  double"),
+                    "TUI detail card wrapped FreeText lost double spaces:\n{card_text}"
+                );
+            }
         }
     }
 }

@@ -645,6 +645,430 @@ pub fn map_io_error(err: std::io::Error, context: &str) -> CliError {
     }
 }
 
+pub(crate) const DIR_IDENTITY_CHANGED_REASON: &str = "dir_identity_changed";
+
+pub(crate) fn dir_identity_changed_error(context: &str, drift_err: &CliError) -> CliError {
+    CliError::partial_commit(
+        "recovery_incomplete",
+        format!(
+            "{context} ({}); refusing disk compensation and preserving switch journal.",
+            drift_err.message
+        ),
+    )
+    .with_details(serde_json::json!({
+        "reason": DIR_IDENTITY_CHANGED_REASON,
+    }))
+}
+
+#[cfg(any(test, feature = "secret-service-backend"))]
+pub(crate) fn is_dir_identity_drift_error(err: &CliError) -> bool {
+    err.exit_code == crate::error::ExitCode::PartialCommitOrRecovery
+        && err
+            .details
+            .as_ref()
+            .and_then(|d| d.get("reason"))
+            .and_then(|v| v.as_str())
+            == Some(DIR_IDENTITY_CHANGED_REASON)
+}
+
+#[cfg(test)]
+type PinnedHookFn = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+struct PinnedWriteTestHooks {
+    before_rename: Option<PinnedHookFn>,
+    after_rename: Option<PinnedHookFn>,
+}
+
+#[cfg(test)]
+fn pinned_write_test_hooks_registry(
+) -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, PinnedWriteTestHooks>> {
+    static REGISTRY: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, PinnedWriteTestHooks>>,
+    > = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+#[cfg(test)]
+pub(crate) struct PinnedWriteTestHookGuard {
+    target: PathBuf,
+}
+
+#[cfg(test)]
+impl Drop for PinnedWriteTestHookGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = pinned_write_test_hooks_registry().lock() {
+            map.remove(&self.target);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn install_pinned_write_test_hooks(
+    target: PathBuf,
+    before_rename: Option<PinnedHookFn>,
+    after_rename: Option<PinnedHookFn>,
+) -> PinnedWriteTestHookGuard {
+    let mut map = pinned_write_test_hooks_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    map.insert(
+        target.clone(),
+        PinnedWriteTestHooks {
+            before_rename,
+            after_rename,
+        },
+    );
+    PinnedWriteTestHookGuard { target }
+}
+
+/// Durable single-file atomic replacement strictly anchored to ONE verified parent directory FD
+/// (`O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`) across the entire lifecycle:
+/// - `ensure_no_symlink_components_under(base_dir, target)` + `open_existing_dir_nofollow(parent_dir)` + `fstat` `(dev, ino)`;
+/// - `fstatat(parent_fd, leaf, AT_SYMLINK_NOFOLLOW)` rejecting non-regular targets (symlinks, FIFOs, dirs);
+/// - `openat(parent_fd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)` + `write_all` + `sync_all`;
+/// - `verify_dir_still_pinned` + leaf `fstatat` re-check -> `renameat(parent_fd, tmp, parent_fd, leaf)`
+///   (with failure cleanup strictly via `unlinkat(parent_fd, tmp, 0)`);
+/// - `fsync_pinned_dir_fd(&parent_fd, parent_dir)` + post-rename `verify_dir_still_pinned` (returning
+///   `PartialCommitOrRecovery` = 7 with `reason = "dir_identity_changed"` on both pre- and post-rename
+///   directory identity drift so callers skip disk path compensation and preserve `switch_journal.json`);
+/// - non-blocking regular-file readback strictly via `openat(parent_fd, leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)`.
+pub fn write_atomic_durable_pinned_under(
+    base_dir: &Path,
+    target: &Path,
+    content: &[u8],
+) -> CliResult<()> {
+    #[cfg(test)]
+    let (before_hook, after_hook) = {
+        let mut map = pinned_write_test_hooks_registry()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        match map.remove(target) {
+            Some(hooks) => (hooks.before_rename, hooks.after_rename),
+            None => (None, None),
+        }
+    };
+    #[cfg(test)]
+    {
+        write_atomic_durable_pinned_under_with_hooks(
+            base_dir,
+            target,
+            content,
+            move || {
+                if let Some(f) = before_hook {
+                    f();
+                }
+            },
+            move || {
+                if let Some(f) = after_hook {
+                    f();
+                }
+            },
+        )
+    }
+    #[cfg(not(test))]
+    {
+        write_atomic_durable_pinned_under_with_hooks(base_dir, target, content, || {}, || {})
+    }
+}
+
+fn check_leaf_absent_or_regular_in_dir(
+    parent_fd: &OwnedFd,
+    c_leaf: &CString,
+    target: &Path,
+) -> CliResult<()> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let stat_rc = unsafe {
+        libc::fstatat(
+            parent_fd.as_raw_fd(),
+            c_leaf.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if stat_rc == 0 {
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Err(CliError::data(format!(
+                "Refusing to write '{}': target exists and is not a regular file (symlink, FIFO, or directory).",
+                target.display()
+            )));
+        }
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(c) if c == libc::ENOENT => Ok(()),
+        Some(c) if c == libc::ELOOP || c == libc::ENOTDIR => Err(CliError::data(format!(
+            "Refusing to write '{}': target exists and is not a regular file (symlink, FIFO, or directory).",
+            target.display()
+        ))),
+        _ => Err(map_io_error(
+            err,
+            &format!("Cannot inspect target file '{}'", target.display()),
+        )),
+    }
+}
+
+fn readback_regular_file_pinned(
+    parent_fd: &OwnedFd,
+    c_leaf: &CString,
+    target: &Path,
+    max_bytes: usize,
+) -> CliResult<Vec<u8>> {
+    let raw_fd = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            c_leaf.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return match err.raw_os_error() {
+            Some(c) if c == libc::ENOENT => Err(CliError::io(
+                "readback_missing",
+                format!(
+                    "Readback verification failed for '{}': file missing immediately after rename.",
+                    target.display()
+                ),
+            )),
+            Some(c) if c == libc::ELOOP || c == libc::ENOTDIR || c == libc::ENXIO => {
+                Err(CliError::io(
+                    "readback_not_regular_file",
+                    format!(
+                        "Readback verification failed for '{}': target is not a regular file.",
+                        target.display()
+                    ),
+                ))
+            }
+            _ => Err(map_io_error(
+                err,
+                &format!("Failed to open '{}' for readback", target.display()),
+            )),
+        };
+    }
+    let file = unsafe { fs::File::from_raw_fd(raw_fd) };
+    let meta = file.metadata().map_err(|e| {
+        map_io_error(
+            e,
+            &format!("Failed to inspect '{}' during readback", target.display()),
+        )
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(CliError::io(
+            "readback_not_regular_file",
+            format!(
+                "Readback verification failed for '{}': target is not a regular file.",
+                target.display()
+            ),
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| {
+            map_io_error(
+                e,
+                &format!("Failed to read '{}' during readback", target.display()),
+            )
+        })?;
+    if buf.len() > max_bytes {
+        return Err(CliError::io(
+            "readback_too_large",
+            format!(
+                "Readback verification failed for '{}': file exceeded size limit ({} bytes).",
+                target.display(),
+                max_bytes
+            ),
+        ));
+    }
+    Ok(buf)
+}
+
+fn write_atomic_durable_pinned_under_with_hooks<F1, F2>(
+    base_dir: &Path,
+    target: &Path,
+    content: &[u8],
+    before_rename_hook: F1,
+    after_rename_hook: F2,
+) -> CliResult<()>
+where
+    F1: FnOnce(),
+    F2: FnOnce(),
+{
+    ensure_no_symlink_components_under(base_dir, target)?;
+    let raw_parent = target.parent().ok_or_else(|| {
+        CliError::data(format!(
+            "Target path '{}' has no parent directory.",
+            target.display()
+        ))
+    })?;
+    let parent_dir = if raw_parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        raw_parent
+    };
+    let leaf = target.file_name().ok_or_else(|| {
+        CliError::data(format!(
+            "Target path '{}' has no file name.",
+            target.display()
+        ))
+    })?;
+    if !is_single_normal_filename(leaf.as_bytes()) {
+        return Err(CliError::data(format!(
+            "Target path '{}' has an invalid file name.",
+            target.display()
+        )));
+    }
+    let file_name = leaf
+        .to_str()
+        .ok_or_else(|| CliError::data("Invalid target file name."))?;
+    let c_leaf = CString::new(leaf.as_bytes()).map_err(|_| {
+        CliError::data(format!(
+            "Target path '{}' contains an invalid NUL byte.",
+            target.display()
+        ))
+    })?;
+
+    let Some(parent_fd) = open_existing_dir_nofollow(parent_dir)? else {
+        return Err(map_io_error(
+            std::io::Error::from(std::io::ErrorKind::NotFound),
+            &format!(
+                "Parent directory '{}' is not accessible",
+                parent_dir.display()
+            ),
+        ));
+    };
+    let (dir_dev, dir_ino) = stat_dir_fd(&parent_fd, parent_dir)?;
+
+    check_leaf_absent_or_regular_in_dir(&parent_fd, &c_leaf, target)?;
+    check_fault_injection("before_write", target)?;
+
+    let temp_name = format!("{file_name}{OWNED_TMP_MARKER}{}", Uuid::new_v4());
+    let temp_path = parent_dir.join(&temp_name);
+    let c_tmp = CString::new(temp_name.as_bytes())
+        .map_err(|_| CliError::data("Temporary file name contains an invalid NUL byte."))?;
+
+    let raw_tmp = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            c_tmp.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if raw_tmp < 0 {
+        return Err(map_io_error(
+            std::io::Error::last_os_error(),
+            &format!("Failed to create temporary file '{}'", temp_path.display()),
+        ));
+    }
+    let mut file = unsafe { fs::File::from_raw_fd(raw_tmp) };
+
+    let unlink_tmp_pinned = || unsafe {
+        let _ = libc::unlinkat(parent_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+    };
+
+    if let Err(e) = file.write_all(content) {
+        drop(file);
+        unlink_tmp_pinned();
+        return Err(map_io_error(
+            e,
+            &format!("Failed to write temporary file '{}'", temp_path.display()),
+        ));
+    }
+
+    if let Err(e) = check_fault_injection("before_fsync", target) {
+        drop(file);
+        unlink_tmp_pinned();
+        return Err(e);
+    }
+
+    if let Err(e) = file.sync_all() {
+        drop(file);
+        unlink_tmp_pinned();
+        return Err(map_io_error(
+            e,
+            &format!("Failed to fsync temporary file '{}'", temp_path.display()),
+        ));
+    }
+
+    drop(file);
+
+    if let Err(e) = check_fault_injection("before_rename", target) {
+        unlink_tmp_pinned();
+        return Err(e);
+    }
+
+    before_rename_hook();
+
+    if let Err(drift_err) = verify_dir_still_pinned(parent_dir, dir_dev, dir_ino) {
+        unlink_tmp_pinned();
+        return Err(dir_identity_changed_error(
+            "Parent directory identity changed before atomic rename",
+            &drift_err,
+        ));
+    }
+    if let Err(e) = check_leaf_absent_or_regular_in_dir(&parent_fd, &c_leaf, target) {
+        unlink_tmp_pinned();
+        return Err(e);
+    }
+
+    let ren_rc = unsafe {
+        libc::renameat(
+            parent_fd.as_raw_fd(),
+            c_tmp.as_ptr(),
+            parent_fd.as_raw_fd(),
+            c_leaf.as_ptr(),
+        )
+    };
+    if ren_rc != 0 {
+        let err = std::io::Error::last_os_error();
+        unlink_tmp_pinned();
+        return Err(map_io_error(
+            err,
+            &format!("Failed to atomically replace '{}'", target.display()),
+        ));
+    }
+
+    after_rename_hook();
+
+    check_fault_injection("sync_parent_dir", target)?;
+    fsync_pinned_dir_fd(&parent_fd, parent_dir)?;
+
+    if let Err(drift_err) = verify_dir_still_pinned(parent_dir, dir_dev, dir_ino) {
+        return Err(dir_identity_changed_error(
+            "Parent directory identity changed after atomic rename",
+            &drift_err,
+        ));
+    }
+
+    check_fault_injection("after_rename", target)?;
+
+    let max_rb = content.len().max(MAX_STORE_FILE_BYTES);
+    let actual = readback_regular_file_pinned(&parent_fd, &c_leaf, target, max_rb)?;
+    if actual != content {
+        return Err(CliError::io(
+            "readback_mismatch",
+            format!(
+                "Readback verification mismatch for '{}' (expected {} bytes, got {} bytes).",
+                target.display(),
+                content.len(),
+                actual.len()
+            ),
+        ));
+    }
+
+    if let Err(drift_err) = verify_dir_still_pinned(parent_dir, dir_dev, dir_ino) {
+        return Err(dir_identity_changed_error(
+            "Parent directory identity changed during atomic readback",
+            &drift_err,
+        ));
+    }
+
+    Ok(())
+}
+
 /// Durable single-file atomic write per Blueprint §3.2:
 /// 1. `symlink_metadata` check on both parent directory and target rejecting symlinks, directories, FIFOs, etc.
 /// 2. Same-directory unique `.tmp.<uuid>` created with `0600` + `O_NOFOLLOW` + `create_new(true)`.
@@ -1051,7 +1475,12 @@ pub fn remove_regular_file_durable_under(
                 target.display()
             )));
         }
-        verify_dir_still_pinned(parent_dir, dir_dev, dir_ino)?;
+        if let Err(drift_err) = verify_dir_still_pinned(parent_dir, dir_dev, dir_ino) {
+            return Err(dir_identity_changed_error(
+                "Parent directory identity changed before atomic removal",
+                &drift_err,
+            ));
+        }
         let unlink_rc = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), c_leaf.as_ptr(), 0) };
         if unlink_rc == 0 {
             removed = true;
@@ -1083,7 +1512,12 @@ pub fn remove_regular_file_durable_under(
         }
     }
 
-    verify_dir_still_pinned(parent_dir, dir_dev, dir_ino)?;
+    if let Err(drift_err) = verify_dir_still_pinned(parent_dir, dir_dev, dir_ino) {
+        return Err(dir_identity_changed_error(
+            "Parent directory identity changed after atomic removal",
+            &drift_err,
+        ));
+    }
     check_fault_injection("sync_parent_dir", target)?;
     fsync_pinned_dir_fd(&parent_fd, parent_dir)?;
 
@@ -1230,6 +1664,174 @@ pub fn confirm_dir_entries_durable_under(
     verify_dir_still_pinned(parent_dir, dir_dev, dir_ino)?;
     fsync_pinned_dir_fd(&parent_fd, parent_dir)?;
     Ok(())
+}
+
+/// Confirm via ONE pinned parent directory FD that `target` is a real regular file, read its
+/// bounded bytes from that opened descriptor, durably sync BOTH the file descriptor and its pinned
+/// parent directory (`sync_parent_dir` + `fsync_pinned_dir_fd`), and verify neither the directory
+/// identity nor the directory entry's `(dev, ino)` drifted during confirmation.
+pub fn confirm_regular_file_and_parent_durable_under(
+    base_dir: &Path,
+    target: &Path,
+    max_bytes: usize,
+    label: &str,
+) -> CliResult<Vec<u8>> {
+    ensure_no_symlink_components_under(base_dir, target)?;
+    let raw_parent = target.parent().ok_or_else(|| {
+        CliError::data(format!(
+            "{label} '{}' has no parent directory.",
+            target.display()
+        ))
+    })?;
+    let parent_dir = if raw_parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        raw_parent
+    };
+    let leaf = target.file_name().ok_or_else(|| {
+        CliError::data(format!("{label} '{}' has no file name.", target.display()))
+    })?;
+    if !is_single_normal_filename(leaf.as_bytes()) {
+        return Err(CliError::data(format!(
+            "{label} '{}' has an invalid file name.",
+            target.display()
+        )));
+    }
+    let c_leaf = CString::new(leaf.as_bytes()).map_err(|_| {
+        CliError::data(format!(
+            "{label} '{}' contains an invalid NUL byte.",
+            target.display()
+        ))
+    })?;
+
+    let Some(parent_fd) = open_existing_dir_nofollow(parent_dir)? else {
+        return Err(map_io_error(
+            std::io::Error::from(std::io::ErrorKind::NotFound),
+            &format!(
+                "Parent directory '{}' for {label} is not accessible",
+                parent_dir.display()
+            ),
+        ));
+    };
+    let (dir_dev, dir_ino) = stat_dir_fd(&parent_fd, parent_dir)?;
+
+    let raw_fd = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            c_leaf.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return match err.raw_os_error() {
+            Some(c) if c == libc::ELOOP || c == libc::ENOTDIR || c == libc::ENXIO => {
+                Err(CliError::data(format!(
+                    "Refusing to sync non-regular {label} '{}'.",
+                    target.display()
+                )))
+            }
+            _ => Err(map_io_error(
+                err,
+                &format!(
+                    "Cannot open {label} '{}' for durability sync",
+                    target.display()
+                ),
+            )),
+        };
+    }
+    let file = unsafe { fs::File::from_raw_fd(raw_fd) };
+    let meta = file.metadata().map_err(|e| {
+        map_io_error(
+            e,
+            &format!(
+                "Cannot inspect {label} '{}' for durability sync",
+                target.display()
+            ),
+        )
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(CliError::data(format!(
+            "Refusing to sync non-regular {label} '{}'.",
+            target.display()
+        )));
+    }
+    let (file_dev, file_ino) = (meta.dev(), meta.ino());
+
+    let mut buf = Vec::new();
+    file.try_clone()
+        .map_err(|e| map_io_error(e, &format!("Cannot read {label} '{}'", target.display())))?
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| map_io_error(e, &format!("Cannot read {label} '{}'", target.display())))?;
+    if buf.len() > max_bytes {
+        return Err(CliError::data(format!(
+            "{label} '{}' exceeded maximum size ({max_bytes} bytes).",
+            target.display()
+        )));
+    }
+
+    file.sync_all().map_err(|e| {
+        map_io_error(
+            e,
+            &format!("Failed to fsync {label} '{}'", target.display()),
+        )
+    })?;
+    drop(file);
+
+    let check_leaf_same_inode = || -> CliResult<()> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::fstatat(
+                parent_fd.as_raw_fd(),
+                c_leaf.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            return Err(map_io_error(
+                std::io::Error::last_os_error(),
+                &format!(
+                    "Cannot verify {label} '{}' entry after sync",
+                    target.display()
+                ),
+            ));
+        }
+        #[allow(clippy::unnecessary_cast)]
+        let same = (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+            && (st.st_dev as u64) == file_dev
+            && (st.st_ino as u64) == file_ino;
+        if !same {
+            return Err(CliError::partial_commit(
+                "recovery_incomplete",
+                format!(
+                    "{label} '{}' changed identity during durability confirmation; switch journal preserved.",
+                    target.display()
+                ),
+            ));
+        }
+        Ok(())
+    };
+
+    check_leaf_same_inode()?;
+    if let Err(drift_err) = verify_dir_still_pinned(parent_dir, dir_dev, dir_ino) {
+        return Err(dir_identity_changed_error(
+            "Parent directory identity changed before durability sync",
+            &drift_err,
+        ));
+    }
+    check_fault_injection("sync_parent_dir", target)?;
+    fsync_pinned_dir_fd(&parent_fd, parent_dir)?;
+    check_leaf_same_inode()?;
+    if let Err(drift_err) = verify_dir_still_pinned(parent_dir, dir_dev, dir_ino) {
+        return Err(dir_identity_changed_error(
+            "Parent directory identity changed after durability sync",
+            &drift_err,
+        ));
+    }
+
+    Ok(buf)
 }
 
 /// Confirm via pinned `openat`/`fstatat(AT_SYMLINK_NOFOLLOW)` and parent directory `fsync` that
@@ -1749,5 +2351,129 @@ mod tests {
         let _ = fs::remove_file(&temp_path);
         assert_eq!(commit_err.error_code, "target_already_exists");
         assert_eq!(fs::read(&existing).unwrap(), b"original-bytes");
+    }
+
+    #[test]
+    fn synthetic_v131_r2_p1_02_pinned_write_rejects_dir_swap_before_and_after_rename_and_nonregular_leaf(
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let gemini = home.join(".gemini");
+        fs::create_dir_all(&gemini).unwrap();
+        let target = gemini.join("jetski-standalone-oauth-token");
+
+        // 1. Happy path creates 0600 file and atomically replaces it via pinned parent FD.
+        write_atomic_durable_pinned_under(&home, &target, b"{\"v\":1}").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"{\"v\":1}");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        write_atomic_durable_pinned_under(&home, &target, b"{\"v\":2}").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"{\"v\":2}");
+
+        // 2. Rejects symlink leaf, directory leaf, FIFO leaf, and symlinked parent dir.
+        let outside = tmp.path().join("outside.txt");
+        fs::write(&outside, b"keep-outside").unwrap();
+        let link_leaf = gemini.join("link-slot");
+        std::os::unix::fs::symlink(&outside, &link_leaf).unwrap();
+        let err_link = write_atomic_durable_pinned_under(&home, &link_leaf, b"bad").unwrap_err();
+        assert_eq!(err_link.error_code, "data_error");
+        assert_eq!(fs::read(&outside).unwrap(), b"keep-outside");
+
+        let fifo_leaf = gemini.join("fifo-slot");
+        let c_fifo = CString::new(fifo_leaf.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let err_fifo = write_atomic_durable_pinned_under(&home, &fifo_leaf, b"bad").unwrap_err();
+        assert_eq!(err_fifo.error_code, "data_error");
+
+        let dir_leaf = gemini.join("dir-slot");
+        fs::create_dir(&dir_leaf).unwrap();
+        let err_dir = write_atomic_durable_pinned_under(&home, &dir_leaf, b"bad").unwrap_err();
+        assert_eq!(err_dir.error_code, "data_error");
+
+        let sym_home = tmp.path().join("sym-home");
+        fs::create_dir_all(&sym_home).unwrap();
+        let sym_gemini = sym_home.join(".gemini");
+        std::os::unix::fs::symlink(&gemini, &sym_gemini).unwrap();
+        let err_parent_link = write_atomic_durable_pinned_under(
+            &sym_home,
+            &sym_gemini.join("jetski-standalone-oauth-token"),
+            b"bad",
+        )
+        .unwrap_err();
+        assert_eq!(err_parent_link.error_code, "data_error");
+
+        // 3. Parent directory swapped BEFORE `renameat`: rejects with exit 7 + `dir_identity_changed`
+        //    so callers skip disk compensation and preserve `switch_journal.json`, unlinks temp
+        //    strictly inside the original pinned FD, and writes ZERO bytes into swapped-in dir!
+        let swapped_old = home.join(".gemini.old-before");
+        let err_swap_before = write_atomic_durable_pinned_under_with_hooks(
+            &home,
+            &target,
+            b"{\"v\":3}",
+            || {
+                fs::rename(&gemini, &swapped_old).unwrap();
+                fs::create_dir(&gemini).unwrap();
+            },
+            || {},
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_swap_before.exit_code,
+            crate::error::ExitCode::PartialCommitOrRecovery
+        );
+        assert_eq!(err_swap_before.error_code, "recovery_incomplete");
+        assert!(is_dir_identity_drift_error(&err_swap_before));
+        assert!(
+            !target.exists(),
+            "swapped-in directory MUST NOT receive any file on pre-rename drift"
+        );
+        assert_eq!(
+            fs::read(swapped_old.join("jetski-standalone-oauth-token")).unwrap(),
+            b"{\"v\":2}"
+        );
+        let leftover_temps: Vec<String> = fs::read_dir(&swapped_old)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(OWNED_TMP_MARKER))
+            .collect();
+        assert!(
+            leftover_temps.is_empty(),
+            "temp file MUST be unlinked via original pinned FD on pre-rename drift: {leftover_temps:?}"
+        );
+
+        // 4. Parent directory swapped AFTER `renameat`: returns PartialCommitOrRecovery (exit 7)
+        //    so callers preserve `switch_journal.json`, and NEVER touches swapped-in replacement dir!
+        let gemini2 = home.join(".gemini2");
+        let swapped_after = home.join(".gemini2.old-after");
+        fs::create_dir_all(&gemini2).unwrap();
+        let target2 = gemini2.join("jetski-standalone-oauth-token");
+        write_atomic_durable_pinned_under(&home, &target2, b"{\"v\":10}").unwrap();
+        let err_swap_after = write_atomic_durable_pinned_under_with_hooks(
+            &home,
+            &target2,
+            b"{\"v\":11}",
+            || {},
+            || {
+                fs::rename(&gemini2, &swapped_after).unwrap();
+                fs::create_dir(&gemini2).unwrap();
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_swap_after.exit_code,
+            crate::error::ExitCode::PartialCommitOrRecovery
+        );
+        assert_eq!(err_swap_after.error_code, "recovery_incomplete");
+        assert!(
+            !target2.exists(),
+            "swapped-in replacement directory MUST NOT be touched after post-rename drift"
+        );
+        assert_eq!(
+            fs::read(swapped_after.join("jetski-standalone-oauth-token")).unwrap(),
+            b"{\"v\":11}"
+        );
     }
 }

@@ -916,6 +916,11 @@ pub async fn refresh_active_slot_quota_detailed(
 ) -> Result<ActiveSlotQuotaRefreshOutcome, RefreshActiveSlotError> {
     let clock = AnchoredClock::new(now_unix);
     let paths = repo.paths();
+    if paths.slot_kind.is_app() {
+        return Err(RefreshActiveSlotError::Cli(CliError::usage(
+            "Live quota refresh delegates to official `agy -p \"/usage\"`, which reads the `cli` slot. Pass `--slot cli` to refresh quota via `agy`, or omit `--refresh` to view cached quotas.",
+        )));
+    }
 
     let (active_id, pre_index_rev, pre_selected_id) =
         resolve_active_official_slot_account_id_detailed(repo, backend, expected_account_id)?;

@@ -3531,3 +3531,336 @@ exit 0
     );
     assert_eq!(q_imp.last_updated, seeded_reimport_quota_ts);
 }
+
+#[test]
+fn synthetic_v131_app_slot_end_to_end_policy_3a_switch_sync_back_process_and_guards() {
+    let env = IsolatedEnv::new();
+    let now = jiff::Timestamp::now().as_second();
+
+    // 1. Simulate WSL2 Antigravity App install: ONLY `~/.gemini/jetski-standalone-oauth-token`
+    //    and `~/.antigravity-server/bin/2.36.0/language_server` exist (NO `~/.gemini/antigravity-cli/`).
+    let gemini_dir = env.home.join(".gemini");
+    fs::create_dir_all(&gemini_dir).unwrap();
+    fs::set_permissions(&gemini_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let app_slot_file = gemini_dir.join("jetski-standalone-oauth-token");
+    let initial_app_payload = serde_json::json!({
+        "token": {
+            "access_token": "ya29.app-alice-v1",
+            "token_type": "Bearer",
+            "refresh_token": "1//RT_APP_ALICE_V1",
+            "expiry": "2099-01-01T00:00:00Z",
+            "expires_in": 3599
+        },
+        "auth_method": "consumer",
+        "id_token_email": "alice@example.com",
+        "writer_id": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    });
+    fs::write(
+        &app_slot_file,
+        serde_json::to_vec(&initial_app_payload).unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&app_slot_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let ls_dir = env.home.join(".antigravity-server/bin/2.36.0");
+    fs::create_dir_all(&ls_dir).unwrap();
+    let ls_bin = ls_dir.join("language_server");
+    fs::write(&ls_bin, b"synthetic-language-server").unwrap();
+
+    // 2. Default `--slot auto` auto-selects `app`, NEVER creates `~/.gemini/antigravity-cli/`,
+    //    and `status` detects `~/.antigravity-server/bin/2.36.0/language_server` (when app dir override is unset).
+    let st_app = env
+        .cli_cmd()
+        .env_remove("AGY_SWITCH_CLI_ANTIGRAVITY_APP_DIR")
+        .env("WSL_DISTRO_NAME", "Ubuntu")
+        .args(["--json", "status"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        st_app.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&st_app.stderr)
+    );
+    let st_j: serde_json::Value = serde_json::from_slice(&st_app.stdout).unwrap();
+    assert_eq!(st_j["slot"], "app");
+    assert_eq!(st_j["backend"], "file");
+    assert_eq!(st_j["slot_initialized"], true);
+    assert!(st_j["dbus_keyring_warning"].is_null());
+    assert_eq!(st_j["antigravity_app_probe"]["found"], true);
+    assert_eq!(st_j["antigravity_app_probe"]["version"], "2.36.0");
+    assert!(
+        !env.home.join(".gemini/antigravity-cli").exists(),
+        "App-only auto mode must NEVER create ~/.gemini/antigravity-cli/"
+    );
+
+    // 3. Offline `accounts add --from-local` imports directly from `jetski-standalone-oauth-token`!
+    let imp_local = env
+        .cli_cmd()
+        .args([
+            "--json",
+            "accounts",
+            "add",
+            "--from-local",
+            "--label",
+            "wsl-main",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        imp_local.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&imp_local.stderr)
+    );
+    let imp_j: serde_json::Value = serde_json::from_slice(&imp_local.stdout).unwrap();
+    assert_eq!(imp_j["local_source"], "app_session_file");
+    let alice_id = imp_j["account"]["id"].as_str().unwrap().to_string();
+    assert_eq!(imp_j["account"]["email"], "alice@example.com");
+
+    // Seed Bob in the store
+    let repo = env.repo();
+    let bob = common::make_synthetic_account(
+        "acc-app-bob",
+        "bob@example.com",
+        "1//RT_APP_BOB_V1",
+        now + 7200,
+        now,
+    );
+    repo.with_write_lock(|tx| tx.upsert_account(bob, false, now))
+        .unwrap();
+
+    // 4. Simulate Antigravity App rotating Alice's RT on disk before switching to Bob ->
+    //    `switch` MUST sync back Alice's rotated RT AND write valid `jetski-standalone-oauth-token` for Bob!
+    let rotated_alice = serde_json::json!({
+        "token": {
+            "access_token": "ya29.app-alice-v2",
+            "token_type": "Bearer",
+            "refresh_token": "1//RT_APP_ALICE_V2_ROTATED",
+            "expiry": "2099-02-01T00:00:00Z",
+            "expires_in": 3600
+        },
+        "auth_method": "consumer",
+        "id_token_email": "alice@example.com",
+        "writer_id": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+    });
+    fs::write(&app_slot_file, serde_json::to_vec(&rotated_alice).unwrap()).unwrap();
+
+    let sw_bob = env
+        .cli_cmd()
+        .args(["--json", "switch", "bob@example.com"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        sw_bob.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&sw_bob.stderr)
+    );
+    let alice_after = repo.read_account_unchecked(&alice_id).unwrap();
+    assert_eq!(
+        alice_after.token.refresh_token,
+        "1//RT_APP_ALICE_V2_ROTATED"
+    );
+    assert!(alice_after.last_switched_out_at.is_some());
+
+    let bob_on_disk: serde_json::Value =
+        serde_json::from_slice(&fs::read(&app_slot_file).unwrap()).unwrap();
+    assert_eq!(bob_on_disk["token"]["refresh_token"], "1//RT_APP_BOB_V1");
+    assert_eq!(bob_on_disk["id_token_email"], "bob@example.com");
+    assert_eq!(bob_on_disk["auth_method"], "consumer");
+    assert!(bob_on_disk["token"]["expires_in"].as_i64().unwrap() > 0);
+    assert_eq!(bob_on_disk["writer_id"].as_str().unwrap().len(), 43);
+    assert_eq!(
+        fs::metadata(&app_slot_file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(!env.home.join(".gemini/antigravity-cli").exists());
+
+    // 5. Synthetic `/proc/<pid>` with running WSL2 Antigravity App `language_server` hub backend:
+    //    `current` reports `unmanaged_running`, `switch` warns, `--require-idle` exits 8 (`active_app_running`)!
+    let fake_pid_dir = env.proc_dir.join("42424");
+    fs::create_dir_all(&fake_pid_dir).unwrap();
+    fs::write(
+        fake_pid_dir.join("stat"),
+        "42424 (language_server) S 1 42424 42424 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 123456 1000 10",
+    )
+    .unwrap();
+    fs::write(fake_pid_dir.join("comm"), "language_server\n").unwrap();
+    std::os::unix::fs::symlink(&ls_bin, fake_pid_dir.join("exe")).unwrap();
+    let app_cmdline = format!(
+        "{}\0--standalone\0--override_ide_name\0antigravity\0--subclient_type\0hub\0--app_data_dir\0antigravity\0--exit_on_stdin_close\0",
+        ls_bin.display()
+    );
+    fs::write(fake_pid_dir.join("cmdline"), app_cmdline.as_bytes()).unwrap();
+
+    let cur_app = env.cli_cmd().arg("current").output().unwrap();
+    assert_eq!(cur_app.status.code(), Some(0));
+    let cur_txt = String::from_utf8_lossy(&cur_app.stdout);
+    assert!(
+        cur_txt.contains("Active app slot  : matched (bob@example.com"),
+        "{cur_txt}"
+    );
+    assert!(
+        cur_txt.contains("Live app runtime : unmanaged_running (pids=[42424])"),
+        "{cur_txt}"
+    );
+
+    let req_idle = env
+        .cli_cmd()
+        .args(["--json", "switch", "alice@example.com", "--require-idle"])
+        .output()
+        .unwrap();
+    assert_eq!(req_idle.status.code(), Some(8));
+    let req_err: serde_json::Value = serde_json::from_slice(&req_idle.stderr).unwrap();
+    assert_eq!(req_err["error_code"], "active_app_running");
+
+    // Default switch while App is running succeeds with explicit close-and-reopen warning!
+    let sw_warn = env
+        .cli_cmd()
+        .args(["--json", "switch", "alice@example.com"])
+        .output()
+        .unwrap();
+    assert_eq!(sw_warn.status.code(), Some(0));
+    let sw_warn_j: serde_json::Value = serde_json::from_slice(&sw_warn.stdout).unwrap();
+    assert!(sw_warn_j["switch"]["runtime_warning"]
+        .as_str()
+        .unwrap()
+        .contains("close Antigravity App"));
+    fs::remove_dir_all(&fake_pid_dir).unwrap();
+
+    // 6. Guardrails on `app` slot: `--backend dual/keyring`, `run -- agy`, `refresh`, `quota --refresh` exit 2!
+    for bad_args in [
+        vec!["--slot", "app", "--backend", "dual", "--json", "status"],
+        vec!["--slot", "app", "--backend", "keyring", "--json", "status"],
+        vec!["--slot", "app", "--json", "refresh"],
+        vec!["--slot", "app", "--json", "quota", "--refresh"],
+        vec!["--slot", "app", "--json", "run", "--", "agy", "--version"],
+    ] {
+        let out = env.cli_cmd().args(&bad_args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {bad_args:?}, got stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 7. Policy 3A ambiguity when BOTH `cli` and `app` slot files exist -> `--slot auto` exits 2!
+    env.init_agy_slot_dir();
+    let cli_slot_file = env
+        .home
+        .join(".gemini/antigravity-cli/antigravity-oauth-token");
+    fs::write(&cli_slot_file, fs::read(&app_slot_file).unwrap()).unwrap();
+    fs::set_permissions(&cli_slot_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let amb_out = env.cli_cmd().args(["--json", "status"]).output().unwrap();
+    assert_eq!(amb_out.status.code(), Some(2));
+    let amb_err: serde_json::Value = serde_json::from_slice(&amb_out.stderr).unwrap();
+    assert_eq!(amb_err["error_code"], "ambiguous_slot");
+
+    // Explicit `--slot app`, `AGY_SWITCH_CLI_SLOT=app`, and `config.json` `"slot": "app"` all disambiguate cleanly!
+    let via_flag = env
+        .cli_cmd()
+        .args(["--slot", "app", "--json", "status"])
+        .output()
+        .unwrap();
+    assert_eq!(via_flag.status.code(), Some(0));
+    let via_env = env
+        .cli_cmd()
+        .env("AGY_SWITCH_CLI_SLOT", "app")
+        .args(["--json", "status"])
+        .output()
+        .unwrap();
+    assert_eq!(via_env.status.code(), Some(0));
+
+    // Pure-store `accounts list` still succeeds even when both slot files coexist!
+    let list_ok = env
+        .cli_cmd()
+        .args(["--json", "accounts", "list"])
+        .output()
+        .unwrap();
+    assert_eq!(list_ok.status.code(), Some(0));
+
+    // 8. Cross-slot journal guard: interrupted `app` journal fails closed (exit 7) under `--slot cli`,
+    //    and reconciles cleanly under `--slot app`!
+    let app_bytes = fs::read(&app_slot_file).unwrap();
+    let app_dig = agy_switch_cli::session::payload::bytes_sha256_hex(&app_bytes);
+    let app_paths = env
+        .paths()
+        .with_slot_kind(agy_switch_cli::paths::SlotKind::App);
+    let app_journal = agy_switch_cli::session::journal::SwitchJournal::new_prepared(
+        "op-app-cross-slot".into(),
+        Some("acc-app-bob".into()),
+        alice_id.clone(),
+        Some(app_dig.clone()),
+        now,
+    )
+    .with_slot_kind(agy_switch_cli::paths::SlotKind::App);
+    let mut committed_app_j = app_journal;
+    committed_app_j.phase = agy_switch_cli::session::journal::JournalPhase::CommittedSlot;
+    committed_app_j.target_slot_digest = Some(app_dig);
+    repo.with_write_lock(|_| {
+        agy_switch_cli::session::journal::write_journal(&app_paths, &committed_app_j)
+    })
+    .unwrap();
+
+    let wrong_slot_status = env
+        .cli_cmd()
+        .args(["--slot", "cli", "--json", "status"])
+        .output()
+        .unwrap();
+    assert_eq!(wrong_slot_status.status.code(), Some(7));
+    let wrong_slot_sw = env
+        .cli_cmd()
+        .args(["--slot", "cli", "--json", "switch", "bob@example.com"])
+        .output()
+        .unwrap();
+    assert_eq!(wrong_slot_sw.status.code(), Some(7));
+    assert!(app_paths.switch_journal_file().exists());
+
+    let right_slot_reconcile = env
+        .cli_cmd()
+        .args([
+            "--slot",
+            "app",
+            "--json",
+            "accounts",
+            "enable",
+            "bob@example.com",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        right_slot_reconcile.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&right_slot_reconcile.stderr)
+    );
+    assert!(!app_paths.switch_journal_file().exists());
+
+    // 9. `accounts delete --force --clear-active-slot` on `--slot app` clears ONLY `jetski-standalone-oauth-token`
+    //    and leaves `cli` slot untouched!
+    let del_app = env
+        .cli_cmd()
+        .args([
+            "--slot",
+            "app",
+            "--json",
+            "accounts",
+            "delete",
+            &alice_id,
+            "--force",
+            "--clear-active-slot",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        del_app.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&del_app.stderr)
+    );
+    assert!(!app_slot_file.exists());
+    assert!(cli_slot_file.exists());
+}

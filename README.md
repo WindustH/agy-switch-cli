@@ -1,6 +1,6 @@
 # `agy-switch-cli`
 
-面向 **Linux 无头环境（SSH 服务器、Docker 容器、WSL2、CI）** 的官方 Antigravity CLI（`agy`）多账号管理、配额查看、本地用量统计与离线凭据切换工具。
+面向 **Linux 无头环境（SSH 服务器、Docker 容器、Windows WSL2、CI）** 的官方 Antigravity CLI（`agy`）与 Antigravity App WSL/独立槽位多账号管理、配额查看、本地用量统计与离线凭据切换工具。
 
 > [!IMPORTANT]
 > **开源许可证与非商业使用声明（`CC-BY-NC-SA-4.0`）**  
@@ -13,12 +13,13 @@
 
 ## 核心特性
 
-- **纯静态单包全特性开箱即用**：彻底剥离 Tauri / GTK / WebKit，每个架构仅提供**单一完整预编译 `musl` 压缩包**（100% 纯静态单文件 ELF，零外部 `.so` 依赖），同时内置全部 CLI 命令、本地用量统计 `stats`、SSH 交互式看板 `tui` 与纯 Rust D-Bus 系统钥匙串协议栈；默认 `--backend auto` 在无头服务器自动使用本地文件模式（`file`），在 Linux 图形桌面自动启用钥匙串与文件事务性双写（`dual`），亦支持显式指定 `file`、`keyring` 或 `dual`。
-- **离线优先切号与按需官方 CLI 查额**：彻底移除 Google 内部接口直连、自定义请求头伪造与后台自动轮换；日常 `switch`、`run` 切槽与 `accounts add --from-local` 均为纯本地零网络操作，切出前自动回采当前槽位中由官方 `agy` 刷新或轮换的最新凭据；按需查额统一委托本机已安装的官方 `agy -p "/usage" --output-format json` 对当前活跃官方槽位执行。
+- **纯静态单包全特性开箱即用**：彻底剥离 Tauri / GTK / WebKit，每个架构仅提供**单一完整预编译 `musl` 压缩包**（100% 纯静态单文件 ELF，零外部 `.so` 依赖），同时内置全部 CLI 命令、本地用量统计 `stats`、SSH 交互式看板 `tui` 与纯 Rust D-Bus 系统钥匙串协议栈；默认 `--backend auto` 在无头服务器与空壳 D-Bus 的 WSL2 中自动使用本地文件模式（`file`，只读检查 `ListNames` 且不激活休眠钥匙串），在 Linux 图形桌面自动启用钥匙串与文件事务性双写（`dual`），亦支持显式指定 `file`、`keyring` 或 `dual`。
+- **原生兼容 `agy` CLI 与 WSL2 Antigravity App 2.x 双槽位（`--slot auto|cli|app`）**：默认 `--slot auto` 自动识别当前环境中的单一凭据槽位（`cli` 对应 `~/.gemini/antigravity-cli/antigravity-oauth-token`，`app` 对应 Antigravity App 2.x 独立/WSL 后端 `~/.gemini/jetski-standalone-oauth-token`），当两份槽位文件共存时按安全原则拒绝盲猜并提示显式指定 `--slot` 或在 `config.json` 固定 `"slot"`；操作 `app` 槽位时自动扫描 `.antigravity-server/.../language_server` 后端进程状态，并在 WSL2 下支持安全拉起宿主机浏览器与过滤 `/mnt/<盘符>/` 路径。
+- **离线优先切号与按需官方 CLI 查额**：彻底移除 Google 内部接口直连、自定义请求头伪造与后台自动轮换；日常 `switch`、`run` 切槽与 `accounts add --from-local` 均为纯本地零网络操作，切出前自动回采当前槽位中刷新或轮换的最新凭据；按需查额统一委托本机已安装的官方 `agy -p "/usage" --output-format json` 对 `cli` 活跃槽位执行。
 - **无浏览器 OAuth 登录与零丢码保护**：显式 `auth login` / `auth reauthorize` 与裸 `refresh_token` 导入按需访问 Google 标准 OAuth 端点（不附加自定义 `User-Agent`）；默认免端口监听直接粘贴回调 URL 登录（亦可加 `--ssh` 开启本地端口转发回调）；令牌签发后立即以 `0600` 权限落盘并建立 `66,048` 级防回退指纹库，网络中断可通过 `auth pending --resume` 无损续传。
-- **清晰的手动切号与极简 SSH 交互看板**：
-  - *重要事实*：官方 `agy` 与 ACP 客户端均在启动或新建对话时一次性加载内存凭据，切换凭据槽位**对切换后新启动的 `agy` 进程（或新开的对话）立即生效**，已运行中的旧 `agy` 会话保持启动时的登录态而不被打断。
-  - 可通过 `tui` 终端看板（按池展示当前活跃号配额、主表以 `Last Used (dur)` 追踪各账号最近使用与单次停留时长）或 `switch` 随时切号后直接运行 `agy`，亦可使用可选的 `agy-switch-cli run` 指定 `--account` 或 `--backend file` 包装启动 `agy`。
+- **清晰的手动切号与紧凑对齐的 CLI / TUI 看板**：
+  - *重要事实*：官方 `agy` 与 ACP 客户端均在启动或新建对话时一次性加载内存凭据，切换 `cli` 槽位**对切换后新启动的 `agy` 进程（或新开的对话）立即生效**；切换 WSL2 Antigravity App `app` 槽位后，需关闭并重新打开 Antigravity App 生效。
+  - 可通过 `tui` 终端看板（顶栏右对齐倒计时、`i` 详情卡三档窄窗自适应、`current` 与详情卡统一双列圆点模型展示、主表以 `Last Used (dur)` 追踪各账号最近使用与单次停留时长）或 `switch` 随时切号，亦可使用可选的 `agy-switch-cli run` 指定 `--account` 或 `--backend file` 包装启动 `agy`。
 
 ---
 
@@ -29,7 +30,7 @@
 可直接在终端按当前 CPU 架构（`uname -m` 自动输出 `x86_64` 或 `aarch64`）从本仓库 Releases 下载对应的 `.tar.gz` 压缩包与校验文件（也可在浏览器访问 Releases 页面手动下载），无论在远程 SSH 服务器、Docker 容器、WSL2 还是开启了 GNOME Keyring / KDE Wallet 的 Linux 图形桌面上均可直接使用：
 
 ```bash
-VER=v1.3.0
+VER=v1.3.1
 ARCH="$(uname -m)"   # x86_64 或 aarch64
 curl -fLO "https://github.com/MatrixC7/agy-switch-cli/releases/download/${VER}/agy-switch-cli-${VER}-${ARCH}-unknown-linux-musl.tar.gz"
 curl -fLO "https://github.com/MatrixC7/agy-switch-cli/releases/download/${VER}/agy-switch-cli-${VER}-${ARCH}-unknown-linux-musl.tar.gz.sha256"
@@ -67,7 +68,7 @@ agy-switch-cli status
 
 # 2. 登录添加账号（默认零配置手动粘贴回调 URL；如需本地监听可加 --ssh）
 agy-switch-cli auth login --label "primary"
-# 若本机官方 agy 已登录（或桌面端与 agy 在系统钥匙串中共用登录条目），也可纯本地离线读取当前 agy 凭据入库（不读取桌面端独立的 jetski-standalone-oauth-token 回退文件）：
+# 若本机官方 agy（cli 槽位）或 WSL2 Antigravity App（app 槽位）已登录，也可纯本地离线读取当前槽位凭据入库：
 # agy-switch-cli accounts add --from-local --label "local"
 # 或从原桌面版 ~/.antigravity_tools 只读迁移已有账号（不修改原目录）：
 # agy-switch-cli accounts import --from-legacy
@@ -91,16 +92,16 @@ agy-switch-cli tui
 
 | 命令                                                   | 用途说明                                                                           |
 |:------------------------------------------------------ |:---------------------------------------------------------------------------------- |
-| `agy-switch-cli status`                                | 只读巡检生效后端、本地仓库、事务日志、槽位初始化、本机官方 `agy` 与已安装桌面端 Antigravity App 版本 |
-| `agy-switch-cli auth login [--ssh]`                    | 通过 PKCE (`S256`) 添加新 Google 账号（默认粘贴回调 URL；重新授权用 `reauthorize`） |
-| `agy-switch-cli accounts list / add / import / export` | 查看账号详情与排序（`--move`/`--order`）、纯本地离线导入本机官方槽位已登录号（`--from-local`）或文件/标准输入 Token（`--from-file`/`--from-stdin`）、导入导出备份 |
-| `agy-switch-cli current`                               | 查看当前生效身份、运行中进程状态及该账号的模型或对齐后的模型分组信息 |
-| `agy-switch-cli quota [--refresh \| <ID\|EMAIL> \| --all]` | 查看全部配额池的双窗口（`Weekly` + `5h`）配额进度表；加 `--refresh` 委托官方 `agy -p "/usage"` 刷新当前活跃官方槽位并展示；不带 `--refresh` 时支持按账号或 `--all` 纯只读查看缓存 |
-| `agy-switch-cli refresh [<ACTIVE_ID\|EMAIL>]`          | 委托本机官方 `agy -p "/usage"` 刷新当前活跃官方槽位配额，并纯本地回采刷新后的最新令牌 |
+| `agy-switch-cli status`                                | 只读巡检生效后端、生效槽位（`cli`/`app`）、本地仓库、事务日志、槽位初始化、本机官方 `agy` 与 Antigravity App（含 WSL2 后端）版本 |
+| `agy-switch-cli auth login [--ssh]`                    | 通过 PKCE (`S256`) 添加新 Google 账号（默认粘贴回调 URL；重新授权用 `reauthorize`；`--open-browser` 在 WSL2 下支持安全拉起宿主机浏览器） |
+| `agy-switch-cli accounts list / add / import / export` | 查看账号详情与排序（`--move`/`--order`）、纯本地离线导入本机当前槽位已登录号（`--from-local`）或文件/标准输入 Token（`--from-file`/`--from-stdin`）、导入导出备份 |
+| `agy-switch-cli current`                               | 查看当前生效槽位身份、运行中进程状态（`agy` 或 App `language_server`）及按双列圆点对齐的模型分组信息 |
+| `agy-switch-cli quota [--refresh \| <ID\|EMAIL> \| --all]` | 查看全部配额池的紧凑双窗口（`Weekly` + `5h`）配额进度表；加 `--refresh` 委托官方 `agy -p "/usage"` 刷新当前活跃 `cli` 槽位并展示；不带 `--refresh` 时支持按账号或 `--all` 纯只读查看缓存 |
+| `agy-switch-cli refresh [<ACTIVE_ID\|EMAIL>]`          | 委托本机官方 `agy -p "/usage"` 刷新当前活跃 `cli` 槽位配额，并纯本地回采刷新后的最新令牌 |
 | `agy-switch-cli stats summary / list [--watch]`        | 纯本地只读聚合官方 CLI/桌面端（`--source all\|cli\|app`）模型 Token 用量与 `TTFT`/`TPS` 分位统计（`summary`），或列出最近请求明细（`list`），支持 `--watch [秒数]` 实时看板刷新（按 `Tab` 切换视图） |
-| `agy-switch-cli switch <ID\|EMAIL>`                    | 纯本地离线切换官方活跃槽位（切出前自动回采当前槽位最新令牌并记录切换时间；默认 `auto` 自动适配无头 `file` 与桌面钥匙串 `dual` 双写） |
-| `agy-switch-cli [--backend file] run [--account ...] -- agy ...` | 可选方式：纯本地离线按指定账号或指定后端包装启动 `agy`；显式启用 `file` 后端时自动为子进程屏蔽桌面 D-Bus 钥匙串 |
-| `agy-switch-cli tui`                                   | 打开 SSH 交互式终端看板（顶部按池分行展示当前活跃号双窗口余量与重置倒计时，主表精简展示 `# \| Sel \| [ID] \| Email \| Last Used (dur) \| State`；支持 `↑/↓` 与 `g/G` 浏览、`Space` 多选联动、`[/]` 调序、`i` 可滚动详情/分组说明、仅在活跃 `*` 行按 `r` 委托官方 `agy` 刷新、`e/E` 与 `d/D` 启停、`l` 改备注、`o/O` `0600` 导出与 `x`+`y` 删号） |
+| `agy-switch-cli [--slot auto\|cli\|app] switch <ID\|EMAIL>` | 纯本地离线切换官方活跃槽位（支持 `cli` 与 WSL2 Antigravity App `app` 槽位，切出前自动回采最新令牌并记录切换时间；`cli` 槽位默认 `auto` 自动适配无头 `file` 与桌面钥匙串 `dual` 双写） |
+| `agy-switch-cli [--backend file] run [--account ...] -- agy ...` | 可选方式：纯本地离线按指定账号或指定后端包装启动 `agy`（仅适用 `cli` 槽位）；显式启用 `file` 后端时自动为子进程屏蔽桌面 D-Bus 钥匙串 |
+| `agy-switch-cli tui`                                   | 打开 SSH 交互式终端看板（顶部按池分行展示当前活跃号双窗口余量与右对齐倒计时，主表精简展示 `# \| Sel \| [ID] \| Email \| Last Used (dur) \| State`；支持 `↑/↓` 与 `g/G` 浏览、`Space` 多选联动、`[/]` 调序、`i` 三档窄窗自适应可滚动详情与双列圆点分组、在 `cli` 槽位活跃 `*` 行按 `r` 委托官方 `agy` 刷新、`e/E` 与 `d/D` 启停、`l` 改备注、`o/O` `0600` 导出与 `x`+`y` 删号） |
 
 **关于 `--json` 机器输出与 `0..=8` 稳定退出码的边界说明**：
 - 全屏交互看板 `tui` 与实时刷新模式 `stats ... --watch` 均与 `--json` 互斥并返回退出码 `2`。
@@ -111,7 +112,7 @@ agy-switch-cli tui
 
 ## 详细文档导航
 
-- **[完整使用、配置与部署手册 (`docs/user-guide.md`)](docs/user-guide.md)**：安装指南、四种凭据后端（`auto`/`dual`/`file`/`keyring`）、全量命令与退出码参考、`config.json` 代理与自定义 OAuth 客户端配置、常见问题排查、`v1.2.x` 升级旧服务清理及完整卸载清单。
+- **[完整使用、配置与部署手册 (`docs/user-guide.md`)](docs/user-guide.md)**：安装指南、双槽位（`cli`/`app`）与四种凭据后端（`auto`/`dual`/`file`/`keyring`）、全量命令与退出码参考、`config.json` 配置、Windows WSL2 使用与排障专章、常见问题排查、`v1.2.x` 升级旧服务清理及完整卸载清单。
 - **[技术架构、安全机制与验收台账 (`docs/architecture-and-verification.md`)](docs/architecture-and-verification.md)**：目录拓扑、四级单向锁与授权世代防回退设计、零写入 SQLite VFS 原理、跨架构构建与诚实验收边界说明。
 - **[重构溯源与第三方合规声明 (`PROVENANCE.md`)](PROVENANCE.md)** ＆ **[许可证全文 (`LICENSE`)](LICENSE)**。
 
@@ -135,7 +136,7 @@ systemctl --user daemon-reload 2>/dev/null || true
 rm -rf ~/.local/share/agy-switch-cli ~/.cache/agy-switch-cli ~/.local/state/agy-switch-cli
 ```
 
-完整目录清单、`v1.2.x` 升级清理步骤及避免误删官方 `~/.gemini` 凭据的详细说明见[完整使用手册第 8 节](docs/user-guide.md#8-完整卸载与本地遗留文件清理清单)。
+完整目录清单、`v1.2.x` 升级清理步骤及避免误删官方 `~/.gemini` 凭据的详细说明见[完整使用手册第 9 节](docs/user-guide.md#9-完整卸载与本地遗留文件清理清单)。
 
 ---
 

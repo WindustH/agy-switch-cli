@@ -21,15 +21,17 @@ use crate::oauth::refresh::{
     resume_pending_auth_records, OAuthEndpoints,
 };
 use crate::oauth::registry::OAuthClientRegistry;
-use crate::paths::HeadlessPaths;
+use crate::paths::{
+    resolve_slot_kind_for_home, validate_slot_choice_syntax, HeadlessPaths, SlotChoice, SlotKind,
+};
 use crate::quota::official_cli::refresh_active_slot_quota_via_official_cli_with_proxy;
 use crate::session::backend::{
     detect_dbus_session_socket_warning, read_local_active_session_token,
-    resolve_credential_backend_with_config, validate_backend_choice, BackendChoice,
-    CredentialBackend, FileSessionBackend, SlotInspectState,
+    resolve_credential_backend_for_slot, validate_backend_choice, BackendChoice, CredentialBackend,
+    FileSessionBackend, SlotInspectState,
 };
 use crate::session::journal::{
-    diagnose_journal_replicas_with_intent, read_journal_full_readonly,
+    diagnose_journal_replicas_with_slot_and_intent, read_journal_full_readonly,
     reconcile_pending_journal_before_write, JournalDiagnosis,
 };
 use crate::session::payload::{resolve_session_identity, ExtractedSessionToken};
@@ -47,8 +49,8 @@ use crate::switching::runner::run_managed_agy;
 use crate::transport::client::{HttpTransport, ReqwestTransport};
 use crate::transport::proxy::{ProxyMode, SubprocessProxyOverride};
 use crate::transport::user_agent::{
-    probe_local_agy_for_status, probe_local_antigravity_app_for_status, LocalAgyProbeOutcome,
-    LocalAntigravityAppProbeOutcome, CLI_PKG_VERSION,
+    is_wsl_environment, probe_local_agy_for_status, probe_local_antigravity_app_for_status,
+    resolve_agy_executable, LocalAgyProbeOutcome, LocalAntigravityAppProbeOutcome, CLI_PKG_VERSION,
 };
 use serde::Serialize;
 use std::fs;
@@ -72,39 +74,106 @@ fn command_uses_backend(cmd: &Commands) -> bool {
     }
 }
 
+fn command_directly_uses_slot(cmd: &Commands) -> bool {
+    match cmd {
+        Commands::Status
+        | Commands::Current
+        | Commands::Switch(_)
+        | Commands::Run(_)
+        | Commands::Refresh(_)
+        | Commands::Tui => true,
+        Commands::Quota(args) => args.refresh,
+        Commands::Accounts(AccountsCommand::Add(args)) => args.from_local,
+        Commands::Accounts(AccountsCommand::Delete(args)) => args.clear_active_slot,
+        _ => false,
+    }
+}
+
 pub async fn dispatch(cli: Cli) -> CliResult<i32> {
-    let paths = HeadlessPaths::resolve(cli.data_dir.as_deref())?;
+    let base_paths = HeadlessPaths::resolve(cli.data_dir.as_deref())?;
     if cli.backend.is_some() || std::env::var_os("AGY_SWITCH_CLI_BACKEND").is_some() {
         validate_backend_choice(cli.backend.as_deref(), None)?;
     }
-    let repo = StoreRepository::new(paths.clone());
-    let mut explicit_file_backend = false;
-    let backend_box: Box<dyn CredentialBackend> = if matches!(cli.command, Commands::Status) {
-        let cfg_backend = repo.read_config().ok().and_then(|c| c.backend);
-        resolve_credential_backend_with_config(cli.backend.as_deref(), cfg_backend.as_deref())?
-    } else if command_uses_backend(&cli.command) {
-        let cfg = repo.read_config()?;
-        let choice = validate_backend_choice(cli.backend.as_deref(), cfg.backend.as_deref())?;
-        explicit_file_backend = choice == BackendChoice::File;
-        resolve_credential_backend_with_config(cli.backend.as_deref(), cfg.backend.as_deref())?
+    if cli.slot.is_some() || std::env::var_os("AGY_SWITCH_CLI_SLOT").is_some() {
+        validate_slot_choice_syntax(cli.slot.as_deref(), None)?;
+    }
+    let base_repo = StoreRepository::new(base_paths.clone());
+
+    let (cfg_backend, cfg_slot) = if matches!(cli.command, Commands::Status) {
+        let cfg = base_repo.read_config().ok();
+        (
+            cfg.as_ref().and_then(|c| c.backend.clone()),
+            cfg.as_ref().and_then(|c| c.slot.clone()),
+        )
     } else if matches!(cli.command, Commands::Stats(_)) {
-        match repo.read_config() {
-            Ok(cfg) => {
-                validate_backend_choice(cli.backend.as_deref(), cfg.backend.as_deref())?;
-            }
+        match base_repo.read_config() {
+            Ok(cfg) => (cfg.backend, cfg.slot),
             Err(e) if e.message.contains("Unsupported `backend` setting") => {
                 return Err(CliError::data(
                     "Unsupported `backend` setting in `config.json`. Supported values: `auto`, `dual`, `file`, `keyring`.",
                 ));
             }
-            Err(_) => {
-                validate_backend_choice(cli.backend.as_deref(), None)?;
+            Err(e) if e.message.contains("Unsupported `slot` setting") => {
+                return Err(CliError::data(
+                    "Unsupported `slot` setting in `config.json`. Supported values: `auto`, `cli`, `app`.",
+                ));
+            }
+            Err(_) => (None, None),
+        }
+    } else {
+        let cfg = base_repo.read_config()?;
+        (cfg.backend, cfg.slot)
+    };
+
+    let slot_choice = validate_slot_choice_syntax(cli.slot.as_deref(), cfg_slot.as_deref())?;
+    let slot_kind = match slot_choice {
+        SlotChoice::Cli => SlotKind::Cli,
+        SlotChoice::App => SlotKind::App,
+        SlotChoice::Auto => {
+            if command_directly_uses_slot(&cli.command)
+                || (command_uses_backend(&cli.command)
+                    && fs::symlink_metadata(base_paths.switch_journal_file()).is_ok())
+            {
+                resolve_slot_kind_for_home(
+                    &base_paths.home_dir,
+                    SlotChoice::Auto,
+                    resolve_agy_executable().is_some(),
+                )?
+            } else {
+                SlotKind::Cli
             }
         }
-        Box::new(FileSessionBackend)
+    };
+    let paths = base_paths.with_slot_kind(slot_kind);
+    let repo = StoreRepository::new(paths.clone());
+
+    let mut explicit_file_backend = false;
+    let backend_box: Box<dyn CredentialBackend> = if matches!(cli.command, Commands::Status) {
+        resolve_credential_backend_for_slot(
+            cli.backend.as_deref(),
+            cfg_backend.as_deref(),
+            paths.slot_kind,
+        )?
+    } else if command_uses_backend(&cli.command) {
+        let choice = validate_backend_choice(cli.backend.as_deref(), cfg_backend.as_deref())?;
+        explicit_file_backend = choice == BackendChoice::File;
+        resolve_credential_backend_for_slot(
+            cli.backend.as_deref(),
+            cfg_backend.as_deref(),
+            paths.slot_kind,
+        )?
     } else {
-        let cfg = repo.read_config()?;
-        validate_backend_choice(cli.backend.as_deref(), cfg.backend.as_deref())?;
+        validate_backend_choice(cli.backend.as_deref(), cfg_backend.as_deref())?;
+        if paths.slot_kind.is_app()
+            && matches!(
+                validate_backend_choice(cli.backend.as_deref(), cfg_backend.as_deref())?,
+                BackendChoice::Dual | BackendChoice::Keyring
+            )
+        {
+            return Err(CliError::usage(
+                "Credential slot `app` (`~/.gemini/jetski-standalone-oauth-token`) is file-backed and does not use Linux Secret Service keyring. Pass `--backend auto` or `--backend file`.",
+            ));
+        }
         Box::new(FileSessionBackend)
     };
     let backend: &dyn CredentialBackend = backend_box.as_ref();
@@ -742,11 +811,19 @@ pub async fn dispatch(cli: Cli) -> CliResult<i32> {
                 if let Some(ref warn) = outcome.validation_warning {
                     eprintln!("{}", terminal_text(warn));
                 }
-                println!(
-                    "Switched active agy credential slot to {} ({}). New `agy` invocations will use this account.",
-                    terminal_text(&outcome.target_account_id),
-                    terminal_text(&outcome.target_email)
-                );
+                if paths.slot_kind.is_app() {
+                    println!(
+                        "Switched active Antigravity App credential slot to {} ({}). Reopen Antigravity App (after closing any running session) to use this account.",
+                        terminal_text(&outcome.target_account_id),
+                        terminal_text(&outcome.target_email)
+                    );
+                } else {
+                    println!(
+                        "Switched active agy credential slot to {} ({}). New `agy` invocations will use this account.",
+                        terminal_text(&outcome.target_account_id),
+                        terminal_text(&outcome.target_email)
+                    );
+                }
             }
             Ok(ExitCode::Ok.as_i32())
         }
@@ -771,6 +848,11 @@ pub async fn dispatch(cli: Cli) -> CliResult<i32> {
             let mut refreshed_active_id: Option<String> = None;
             let mut refreshed_validation_blocked = false;
             if args.refresh {
+                if paths.slot_kind.is_app() {
+                    return Err(CliError::usage(
+                        "Live quota refresh delegates to official `agy -p \"/usage\"`, which reads the `cli` slot. Pass `--slot cli` to refresh quota via `agy`, or omit `--refresh` to view cached quotas.",
+                    ));
+                }
                 let cfg = repo.read_config()?;
                 let _ = SubprocessProxyOverride::resolve(cli.proxy.as_deref(), Some(&cfg.network))?;
                 reconcile_pending_journal_before_write(&repo, backend, now_unix)?;
@@ -957,6 +1039,11 @@ pub async fn dispatch(cli: Cli) -> CliResult<i32> {
             Ok(ExitCode::Ok.as_i32())
         }
         Commands::Refresh(args) => {
+            if paths.slot_kind.is_app() {
+                return Err(CliError::usage(
+                    "Live quota refresh delegates to official `agy -p \"/usage\"`, which reads the `cli` slot. Pass `--slot cli` to refresh quota via `agy`.",
+                ));
+            }
             let cfg = repo.read_config()?;
             let _ = SubprocessProxyOverride::resolve(cli.proxy.as_deref(), Some(&cfg.network))?;
             reconcile_pending_journal_before_write(&repo, backend, now_unix)?;
@@ -1435,7 +1522,7 @@ struct CurrentDiagnosticView {
     view: StatusViewDto,
     journal_diag: JournalDiagnosis,
     supported_models: Option<Vec<String>>,
-    group_descriptions: Vec<(String, String)>,
+    display_groups: Vec<DisplayQuotaGroup>,
     has_model_source_acc: bool,
 }
 
@@ -1451,10 +1538,11 @@ fn collect_current_view(
     let session_identity = resolve_session_identity(slot_state, &snap);
     let runtime_state = observe_runtime_state(paths);
     let journal_full = read_journal_full_readonly(paths)?;
-    let journal_diag = diagnose_journal_replicas_with_intent(
+    let journal_diag = diagnose_journal_replicas_with_slot_and_intent(
         journal_full.as_ref().map(|(j, _, _)| j),
         journal_full.as_ref().and_then(|(_, m, _)| m.as_ref()),
         journal_full.as_ref().is_some_and(|(_, _, c)| *c),
+        paths.slot_kind,
         &replica_state,
     );
 
@@ -1471,8 +1559,8 @@ fn collect_current_view(
         .and_then(|a| a.quota.as_ref())
         .filter(|q| !is_empty_quota_placeholder(q));
     let supported_models = effective_quota.map(extract_supported_models);
-    let group_descriptions = effective_quota
-        .map(extract_quota_group_descriptions)
+    let display_groups = effective_quota
+        .map(extract_display_quota_groups)
         .unwrap_or_default();
     let has_model_source_acc = model_source_acc.is_some();
 
@@ -1488,7 +1576,7 @@ fn collect_current_view(
         view,
         journal_diag,
         supported_models,
-        group_descriptions,
+        display_groups,
         has_model_source_acc,
     })
 }
@@ -1500,8 +1588,11 @@ fn handle_current(
     now_unix: i64,
 ) -> CliResult<()> {
     let current = collect_current_view(repo, backend, now_unix)?;
+    let paths = repo.paths();
     if json_mode {
         print_json(&serde_json::json!({
+            "slot": paths.slot_kind.as_str(),
+            "slot_path": paths.active_slot_file.to_string_lossy().into_owned(),
             "selected_account": current.view.selected_account,
             "session_identity": current.view.session_identity,
             "runtime_state": current.view.runtime_state,
@@ -1534,21 +1625,27 @@ fn handle_current(
             }
             None => println!("Selected account : none"),
         }
+        let (slot_row_label, runtime_row_label) = if paths.slot_kind.is_app() {
+            ("Active app slot  :", "Live app runtime :")
+        } else {
+            ("Active agy slot  :", "Live agy runtime :")
+        };
         println!(
-            "Active agy slot  : {}",
+            "{slot_row_label} {}",
             format_session_identity_human(&current.view.session_identity)
         );
         println!(
-            "Live agy runtime : {}",
+            "{runtime_row_label} {}",
             format_runtime_state_human(&current.view.runtime_state)
         );
         if current.journal_diag != JournalDiagnosis::Clean {
             println!("Pending journal  : {:?}", current.journal_diag);
         }
         if current.has_model_source_acc {
-            for line in format_supported_models_or_groups_human(
+            for line in format_supported_models_or_display_groups_human(
                 current.supported_models.as_deref(),
-                &current.group_descriptions,
+                &current.display_groups,
+                detect_stdout_terminal_cols(),
             ) {
                 println!("{line}");
             }
@@ -1602,10 +1699,11 @@ async fn handle_status(
     let replica_state = backend.inspect_replicas(paths);
     let slot_state = replica_state.effective_slot_state();
     let journal_diag = match read_journal_full_readonly(paths) {
-        Ok(journal_full) => diagnose_journal_replicas_with_intent(
+        Ok(journal_full) => diagnose_journal_replicas_with_slot_and_intent(
             journal_full.as_ref().map(|(j, _, _)| j),
             journal_full.as_ref().and_then(|(_, m, _)| m.as_ref()),
             journal_full.as_ref().is_some_and(|(_, _, c)| *c),
+            paths.slot_kind,
             &replica_state,
         ),
         Err(err) if err.exit_code == ExitCode::PartialCommitOrRecovery => {
@@ -1616,9 +1714,17 @@ async fn handle_status(
         }
         Err(err) => return Err(err),
     };
-    let dbus_warning = (!backend.uses_keyring())
+    let dbus_warning = (!paths.slot_kind.is_app() && !backend.uses_keyring())
         .then(detect_dbus_session_socket_warning)
         .flatten();
+    let keyring_warning = if replica_state.uses_keyring {
+        match &replica_state.keyring {
+            Some(SlotInspectState::Unverified(detail)) => Some(detail.clone()),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let agy_probe = probe_local_agy_for_status().await;
     let app_probe = probe_local_antigravity_app_for_status();
 
@@ -1672,6 +1778,8 @@ async fn handle_status(
     let report = serde_json::json!({
         "cli_version": CLI_PKG_VERSION,
         "backend": backend.name(),
+        "slot": paths.slot_kind.as_str(),
+        "slot_path": paths.active_slot_file.to_string_lossy().into_owned(),
         "store_ok": store_ok,
         "store_error": snap_res.as_ref().err().map(|e| &e.message),
         "pending_auth_ok": pending_auth_res.is_ok() && pending_auth_warnings.is_empty(),
@@ -1687,6 +1795,7 @@ async fn handle_status(
         "slot_initialized": slot_initialized,
         "slot_corrupt": slot_corrupt,
         "dbus_keyring_warning": dbus_warning,
+        "keyring_warning": keyring_warning,
         "agy_probe": agy_json,
         "antigravity_app_probe": app_json,
     });
@@ -1746,6 +1855,11 @@ async fn handle_status(
     } else {
         println!("agy-switch-cli status (v{CLI_PKG_VERSION})");
         println!("  Backend:           {}", backend.name());
+        println!(
+            "  Slot:              {} ({})",
+            paths.slot_kind.as_str(),
+            terminal_text(&paths.active_slot_file.to_string_lossy())
+        );
         println!("  Store status:      OK");
         println!("  Journal status:    {:?}", journal_diag);
         println!("  Slot initialized:  {}", slot_initialized);
@@ -1780,6 +1894,9 @@ async fn handle_status(
         }
         if let Some(ref w) = dbus_warning {
             println!("  D-Bus note:        {}", terminal_text(w));
+        }
+        if let Some(ref kw) = keyring_warning {
+            println!("  Keyring note:      {}", terminal_text(kw));
         }
     }
 
@@ -1903,6 +2020,92 @@ async fn handle_auth_reauthorize(
     Ok(())
 }
 
+pub(crate) fn is_safe_google_oauth_open_url(raw: &str) -> bool {
+    if raw.is_empty()
+        || raw
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '`'))
+    {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    parsed.scheme() == "https"
+        && parsed.host_str() == Some("accounts.google.com")
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.path().starts_with("/o/oauth2/")
+}
+
+fn find_in_path(binary_name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(binary_name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+pub(crate) fn plan_browser_open_commands(
+    auth_url: &str,
+    is_wsl: bool,
+    wslview_bin: Option<PathBuf>,
+    rundll32_bin: Option<PathBuf>,
+) -> Vec<(PathBuf, Vec<String>)> {
+    if !is_safe_google_oauth_open_url(auth_url) {
+        return Vec::new();
+    }
+    let mut cmds = Vec::new();
+    if is_wsl {
+        if let Some(wv) = wslview_bin {
+            cmds.push((wv, vec![auth_url.to_string()]));
+        }
+        if let Some(rd) = rundll32_bin {
+            cmds.push((
+                rd,
+                vec![
+                    "url.dll,FileProtocolHandler".to_string(),
+                    auth_url.to_string(),
+                ],
+            ));
+        }
+    }
+    cmds.push((PathBuf::from("xdg-open"), vec![auth_url.to_string()]));
+    cmds
+}
+
+fn open_oauth_url_in_browser(auth_url: &str) {
+    let is_wsl = is_wsl_environment();
+    let wslview_bin = if is_wsl {
+        find_in_path("wslview")
+    } else {
+        None
+    };
+    let rundll32_bin = if is_wsl {
+        find_in_path("rundll32.exe").or_else(|| {
+            let sys32 = PathBuf::from("/mnt/c/Windows/System32/rundll32.exe");
+            sys32.is_file().then_some(sys32)
+        })
+    } else {
+        None
+    };
+    for (prog, args) in plan_browser_open_commands(auth_url, is_wsl, wslview_bin, rundll32_bin) {
+        if std::process::Command::new(&prog)
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
+        {
+            return;
+        }
+    }
+}
+
 async fn execute_interactive_oauth_code_flow(
     client: crate::oauth::registry::OAuthClientConfig,
     requested_port: Option<u16>,
@@ -1921,12 +2124,7 @@ async fn execute_interactive_oauth_code_flow(
             ),
         );
         if open_browser {
-            let _ = std::process::Command::new("xdg-open")
-                .arg(&session.auth_url)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
+            open_oauth_url_in_browser(&session.auth_url);
         }
         write_interactive_prompt(
             json_mode,
@@ -1952,12 +2150,7 @@ async fn execute_interactive_oauth_code_flow(
     );
 
     if open_browser {
-        let _ = std::process::Command::new("xdg-open")
-            .arg(&session.auth_url)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
+        open_oauth_url_in_browser(&session.auth_url);
     }
 
     let code = wait_for_loopback_callback(listener, &session.state, OAUTH_FLOW_TIMEOUT).await?;
@@ -2593,5 +2786,64 @@ mod tests {
         .unwrap();
         assert_eq!(alice3.last_switched_in_at, Some(t0 + 2000));
         assert_eq!(alice3.last_switched_out_at, None);
+    }
+
+    #[test]
+    fn wsl_browser_open_planner_enforces_google_oauth_allowlist_and_order() {
+        let ok_url = "https://accounts.google.com/o/oauth2/v2/auth?client_id=cid&redirect_uri=http%3A%2F%2F127.0.0.1%3A54545%2Foauth-callback&state=abc&code_challenge=xyz";
+        assert!(is_safe_google_oauth_open_url(ok_url));
+
+        // Non-WSL launches only `xdg-open`
+        let linux_cmds = plan_browser_open_commands(ok_url, false, None, None);
+        assert_eq!(
+            linux_cmds,
+            vec![(PathBuf::from("xdg-open"), vec![ok_url.to_string()])]
+        );
+
+        // WSL with both `wslview` and `rundll32.exe`: tries `wslview` -> `rundll32.exe` -> `xdg-open`
+        let wsl_both = plan_browser_open_commands(
+            ok_url,
+            true,
+            Some(PathBuf::from("/usr/bin/wslview")),
+            Some(PathBuf::from("/mnt/c/Windows/System32/rundll32.exe")),
+        );
+        assert_eq!(
+            wsl_both,
+            vec![
+                (PathBuf::from("/usr/bin/wslview"), vec![ok_url.to_string()]),
+                (
+                    PathBuf::from("/mnt/c/Windows/System32/rundll32.exe"),
+                    vec![
+                        "url.dll,FileProtocolHandler".to_string(),
+                        ok_url.to_string()
+                    ],
+                ),
+                (PathBuf::from("xdg-open"), vec![ok_url.to_string()]),
+            ]
+        );
+
+        // Strict URL allowlist rejects non-Google, non-HTTPS, credentials, quotes, whitespace, control chars
+        for bad_url in [
+            "http://accounts.google.com/o/oauth2/v2/auth?state=1",
+            "https://evil.example/o/oauth2/v2/auth?state=1",
+            "https://accounts.google.com/other/path",
+            "https://user:pass@accounts.google.com/o/oauth2/v2/auth",
+            "https://accounts.google.com/o/oauth2/v2/auth?state=1\"calc.exe",
+            "https://accounts.google.com/o/oauth2/v2/auth?state=1\ncalc",
+            "https://accounts.google.com/o/oauth2/v2/auth?state=1 calc",
+            "",
+        ] {
+            assert!(
+                !is_safe_google_oauth_open_url(bad_url),
+                "should reject {bad_url}"
+            );
+            assert!(plan_browser_open_commands(
+                bad_url,
+                true,
+                Some(PathBuf::from("/usr/bin/wslview")),
+                Some(PathBuf::from("/mnt/c/Windows/System32/rundll32.exe")),
+            )
+            .is_empty());
+        }
     }
 }

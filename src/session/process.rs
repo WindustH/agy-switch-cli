@@ -1,6 +1,6 @@
 use crate::domain::account::{RuntimeState, STORE_SCHEMA_VERSION};
 use crate::error::{CliError, CliResult};
-use crate::paths::{normalize_components, HeadlessPaths};
+use crate::paths::{normalize_components, HeadlessPaths, SlotKind};
 use crate::store::fs_atomic::{
     ensure_no_symlink_components_under, ensure_private_dir, read_regular_file_opt_bounded,
     write_atomic_durable,
@@ -284,7 +284,13 @@ pub fn is_lease_alive(proc_dir: &Path, lease: &ProcessLease) -> bool {
 /// Fail-closed read-only runtime process observation (`Idle`, `ManagedRunning`, `UnmanagedRunning`, `Unverified`) per Blueprint §2.2 & §7.1.
 /// Any inability to enumerate `proc_dir`, inspect `leases_dir`, or read a live same-UID candidate returns `RuntimeState::Unverified`
 /// (NEVER silently falling back to `Idle`)!
+/// Dispatches strictly by `paths.slot_kind`:
+/// - `SlotKind::Cli`: managed `agy` leases + unmanaged same-UID `agy` processes;
+/// - `SlotKind::App`: same-UID Antigravity App backend (`language_server` with `--override_ide_name antigravity` and `--subclient_type hub`).
 pub fn observe_runtime_state(paths: &HeadlessPaths) -> RuntimeState {
+    if paths.slot_kind == SlotKind::App {
+        return observe_app_runtime_state();
+    }
     let proc_dir = proc_root();
     match fs::metadata(&proc_dir) {
         Ok(meta) if meta.is_dir() => {}
@@ -494,6 +500,209 @@ pub fn observe_runtime_state(paths: &HeadlessPaths) -> RuntimeState {
             count: pids.len(),
             account_ids,
             pids,
+        };
+    }
+
+    RuntimeState::Idle
+}
+
+const OVERRIDE_IDE_NAME_FLAGS: [&str; 4] = [
+    "--override_ide_name",
+    "--override-ide-name",
+    "-override_ide_name",
+    "-override-ide-name",
+];
+const SUBCLIENT_TYPE_FLAGS: [&str; 4] = [
+    "--subclient_type",
+    "--subclient-type",
+    "-subclient_type",
+    "-subclient-type",
+];
+
+fn path_indicates_antigravity_language_server(path: &Path) -> bool {
+    let raw_str = path.to_string_lossy();
+    let clean = raw_str.strip_suffix(" (deleted)").unwrap_or(&raw_str);
+    let clean_path = Path::new(clean);
+    let fname_ok = clean_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == "language_server" || n.starts_with("language_server"));
+    if !fname_ok {
+        return false;
+    }
+    clean_path.components().any(|c| match c {
+        std::path::Component::Normal(part) => part
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .contains("antigravity"),
+        _ => false,
+    })
+}
+
+fn flag_equals_value(args: &[String], flag_names: &[&str], expected_value: &str) -> bool {
+    let mut idx = 1usize;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if arg == "--" {
+            break;
+        }
+        for flag in flag_names {
+            if arg == *flag {
+                if let Some(val) = args.get(idx + 1) {
+                    if val.eq_ignore_ascii_case(expected_value) {
+                        return true;
+                    }
+                }
+            } else if let Some(rest) = arg.strip_prefix(flag) {
+                if let Some(val) = rest.strip_prefix('=') {
+                    if val.eq_ignore_ascii_case(expected_value) {
+                        return true;
+                    }
+                }
+            }
+        }
+        idx += 1;
+    }
+    false
+}
+
+/// Inspect a candidate same-UID `language_server` process's NUL-delimited `/proc/<pid>/cmdline`
+/// (and optional `/proc/<pid>/exe` target) to determine whether it is an active Antigravity App
+/// hub backend (`.antigravity-server/.../language_server` with `--override_ide_name antigravity`
+/// and `--subclient_type hub`).
+pub(crate) fn is_antigravity_app_backend_cmdline(
+    cmdline_bytes: &[u8],
+    exe_path: Option<&Path>,
+) -> Result<bool, &'static str> {
+    let args: Vec<String> = cmdline_bytes
+        .split(|&b| b == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .collect();
+    if args.is_empty() {
+        return Err("empty command line");
+    }
+    let path_matches = exe_path.is_some_and(path_indicates_antigravity_language_server)
+        || path_indicates_antigravity_language_server(Path::new(&args[0]));
+    if !path_matches {
+        return Ok(false);
+    }
+    let ide_ok = flag_equals_value(&args, &OVERRIDE_IDE_NAME_FLAGS, "antigravity");
+    let subclient_ok = flag_equals_value(&args, &SUBCLIENT_TYPE_FLAGS, "hub");
+    Ok(ide_ok && subclient_ok)
+}
+
+fn observe_app_runtime_state() -> RuntimeState {
+    let proc_dir = proc_root();
+    match fs::metadata(&proc_dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return RuntimeState::Unverified {
+                detail: format!("Process table '{}' is not a directory.", proc_dir.display()),
+            };
+        }
+        Err(e) => {
+            return RuntimeState::Unverified {
+                detail: format!("Process table '{}' is unavailable: {e}", proc_dir.display()),
+            };
+        }
+    }
+
+    let proc_entries = match fs::read_dir(&proc_dir) {
+        Ok(it) => it,
+        Err(e) => {
+            return RuntimeState::Unverified {
+                detail: format!(
+                    "Cannot enumerate process table '{}' ({e}).",
+                    proc_dir.display()
+                ),
+            };
+        }
+    };
+
+    let own_pid = std::process::id();
+    let current_uid = unsafe { libc::geteuid() };
+    let mut app_pids: BTreeSet<u32> = BTreeSet::new();
+
+    for entry_res in proc_entries {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(e) => {
+                return RuntimeState::Unverified {
+                    detail: format!("Process table iteration failed: {e}"),
+                };
+            }
+        };
+        let Some(name_str) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(pid) = name_str.parse::<u32>() else {
+            continue;
+        };
+        if pid == own_pid {
+            continue;
+        }
+
+        let pid_dir = proc_dir.join(&name_str);
+        let pid_meta = match fs::metadata(&pid_dir) {
+            Ok(m) => m,
+            Err(e) if is_proc_vanished_io(&e) => continue,
+            Err(e) => {
+                return RuntimeState::Unverified {
+                    detail: format!("Cannot stat process directory '{}': {e}", pid_dir.display()),
+                };
+            }
+        };
+        if pid_meta.uid() != current_uid {
+            continue;
+        }
+
+        let info = match inspect_proc_pid_strict(&proc_dir, pid) {
+            StrictProcOutcome::Alive(i) => i,
+            StrictProcOutcome::VanishedOrZombie => continue,
+            StrictProcOutcome::Unverified(detail) => {
+                return RuntimeState::Unverified { detail };
+            }
+        };
+
+        let is_candidate = match info.exe_basename.as_deref() {
+            Some(base) => base == "language_server" || base.starts_with("language_server"),
+            None => {
+                return RuntimeState::Unverified {
+                    detail: format!(
+                        "Cannot verify executable basename for same-UID process {pid}."
+                    ),
+                };
+            }
+        };
+        if !is_candidate {
+            continue;
+        }
+
+        let cmdline_bytes = match read_proc_cmdline_bounded(&pid_dir, pid) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => continue,
+            Err(detail) => return RuntimeState::Unverified { detail },
+        };
+        match is_antigravity_app_backend_cmdline(&cmdline_bytes, info.exe_path.as_deref()) {
+            Ok(true) => {
+                app_pids.insert(pid);
+            }
+            Ok(false) => {}
+            Err(reason) => {
+                return RuntimeState::Unverified {
+                    detail: format!(
+                        "Cannot verify Antigravity App backend command line for process {pid} ({reason})."
+                    ),
+                };
+            }
+        }
+    }
+
+    if !app_pids.is_empty() {
+        return RuntimeState::UnmanagedRunning {
+            pids: app_pids.into_iter().collect(),
+            managed_account_ids: Vec::new(),
         };
     }
 
@@ -1026,5 +1235,44 @@ mod tests {
                 "/home/alice/.gemini/antigravity-cli"
             ))
         );
+    }
+
+    #[test]
+    fn app_backend_cmdline_matcher_identifies_antigravity_server_hub_and_rejects_unrelated_servers()
+    {
+        let wsl_cmd = b"/home/alice/.antigravity-server/bin/2.36.0/language_server\0--standalone\0--override_ide_name\0antigravity\0--subclient_type\0hub\0--app_data_dir\0antigravity\0--exit_on_stdin_close\0";
+        assert_eq!(
+            is_antigravity_app_backend_cmdline(
+                wsl_cmd,
+                Some(Path::new(
+                    "/home/alice/.antigravity-server/bin/2.36.0/language_server"
+                ))
+            ),
+            Ok(true)
+        );
+
+        let eq_cmd = b"/home/alice/.antigravity-server/bin/2.36.0/language_server\0--override_ide_name=antigravity\0--subclient_type=hub\0";
+        assert_eq!(is_antigravity_app_backend_cmdline(eq_cmd, None), Ok(true));
+
+        // Unrelated LSP binary must NOT match
+        let unrelated =
+            b"/usr/bin/language_server\0--override_ide_name\0antigravity\0--subclient_type\0hub\0";
+        assert_eq!(
+            is_antigravity_app_backend_cmdline(
+                unrelated,
+                Some(Path::new("/usr/bin/language_server"))
+            ),
+            Ok(false)
+        );
+
+        // Missing `--subclient_type hub` must NOT match
+        let missing_hub = b"/home/alice/.antigravity-server/bin/2.36.0/language_server\0--override_ide_name\0antigravity\0";
+        assert_eq!(
+            is_antigravity_app_backend_cmdline(missing_hub, None),
+            Ok(false)
+        );
+
+        // Empty cmdline fails closed (`Err`)
+        assert!(is_antigravity_app_backend_cmdline(b"", None).is_err());
     }
 }

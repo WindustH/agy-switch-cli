@@ -1,6 +1,146 @@
 use crate::error::{CliError, CliResult};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Component, Path, PathBuf};
+
+/// Resolved active credential slot target:
+/// - `Cli`: `~/.gemini/antigravity-cli/antigravity-oauth-token` (official `agy` CLI + optional Linux keyring)
+/// - `App`: `~/.gemini/jetski-standalone-oauth-token` (Antigravity App 2.x standalone / WSL2 backend, pure file)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotKind {
+    #[default]
+    Cli,
+    App,
+}
+
+impl SlotKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cli => "cli",
+            Self::App => "app",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Cli => "agy CLI",
+            Self::App => "Antigravity App",
+        }
+    }
+
+    pub fn is_app(self) -> bool {
+        matches!(self, Self::App)
+    }
+}
+
+/// Configured credential slot selection (`--slot`, `AGY_SWITCH_CLI_SLOT`, or `config.json` `"slot"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SlotChoice {
+    #[default]
+    Auto,
+    Cli,
+    App,
+}
+
+impl SlotChoice {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Cli => "cli",
+            Self::App => "app",
+        }
+    }
+}
+
+/// Strictly parse a credential slot literal (`auto`, `cli`, or `app`).
+pub fn parse_slot_choice_literal(raw: &str) -> CliResult<SlotChoice> {
+    match raw {
+        "auto" => Ok(SlotChoice::Auto),
+        "cli" => Ok(SlotChoice::Cli),
+        "app" => Ok(SlotChoice::App),
+        _ => Err(CliError::usage(
+            "Unsupported credential slot. Supported values: `auto`, `cli`, `app`.",
+        )),
+    }
+}
+
+/// Strictly validate `--slot`, `AGY_SWITCH_CLI_SLOT`, and `config.json` `slot` syntax against
+/// the three exact literal values (`auto`, `cli`, `app`) with zero secret echoing.
+pub fn validate_slot_choice_syntax(
+    cli_slot: Option<&str>,
+    cfg_slot: Option<&str>,
+) -> CliResult<SlotChoice> {
+    let env_os = std::env::var_os("AGY_SWITCH_CLI_SLOT");
+    let chosen: &str = if let Some(cli_val) = cli_slot {
+        cli_val
+    } else if let Some(ref raw_env) = env_os {
+        raw_env.to_str().ok_or_else(|| {
+            CliError::usage("Unsupported credential slot. Supported values: `auto`, `cli`, `app`.")
+        })?
+    } else if let Some(cfg_val) = cfg_slot {
+        cfg_val
+    } else {
+        "auto"
+    };
+
+    parse_slot_choice_literal(chosen)
+}
+
+fn path_entry_exists_nofollow(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+/// Resolve `SlotChoice` into a concrete `SlotKind` purely read-only (never creating directories).
+/// Under `SlotChoice::Auto` (Policy 3A):
+/// - only `cli` slot file exists -> `Cli`;
+/// - only `app` slot file exists -> `App` (never creates `~/.gemini/antigravity-cli/`);
+/// - both slot files exist -> exit code 2 (`ambiguous_slot`) listing both paths with explicit `--slot` guidance;
+/// - neither exists -> `App` when `~/.gemini/antigravity/` or `~/.antigravity-server/` exists and `agy` is absent, else `Cli`.
+pub fn resolve_slot_kind_for_home(
+    home_dir: &Path,
+    choice: SlotChoice,
+    has_local_agy_bin: bool,
+) -> CliResult<SlotKind> {
+    match choice {
+        SlotChoice::Cli => Ok(SlotKind::Cli),
+        SlotChoice::App => Ok(SlotKind::App),
+        SlotChoice::Auto => {
+            let cli_file = home_dir
+                .join(".gemini")
+                .join("antigravity-cli")
+                .join("antigravity-oauth-token");
+            let app_file = home_dir
+                .join(".gemini")
+                .join("jetski-standalone-oauth-token");
+            let cli_exists = path_entry_exists_nofollow(&cli_file);
+            let app_exists = path_entry_exists_nofollow(&app_file);
+            match (cli_exists, app_exists) {
+                (true, false) => Ok(SlotKind::Cli),
+                (false, true) => Ok(SlotKind::App),
+                (true, true) => Err(CliError::new(
+                    crate::error::ExitCode::InvalidUsageOrAmbiguous,
+                    "ambiguous_slot",
+                    format!(
+                        "Both `cli` ('{}') and `app` ('{}') credential slot files exist. Pass `--slot cli` or `--slot app` (or set `\"slot\": \"cli\"` / `\"slot\": \"app\"` in `config.json`) to choose which slot to operate on.",
+                        cli_file.display(),
+                        app_file.display()
+                    ),
+                )),
+                (false, false) => {
+                    let has_app_markers =
+                        path_entry_exists_nofollow(&home_dir.join(".gemini").join("antigravity"))
+                            || path_entry_exists_nofollow(&home_dir.join(".antigravity-server"));
+                    if has_app_markers && !has_local_agy_bin {
+                        Ok(SlotKind::App)
+                    } else {
+                        Ok(SlotKind::Cli)
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// Resolved directory topology for `agy-switch-cli` per Blueprint §2.1.
 /// All paths can be explicitly overridden or derived from isolated `HOME` / `XDG_*` env vars.
@@ -11,9 +151,11 @@ pub struct HeadlessPaths {
     pub data_dir: PathBuf,
     /// User-global lock and cache scope (`~/.cache/agy-switch-cli`, 0700), never overridden by `--data-dir`
     pub cache_dir: PathBuf,
-    /// Official `agy` session directory (`$HOME/.gemini/antigravity-cli`)
+    /// Active credential slot kind (`Cli` or `App`)
+    pub slot_kind: SlotKind,
+    /// Active slot parent directory (`$HOME/.gemini/antigravity-cli` for `Cli`, `$HOME/.gemini` for `App`)
     pub active_slot_dir: PathBuf,
-    /// Official `agy` token file (`$HOME/.gemini/antigravity-cli/antigravity-oauth-token`)
+    /// Active slot token file (`.../antigravity-oauth-token` for `Cli`, `.../jetski-standalone-oauth-token` for `App`)
     pub active_slot_file: PathBuf,
 }
 
@@ -41,16 +183,7 @@ impl HeadlessPaths {
             home_dir.join(".cache").join("agy-switch-cli")
         };
 
-        let active_slot_dir = home_dir.join(".gemini").join("antigravity-cli");
-        let active_slot_file = active_slot_dir.join("antigravity-oauth-token");
-
-        Ok(Self {
-            home_dir,
-            data_dir,
-            cache_dir,
-            active_slot_dir,
-            active_slot_file,
-        })
+        Ok(Self::with_explicit(home_dir, data_dir, cache_dir))
     }
 
     pub fn with_explicit(home_dir: PathBuf, data_dir: PathBuf, cache_dir: PathBuf) -> Self {
@@ -60,8 +193,47 @@ impl HeadlessPaths {
             home_dir,
             data_dir,
             cache_dir,
+            slot_kind: SlotKind::Cli,
             active_slot_dir,
             active_slot_file,
+        }
+    }
+
+    pub fn with_slot_kind(mut self, slot_kind: SlotKind) -> Self {
+        self.slot_kind = slot_kind;
+        match slot_kind {
+            SlotKind::Cli => {
+                self.active_slot_dir = self.cli_slot_dir();
+                self.active_slot_file = self.cli_slot_file();
+            }
+            SlotKind::App => {
+                self.active_slot_dir = self.app_slot_dir();
+                self.active_slot_file = self.app_slot_file();
+            }
+        }
+        self
+    }
+
+    pub fn cli_slot_dir(&self) -> PathBuf {
+        self.home_dir.join(".gemini").join("antigravity-cli")
+    }
+
+    pub fn cli_slot_file(&self) -> PathBuf {
+        self.cli_slot_dir().join("antigravity-oauth-token")
+    }
+
+    pub fn app_slot_dir(&self) -> PathBuf {
+        self.home_dir.join(".gemini")
+    }
+
+    pub fn app_slot_file(&self) -> PathBuf {
+        self.app_slot_dir().join("jetski-standalone-oauth-token")
+    }
+
+    pub fn active_slot_filename(&self) -> &'static str {
+        match self.slot_kind {
+            SlotKind::Cli => "antigravity-oauth-token",
+            SlotKind::App => "jetski-standalone-oauth-token",
         }
     }
 
@@ -145,16 +317,25 @@ impl HeadlessPaths {
     }
 
     /// Derive the unified L1 `ActiveSlotLock` path in `~/.cache/agy-switch-cli/locks/slot-<sha256>.lock`.
-    /// Canonicalizes the home directory base (without requiring `.gemini/antigravity-cli` to exist yet)
-    /// so ALL processes targeting the same `$HOME` active slot — regardless of `--data-dir` OR whether
-    /// `--backend file`, `--backend dual`, or `--backend keyring` is chosen — ALWAYS collide on the exact same lock file!
+    /// Canonicalizes the home directory base (without requiring `.gemini` subdirectories to exist yet)
+    /// and hashes the resolved target slot path (`cli` vs `app`) so concurrent processes targeting the
+    /// same slot collide on the exact same lock file while `cli` and `app` slots isolate cleanly.
     pub fn active_slot_lock_file(&self) -> PathBuf {
+        self.active_slot_lock_file_for(self.slot_kind)
+    }
+
+    pub fn active_slot_lock_file_for(&self, slot_kind: SlotKind) -> PathBuf {
         let canonical_home = std::fs::canonicalize(&self.home_dir)
             .unwrap_or_else(|_| normalize_components(&self.home_dir));
-        let normalized_slot = canonical_home
-            .join(".gemini")
-            .join("antigravity-cli")
-            .join("antigravity-oauth-token");
+        let normalized_slot = match slot_kind {
+            SlotKind::Cli => canonical_home
+                .join(".gemini")
+                .join("antigravity-cli")
+                .join("antigravity-oauth-token"),
+            SlotKind::App => canonical_home
+                .join(".gemini")
+                .join("jetski-standalone-oauth-token"),
+        };
         let mut hasher = Sha256::new();
         hasher.update(normalized_slot.to_string_lossy().as_bytes());
         let digest = hex_encode(&hasher.finalize());
@@ -248,4 +429,93 @@ pub fn hex_encode(bytes: &[u8]) -> String {
         let _ = write!(&mut s, "{b:02x}");
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn slot_choice_parsing_and_policy_3a_resolution_and_lock_isolation() {
+        assert_eq!(parse_slot_choice_literal("auto").unwrap(), SlotChoice::Auto);
+        assert_eq!(parse_slot_choice_literal("cli").unwrap(), SlotChoice::Cli);
+        assert_eq!(parse_slot_choice_literal("app").unwrap(), SlotChoice::App);
+        for bad in ["", "AUTO", " cli ", "both", "1//SECRET_SLOT_TOKEN"] {
+            let err = parse_slot_choice_literal(bad).unwrap_err();
+            assert_eq!(err.exit_code.as_i32(), 2);
+            assert!(!err.message.contains("SECRET_SLOT_TOKEN"));
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+
+        // 1. Empty home -> default Cli
+        assert_eq!(
+            resolve_slot_kind_for_home(&home, SlotChoice::Auto, false).unwrap(),
+            SlotKind::Cli
+        );
+
+        // 2. `.gemini/antigravity` or `.antigravity-server` without `agy` -> App; with `agy` -> Cli
+        fs::create_dir_all(home.join(".gemini").join("antigravity")).unwrap();
+        assert_eq!(
+            resolve_slot_kind_for_home(&home, SlotChoice::Auto, false).unwrap(),
+            SlotKind::App
+        );
+        assert_eq!(
+            resolve_slot_kind_for_home(&home, SlotChoice::Auto, true).unwrap(),
+            SlotKind::Cli
+        );
+        fs::remove_dir_all(home.join(".gemini").join("antigravity")).unwrap();
+
+        // 3. Only `app` slot file exists -> Auto picks App and NEVER creates `.gemini/antigravity-cli`
+        let app_file = home.join(".gemini").join("jetski-standalone-oauth-token");
+        fs::write(&app_file, b"{}").unwrap();
+        assert_eq!(
+            resolve_slot_kind_for_home(&home, SlotChoice::Auto, true).unwrap(),
+            SlotKind::App
+        );
+        assert!(!home.join(".gemini").join("antigravity-cli").exists());
+
+        // 4. Both `cli` and `app` slot files exist -> Policy 3A rejects guessing with exit 2
+        let cli_dir = home.join(".gemini").join("antigravity-cli");
+        fs::create_dir_all(&cli_dir).unwrap();
+        let cli_file = cli_dir.join("antigravity-oauth-token");
+        fs::write(&cli_file, b"{}").unwrap();
+        let amb = resolve_slot_kind_for_home(&home, SlotChoice::Auto, true).unwrap_err();
+        assert_eq!(amb.exit_code.as_i32(), 2);
+        assert_eq!(amb.error_code, "ambiguous_slot");
+        assert!(amb.message.contains("antigravity-oauth-token"));
+        assert!(amb.message.contains("jetski-standalone-oauth-token"));
+        assert!(amb.message.contains("--slot cli"));
+        assert!(amb.message.contains("--slot app"));
+        assert_eq!(
+            resolve_slot_kind_for_home(&home, SlotChoice::Cli, true).unwrap(),
+            SlotKind::Cli
+        );
+        assert_eq!(
+            resolve_slot_kind_for_home(&home, SlotChoice::App, true).unwrap(),
+            SlotKind::App
+        );
+
+        // 5. Only `cli` slot file exists -> Auto picks Cli
+        fs::remove_file(&app_file).unwrap();
+        assert_eq!(
+            resolve_slot_kind_for_home(&home, SlotChoice::Auto, false).unwrap(),
+            SlotKind::Cli
+        );
+
+        // 6. Distinct L1 lock paths for Cli vs App under the same HOME
+        let base =
+            HeadlessPaths::with_explicit(home, tmp.path().join("data"), tmp.path().join("cache"));
+        let p_cli = base.clone().with_slot_kind(SlotKind::Cli);
+        let p_app = base.with_slot_kind(SlotKind::App);
+        assert_eq!(p_cli.active_slot_filename(), "antigravity-oauth-token");
+        assert_eq!(
+            p_app.active_slot_filename(),
+            "jetski-standalone-oauth-token"
+        );
+        assert_ne!(p_cli.active_slot_lock_file(), p_app.active_slot_lock_file());
+    }
 }

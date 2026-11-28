@@ -700,7 +700,11 @@ class ServiceObj(dbus.service.Object):
         return dbus.ObjectPath("/")
     @dbus.service.method("org.freedesktop.Secret.Service", in_signature="ao", out_signature="aoo")
     def Unlock(self, objects):
+        cfg = load_ctrl()
         state["unlock_calls"] += 1
+        if cfg.get("fail_unlock"):
+            dump_stats()
+            raise dbus.DBusException(cfg.get("fail_unlock_msg", "simulated headless unlock denied"))
         for o in objects:
             s = str(o)
             if s == LOGIN_PATH:

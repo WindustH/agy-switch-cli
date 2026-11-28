@@ -5,10 +5,10 @@ use crate::session::payload::{
     ExtractedSessionToken, ParsedSessionPayload,
 };
 use crate::store::fs_atomic::{
-    check_fault_injection, ensure_no_symlink_components_under, fsync_pinned_dir_fd,
-    is_single_normal_filename, map_io_error, open_existing_dir_nofollow,
-    read_regular_file_opt_bounded, remove_regular_file_durable_under, stat_dir_fd,
-    write_atomic_durable, MAX_STORE_FILE_BYTES,
+    check_fault_injection, confirm_regular_file_and_parent_durable_under,
+    ensure_no_symlink_components_under, is_single_normal_filename, map_io_error,
+    open_existing_dir_nofollow, read_regular_file_opt_bounded, remove_regular_file_durable_under,
+    stat_dir_fd, write_atomic_durable_pinned_under, MAX_STORE_FILE_BYTES,
 };
 use std::ffi::{CString, OsStr};
 use std::fs;
@@ -482,61 +482,43 @@ fn confirm_existing_slot_file_and_parent_durable(
     paths: &HeadlessPaths,
     expected_bytes: &[u8],
 ) -> bool {
-    let Ok(Some(cur)) = FileSessionBackend.snapshot_before_write(paths) else {
-        return false;
-    };
-    if cur.as_slice() != expected_bytes {
-        return false;
-    }
-    let Ok(Some(parent_fd)) = open_existing_dir_nofollow(&paths.active_slot_dir) else {
-        return false;
-    };
-    let Some(leaf) = paths.active_slot_file.file_name() else {
-        return false;
-    };
-    let Ok(c_leaf) = CString::new(leaf.as_bytes()) else {
-        return false;
-    };
-    let raw_f = unsafe {
-        libc::openat(
-            parent_fd.as_raw_fd(),
-            c_leaf.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    };
-    if raw_f < 0 {
-        return false;
-    }
-    let file = unsafe { std::fs::File::from_raw_fd(raw_f) };
-    if file.sync_all().is_err() {
-        return false;
-    }
-    if check_fault_injection("sync_parent_dir", &paths.active_slot_file).is_err() {
-        return false;
-    }
-    fsync_pinned_dir_fd(&parent_fd, &paths.active_slot_dir).is_ok()
+    confirm_regular_file_and_parent_durable_under(
+        &paths.home_dir,
+        &paths.active_slot_file,
+        MAX_STORE_FILE_BYTES,
+        "active session file",
+    )
+    .is_ok_and(|cur| cur.as_slice() == expected_bytes)
 }
 
 impl FileSessionBackend {
     fn ensure_slot_dir_initialized(paths: &HeadlessPaths) -> CliResult<()> {
         ensure_no_symlink_components_under(&paths.home_dir, &paths.active_slot_dir)?;
+        let slot_label = paths.slot_kind.display_name();
         match fs::symlink_metadata(&paths.active_slot_dir) {
             Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_dir() => Ok(()),
             Ok(_) => Err(CliError::data(format!(
-                "The agy session directory '{}' must be a real directory, not a file or symlink.",
+                "The {slot_label} session directory '{}' must be a real directory, not a file or symlink.",
                 paths.active_slot_dir.display()
             ))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(CliError::env_not_ready(
                 "agy_uninitialized",
-                format!(
-                    "No initialized agy CLI session directory found at '{}'. Launch `agy` once to initialize its directory before switching accounts.",
-                    paths.active_slot_dir.display()
-                ),
+                if paths.slot_kind.is_app() {
+                    format!(
+                        "No initialized Antigravity App session directory found at '{}'. Launch Antigravity App once to initialize its directory before switching accounts.",
+                        paths.active_slot_dir.display()
+                    )
+                } else {
+                    format!(
+                        "No initialized agy CLI session directory found at '{}'. Launch `agy` once to initialize its directory before switching accounts.",
+                        paths.active_slot_dir.display()
+                    )
+                },
             )),
             Err(e) => Err(map_io_error(
                 e,
                 &format!(
-                    "Cannot inspect agy session directory '{}'",
+                    "Cannot inspect {slot_label} session directory '{}'",
                     paths.active_slot_dir.display()
                 ),
             )),
@@ -611,7 +593,11 @@ impl CredentialBackend for FileSessionBackend {
 
     fn write_slot(&self, paths: &HeadlessPaths, payload: &str) -> CliResult<()> {
         Self::ensure_slot_dir_initialized(paths)?;
-        write_atomic_durable(&paths.active_slot_file, payload.as_bytes())
+        write_atomic_durable_pinned_under(
+            &paths.home_dir,
+            &paths.active_slot_file,
+            payload.as_bytes(),
+        )
     }
 
     fn remove_slot(&self, paths: &HeadlessPaths) -> CliResult<()> {
@@ -886,11 +872,21 @@ pub fn resolve_verified_local_dbus_socket() -> Option<PathBuf> {
     resolve_verified_dbus_endpoint().map(|ep| ep.path)
 }
 
-/// Pure stat-only check (NEVER connects to D-Bus or reads any keyring items!) detecting if a user
-/// D-Bus session socket exists in the current environment, which in `agy`'s `composite_token_storage`
-/// takes precedence over `antigravity-oauth-token` if an unlocked Secret Service holds a credential.
+/// Read-only check (NEVER activates or unlocks any keyring service!) detecting whether a user
+/// D-Bus session socket exists AND could supply `org.freedesktop.secrets`, which in `agy`'s
+/// `composite_token_storage` takes precedence over `antigravity-oauth-token`.
+/// When `secret-service-backend` is compiled in and the session bus confirms via read-only
+/// `ListNames` + `ListActivatableNames` that `org.freedesktop.secrets` is neither active nor
+/// activatable (such as default headless Ubuntu WSL2), suppresses the false-positive warning.
 pub fn detect_dbus_session_socket_warning() -> Option<String> {
-    let sock_path = resolve_verified_local_dbus_socket()?;
+    let ep = resolve_verified_dbus_endpoint()?;
+    #[cfg(feature = "secret-service-backend")]
+    {
+        if let Ok(false) = keyring_impl::probe_bus_secret_service_availability(&ep) {
+            return None;
+        }
+    }
+    let sock_path = ep.path;
     if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() {
         Some(format!(
             "Detected live D-Bus session socket via DBUS_SESSION_BUS_ADDRESS ('{}'). Official `agy` queries D-Bus Secret Service before `~/.gemini/antigravity-cli/antigravity-oauth-token`; use `--backend auto` (or `--backend dual`) to sync keyring, or launch via `agy-switch-cli --backend file run -- agy` to isolate child D-Bus.",
@@ -1014,9 +1010,26 @@ pub fn resolve_credential_backend_with_config(
     cli_backend: Option<&str>,
     cfg_backend: Option<&str>,
 ) -> CliResult<Box<dyn CredentialBackend>> {
+    resolve_credential_backend_for_slot(cli_backend, cfg_backend, crate::paths::SlotKind::Cli)
+}
+
+/// Resolve the configured `CredentialBackend` respecting the target `SlotKind`:
+/// - `SlotKind::Cli`: full `auto` / `dual` / `file` / `keyring` resolution;
+/// - `SlotKind::App`: `~/.gemini/jetski-standalone-oauth-token` is strictly file-backed (`auto`
+///   and `file` both resolve to `FileSessionBackend`; explicit `dual`/`keyring` is rejected with exit 2).
+pub fn resolve_credential_backend_for_slot(
+    cli_backend: Option<&str>,
+    cfg_backend: Option<&str>,
+    slot_kind: crate::paths::SlotKind,
+) -> CliResult<Box<dyn CredentialBackend>> {
     match validate_backend_choice(cli_backend, cfg_backend)? {
         BackendChoice::File => Ok(Box::new(FileSessionBackend)),
         BackendChoice::Dual => {
+            if slot_kind.is_app() {
+                return Err(CliError::usage(
+                    "Credential slot `app` (`~/.gemini/jetski-standalone-oauth-token`) is file-backed and does not use Linux Secret Service keyring. Pass `--backend auto` or `--backend file`.",
+                ));
+            }
             #[cfg(feature = "secret-service-backend")]
             {
                 let ep = resolve_verified_dbus_endpoint();
@@ -1028,6 +1041,11 @@ pub fn resolve_credential_backend_with_config(
             }
         }
         BackendChoice::Keyring => {
+            if slot_kind.is_app() {
+                return Err(CliError::usage(
+                    "Credential slot `app` (`~/.gemini/jetski-standalone-oauth-token`) is file-backed and does not use Linux Secret Service keyring. Pass `--backend auto` or `--backend file`.",
+                ));
+            }
             #[cfg(feature = "secret-service-backend")]
             {
                 let ep = resolve_verified_dbus_endpoint();
@@ -1041,14 +1059,17 @@ pub fn resolve_credential_backend_with_config(
             }
         }
         BackendChoice::Auto => {
+            if slot_kind.is_app() {
+                return Ok(Box::new(FileSessionBackend));
+            }
             #[cfg(feature = "secret-service-backend")]
             {
                 let candidates = extract_candidate_dbus_socket_paths();
                 if !candidates.is_empty() {
                     if let Some(ep) = keyring_impl::probe_verified_auto_endpoint(candidates) {
-                        return Ok(Box::new(SecretServiceSessionBackend::with_endpoint(Some(
-                            ep,
-                        ))));
+                        return Ok(Box::new(SecretServiceSessionBackend::auto_with_endpoint(
+                            Some(ep),
+                        )));
                     }
                 }
             }
@@ -1057,10 +1078,10 @@ pub fn resolve_credential_backend_with_config(
     }
 }
 
-/// Read the full parsed local `agy` credential payload following the active backend's boundary:
+/// Read the full parsed local active credential payload following the active backend and slot boundary:
 /// - `keyring`: reads ONLY Linux Secret Service keyring (`service="gemini", username="antigravity"`), never touching disk;
-/// - `dual` / `auto`: reads Linux Secret Service keyring first, falling back to `~/.gemini/antigravity-cli/antigravity-oauth-token`;
-/// - `file`: reads ONLY `~/.gemini/antigravity-cli/antigravity-oauth-token`.
+/// - `dual` / `auto` (`cli` slot): reads Linux Secret Service keyring first, falling back to `~/.gemini/antigravity-cli/antigravity-oauth-token`;
+/// - `file` (`cli` slot) or `app` slot: reads ONLY `paths.active_slot_file`.
 pub fn read_local_active_session_token(
     paths: &HeadlessPaths,
     backend: &dyn CredentialBackend,
@@ -1078,18 +1099,36 @@ pub fn read_local_active_session_token(
     }
 
     ensure_no_symlink_components_under(&paths.home_dir, &paths.active_slot_file)?;
-    if let Some(bytes) = read_regular_file_opt_bounded(
-        &paths.active_slot_file,
-        MAX_STORE_FILE_BYTES,
-        "Local agy session file",
-    )? {
-        let parsed = extract_session_token_from_bytes(&bytes, "Local agy session file")?;
-        return Ok((parsed, "agy_session_file"));
+    let source_desc = if paths.slot_kind.is_app() {
+        "Local Antigravity App session file"
+    } else {
+        "Local agy session file"
+    };
+    let source_tag = if paths.slot_kind.is_app() {
+        "app_session_file"
+    } else {
+        "agy_session_file"
+    };
+    if let Some(bytes) =
+        read_regular_file_opt_bounded(&paths.active_slot_file, MAX_STORE_FILE_BYTES, source_desc)?
+    {
+        let parsed = extract_session_token_from_bytes(&bytes, source_desc)?;
+        return Ok((parsed, source_tag));
     }
 
-    if !backend.uses_keyring() && detect_dbus_session_socket_warning().is_some() {
+    if !paths.slot_kind.is_app()
+        && !backend.uses_keyring()
+        && detect_dbus_session_socket_warning().is_some()
+    {
         return Err(CliError::not_found(format!(
             "No local agy credential file found at '{}'. Detected an active desktop D-Bus session: omit `--backend file` (or pass `--backend auto` / `--backend keyring`) so `--from-local` can read directly from the system keyring, or sign in via `agy-switch-cli auth login`.",
+            paths.active_slot_file.display()
+        )));
+    }
+
+    if paths.slot_kind.is_app() {
+        return Err(CliError::not_found(format!(
+            "No local Antigravity App credential found at '{}'. Sign in with Antigravity App first or add an account via `agy-switch-cli auth login`.",
             paths.active_slot_file.display()
         )));
     }
@@ -1117,6 +1156,7 @@ pub fn read_local_active_refresh_token(
 pub struct SecretServiceSessionBackend {
     endpoint: Option<VerifiedDbusEndpoint>,
     include_file: bool,
+    fail_closed_when_locked: bool,
 }
 
 #[cfg(feature = "secret-service-backend")]
@@ -1125,6 +1165,17 @@ impl SecretServiceSessionBackend {
         Self {
             endpoint,
             include_file: true,
+            fail_closed_when_locked: false,
+        }
+    }
+
+    /// Auto-resolved Secret Service backend (`--backend auto`): fails closed with `8 / keyring_locked`
+    /// without invoking `Unlock` whenever a running Secret Service collection or item is locked.
+    pub fn auto_with_endpoint(endpoint: Option<VerifiedDbusEndpoint>) -> Self {
+        Self {
+            endpoint,
+            include_file: true,
+            fail_closed_when_locked: true,
         }
     }
 
@@ -1132,6 +1183,18 @@ impl SecretServiceSessionBackend {
         Self {
             endpoint,
             include_file: false,
+            fail_closed_when_locked: false,
+        }
+    }
+
+    fn keyring_only_with_endpoint_and_lock_policy(
+        endpoint: Option<VerifiedDbusEndpoint>,
+        fail_closed_when_locked: bool,
+    ) -> Self {
+        Self {
+            endpoint,
+            include_file: false,
+            fail_closed_when_locked,
         }
     }
 
@@ -1616,8 +1679,67 @@ mod keyring_impl {
         }
     }
 
+    const SECRET_SERVICE_BUS_NAME: &str = "org.freedesktop.secrets";
+
+    /// Pure read-only D-Bus `ListNames` check confirming `org.freedesktop.secrets` is ALREADY
+    /// owned by a running daemon (NEVER triggers D-Bus auto-activation of dormant `gnome-keyring`).
+    async fn bus_has_running_secret_service(conn: &zbus::Connection) -> CliResult<bool> {
+        let proxy = zbus::fdo::DBusProxy::new(conn).await.map_err(|_| {
+            CliError::env_not_ready(
+                "secret_service_unavailable",
+                "Failed to construct D-Bus daemon proxy.",
+            )
+        })?;
+        let names = proxy.list_names().await.map_err(|_| {
+            CliError::env_not_ready(
+                "secret_service_unavailable",
+                "Failed to list active D-Bus session names.",
+            )
+        })?;
+        Ok(names.iter().any(|n| n.as_str() == SECRET_SERVICE_BUS_NAME))
+    }
+
+    /// Pure read-only check determining whether `org.freedesktop.secrets` is either currently
+    /// running (`ListNames`) OR activatable (`ListActivatableNames`) on the verified session bus,
+    /// NEVER activating any dormant service. Returns `Ok(false)` only when the session bus cleanly
+    /// confirms neither active nor activatable Secret Service exists (e.g., default Ubuntu WSL2).
+    pub(super) fn probe_bus_secret_service_availability(
+        ep: &VerifiedDbusEndpoint,
+    ) -> CliResult<bool> {
+        let ep_owned = ep.clone();
+        run_dbus_readonly_with_wall_timeout(AUTO_PROBE_TIMEOUT, async move {
+            let conn = super::connect_verified_session_dbus(&ep_owned, AUTO_PROBE_TIMEOUT).await?;
+            let proxy = zbus::fdo::DBusProxy::new(&conn).await.map_err(|_| {
+                CliError::env_not_ready(
+                    "secret_service_unavailable",
+                    "Failed to construct D-Bus daemon proxy.",
+                )
+            })?;
+            let active = proxy.list_names().await.map_err(|_| {
+                CliError::env_not_ready(
+                    "secret_service_unavailable",
+                    "Failed to list active D-Bus session names.",
+                )
+            })?;
+            if active.iter().any(|n| n.as_str() == SECRET_SERVICE_BUS_NAME) {
+                return Ok(true);
+            }
+            let activatable = proxy.list_activatable_names().await.map_err(|_| {
+                CliError::env_not_ready(
+                    "secret_service_unavailable",
+                    "Failed to list activatable D-Bus session names.",
+                )
+            })?;
+            Ok(activatable
+                .iter()
+                .any(|n| n.as_str() == SECRET_SERVICE_BUS_NAME))
+        })
+    }
+
     /// Unified `1500ms` wall-clock auto-probe encompassing BOTH filesystem `openat`/`fstatat` path
-    /// verification AND non-mutating D-Bus `org.freedesktop.secrets` collection discovery (NEVER calls `.unlock()`).
+    /// verification AND non-mutating D-Bus `org.freedesktop.secrets` discovery:
+    /// checks read-only `ListNames` FIRST so dormant `gnome-keyring` is NEVER auto-activated,
+    /// and NEVER calls `.unlock()`.
     pub(super) fn probe_verified_auto_endpoint(
         candidates: Vec<PathBuf>,
     ) -> Option<VerifiedDbusEndpoint> {
@@ -1658,7 +1780,13 @@ mod keyring_impl {
             let ok = rt
                 .block_on(async move {
                     tokio::time::timeout(rem, async move {
-                        let svc = connect_bound_secret_service(Some(&ep_clone), rem).await?;
+                        let conn = super::connect_verified_session_dbus(&ep_clone, rem).await?;
+                        if !bus_has_running_secret_service(&conn).await? {
+                            return Ok::<_, CliError>(false);
+                        }
+                        let svc = SecretService::connect_with_existing(EncryptionType::Dh, conn)
+                            .await
+                            .map_err(describe_ss_err)?;
                         let _ = open_collections(&svc).await?;
                         Ok::<_, CliError>(true)
                     })
@@ -1731,7 +1859,7 @@ mod keyring_impl {
         match err {
             secret_service::Error::Locked => CliError::env_not_ready(
                 "keyring_locked",
-                "Linux Secret Service keyring is locked; unlock the keyring or use `--backend file`.",
+                "Linux Secret Service keyring is locked; unlock the keyring, or set `\"backend\": \"file\"` in `config.json` (and launch `agy` via `agy-switch-cli --backend file run -- agy` to isolate D-Bus), or remove/unlock the idle keyring daemon.",
             ),
             secret_service::Error::Prompt | secret_service::Error::PromptDisconnected => {
                 CliError::env_not_ready(
@@ -1829,8 +1957,14 @@ mod keyring_impl {
         }
     }
 
-    async fn snapshot_collection(col: &Collection<'_>) -> CliResult<Option<Vec<u8>>> {
+    async fn snapshot_collection(
+        col: &Collection<'_>,
+        fail_closed_when_locked: bool,
+    ) -> CliResult<Option<Vec<u8>>> {
         if col.is_locked().await.map_err(describe_ss_err)? {
+            if fail_closed_when_locked {
+                return Err(describe_ss_err(secret_service::Error::Locked));
+            }
             col.unlock().await.map_err(describe_ss_err)?;
         }
         let items = col
@@ -1844,6 +1978,9 @@ mod keyring_impl {
         }
         if let Some(item) = items.first() {
             if item.is_locked().await.map_err(describe_ss_err)? {
+                if fail_closed_when_locked {
+                    return Err(describe_ss_err(secret_service::Error::Locked));
+                }
                 item.unlock().await.map_err(describe_ss_err)?;
             }
             let sec = item.get_secret().await.map_err(describe_ss_err)?;
@@ -1857,12 +1994,16 @@ mod keyring_impl {
         col: &Collection<'_>,
         payload: &[u8],
         gate: &MutationGate,
+        fail_closed_when_locked: bool,
     ) -> Result<(), (CliError, bool)> {
         if col
             .is_locked()
             .await
             .map_err(|e| (describe_ss_err(e), false))?
         {
+            if fail_closed_when_locked {
+                return Err((describe_ss_err(secret_service::Error::Locked), false));
+            }
             col.unlock()
                 .await
                 .map_err(|e| (describe_ss_err(e), false))?;
@@ -1903,12 +2044,16 @@ mod keyring_impl {
     async fn clear_collection(
         col: &Collection<'_>,
         gate: &MutationGate,
+        fail_closed_when_locked: bool,
     ) -> Result<(), (CliError, bool)> {
         if col
             .is_locked()
             .await
             .map_err(|e| (describe_ss_err(e), false))?
         {
+            if fail_closed_when_locked {
+                return Err((describe_ss_err(secret_service::Error::Locked), false));
+            }
             col.unlock()
                 .await
                 .map_err(|e| (describe_ss_err(e), false))?;
@@ -1924,7 +2069,7 @@ mod keyring_impl {
                 return Err((describe_ss_err(e), uncertain));
             }
         }
-        if snapshot_collection(col)
+        if snapshot_collection(col, fail_closed_when_locked)
             .await
             .map_err(|e| (e, true))?
             .is_some()
@@ -1945,26 +2090,29 @@ mod keyring_impl {
         prev: &[Option<Vec<u8>>],
         upto_inclusive: usize,
         gate: &MutationGate,
+        fail_closed_when_locked: bool,
     ) -> bool {
         let mut ok = true;
         for r_idx in (0..=upto_inclusive).rev() {
             if gate.is_timed_out() {
                 return false;
             }
-            if let Ok(cur) = snapshot_collection(&cols[r_idx]).await {
+            if let Ok(cur) = snapshot_collection(&cols[r_idx], fail_closed_when_locked).await {
                 if cur == prev[r_idx] {
                     continue;
                 }
             }
             let res = match &prev[r_idx] {
-                Some(old) => replace_collection(&cols[r_idx], old, gate).await,
-                None => clear_collection(&cols[r_idx], gate).await,
+                Some(old) => {
+                    replace_collection(&cols[r_idx], old, gate, fail_closed_when_locked).await
+                }
+                None => clear_collection(&cols[r_idx], gate, fail_closed_when_locked).await,
             };
             if res.is_err() {
                 ok = false;
                 continue;
             }
-            match snapshot_collection(&cols[r_idx]).await {
+            match snapshot_collection(&cols[r_idx], fail_closed_when_locked).await {
                 Ok(actual) if actual == prev[r_idx] => {}
                 _ => ok = false,
             }
@@ -1993,7 +2141,8 @@ mod keyring_impl {
                     if gate.is_timed_out() {
                         return false;
                     }
-                    write_atomic_durable(&paths.active_slot_file, old).is_ok()
+                    write_atomic_durable_pinned_under(&paths.home_dir, &paths.active_slot_file, old)
+                        .is_ok()
                 }
             }
             None => FileSessionBackend.remove_slot(paths).is_ok(),
@@ -2005,6 +2154,50 @@ mod keyring_impl {
             Ok(actual) => actual.as_deref() == prev_file,
             Err(_) => false,
         }
+    }
+
+    pub(super) async fn handle_dual_file_write_err<F, Fut>(
+        file_err: CliError,
+        paths: &HeadlessPaths,
+        prev_file: Option<&[u8]>,
+        gate: &MutationGate,
+        rollback_keyring: F,
+    ) -> CliResult<()>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = bool>,
+    {
+        if crate::store::fs_atomic::is_dir_identity_drift_error(&file_err) {
+            // R2-B: Parent directory identity changed; NEVER reopen path for disk compensation!
+            // Roll back ONLY already-modified keyring collections with verification, preserve
+            // switch journal, and return exit 7.
+            let kr_rb_ok = rollback_keyring().await;
+            let kr_note = if kr_rb_ok {
+                "Keyring collections were rolled back cleanly; disk compensation was skipped to avoid writing into a replaced directory."
+            } else {
+                "Keyring rollback was incomplete and disk compensation was skipped to avoid writing into a replaced directory."
+            };
+            return Err(CliError::partial_commit(
+                "recovery_incomplete",
+                format!("{} {kr_note} Switch journal preserved.", file_err.message),
+            )
+            .with_details(serde_json::json!({
+                "reason": crate::store::fs_atomic::DIR_IDENTITY_CHANGED_REASON,
+                "keyring_rolled_back": kr_rb_ok,
+            })));
+        }
+        let file_rb_ok = restore_file_and_verify(paths, prev_file, gate);
+        let kr_rb_ok = rollback_keyring().await;
+        if !file_rb_ok || !kr_rb_ok {
+            return Err(CliError::partial_commit(
+                "recovery_incomplete",
+                format!(
+                    "{} Dual-write rollback across keyring and disk slot was incomplete; switch journal preserved.",
+                    file_err.message
+                ),
+            ));
+        }
+        Err(file_err)
     }
 
     fn restore_file_and_verify(
@@ -2179,6 +2372,7 @@ mod keyring_impl {
                 None
             };
             let ep = self.endpoint.clone();
+            let fail_closed_when_locked = self.fail_closed_when_locked;
             let (kr_snap, uniform, kr_cols) = run_dbus_readonly(async move {
                 let svc = connect_bound_secret_service(ep.as_ref(), KEYRING_TIMEOUT).await?;
                 let cols = open_collections(&svc).await?;
@@ -2187,7 +2381,7 @@ mod keyring_impl {
                 let mut per_col = Vec::with_capacity(cols.len());
                 for col in cols {
                     let path_str = col.collection_path.as_str().to_string();
-                    match snapshot_collection(&col).await? {
+                    match snapshot_collection(&col, fail_closed_when_locked).await? {
                         Some(sec) => {
                             if let Some(ref prev_sec) = found {
                                 if prev_sec != &sec {
@@ -2249,6 +2443,7 @@ mod keyring_impl {
             let target_owned = target_digest.to_string();
             let paths_owned = paths.clone();
             let ep = self.endpoint.clone();
+            let fail_closed_when_locked = self.fail_closed_when_locked;
 
             run_dbus_mutating(move |gate| {
                 Box::pin(async move {
@@ -2281,7 +2476,7 @@ mod keyring_impl {
                             .find(|(p, _)| p == col_path)
                             .and_then(|(_, o)| o.as_deref())
                             .map(bytes_sha256_hex);
-                        match snapshot_collection(c).await? {
+                        match snapshot_collection(c, fail_closed_when_locked).await? {
                             Some(sec) => {
                                 let d = bytes_sha256_hex(&sec);
                                 if Some(d.as_str()) != prev_col_dig.as_deref()
@@ -2361,8 +2556,10 @@ mod keyring_impl {
                         let exp = expected_for_col(c.collection_path.as_str());
                         if cur_per_col[idx].as_deref() != exp {
                             let step_res = match exp {
-                                Some(old) => replace_collection(c, old, &gate).await,
-                                None => clear_collection(c, &gate).await,
+                                Some(old) => {
+                                    replace_collection(c, old, &gate, fail_closed_when_locked).await
+                                }
+                                None => clear_collection(c, &gate, fail_closed_when_locked).await,
                             };
                             if let Err((e, _)) = step_res {
                                 return Err(CliError::partial_commit(
@@ -2389,7 +2586,7 @@ mod keyring_impl {
 
                     for c in &cols {
                         let exp = expected_for_col(c.collection_path.as_str());
-                        let actual = snapshot_collection(c).await?;
+                        let actual = snapshot_collection(c, fail_closed_when_locked).await?;
                         if actual.as_deref() != exp {
                             return Err(CliError::partial_commit(
                                 "recovery_incomplete",
@@ -2425,11 +2622,12 @@ mod keyring_impl {
 
         fn read_raw_keyring_secret(&self) -> CliResult<Option<Vec<u8>>> {
             let ep = self.endpoint.clone();
+            let fail_closed_when_locked = self.fail_closed_when_locked;
             run_dbus_readonly(async move {
                 let svc = connect_bound_secret_service(ep.as_ref(), KEYRING_TIMEOUT).await?;
                 let mut found: Option<Vec<u8>> = None;
                 for col in open_collections(&svc).await? {
-                    if let Some(sec) = snapshot_collection(&col).await? {
+                    if let Some(sec) = snapshot_collection(&col, fail_closed_when_locked).await? {
                         if let Some(ref prev_sec) = found {
                             if prev_sec != &sec {
                                 return Err(CliError::data(
@@ -2451,10 +2649,11 @@ mod keyring_impl {
         ) -> CliResult<Option<Vec<u8>>> {
             let ep = self.endpoint.clone();
             let wanted = target_digest.to_string();
+            let fail_closed_when_locked = self.fail_closed_when_locked;
             run_dbus_readonly(async move {
                 let svc = connect_bound_secret_service(ep.as_ref(), KEYRING_TIMEOUT).await?;
                 for col in open_collections(&svc).await? {
-                    if let Some(sec) = snapshot_collection(&col).await? {
+                    if let Some(sec) = snapshot_collection(&col, fail_closed_when_locked).await? {
                         if bytes_sha256_hex(&sec) == wanted {
                             return Ok(Some(sec));
                         }
@@ -2465,8 +2664,9 @@ mod keyring_impl {
         }
 
         fn keyring_only_view(&self) -> Option<Box<dyn CredentialBackend>> {
-            Some(Box::new(Self::keyring_only_with_endpoint(
+            Some(Box::new(Self::keyring_only_with_endpoint_and_lock_policy(
                 self.endpoint.clone(),
+                self.fail_closed_when_locked,
             )))
         }
     }
@@ -2479,6 +2679,7 @@ mod keyring_impl {
             cas: Option<&ReplicaCasExpectation>,
         ) -> CliResult<()> {
             let include_file = self.include_file;
+            let fail_closed_when_locked = self.fail_closed_when_locked;
             // In `dual` mode, snapshot & validate local file slot FIRST before mutating keyring!
             // In `keyring` mode, NEVER read, create, modify, or require `~/.gemini/antigravity-cli/antigravity-oauth-token`!
             let prev_file = if include_file {
@@ -2515,7 +2716,7 @@ mod keyring_impl {
                     let cols = open_collections(&svc).await?;
                     let mut prev = Vec::with_capacity(cols.len());
                     for c in &cols {
-                        prev.push(snapshot_collection(c).await?);
+                        prev.push(snapshot_collection(c, fail_closed_when_locked).await?);
                     }
 
                     if let Some(ref exp) = cas_owned {
@@ -2535,7 +2736,8 @@ mod keyring_impl {
 
                     for (idx, c) in cols.iter().enumerate() {
                         if let Err((write_err, uncertain)) =
-                            replace_collection(c, &payload_vec, &gate).await
+                            replace_collection(c, &payload_vec, &gate, fail_closed_when_locked)
+                                .await
                         {
                             if uncertain || gate.is_timed_out() {
                                 return Err(CliError::partial_commit(
@@ -2546,8 +2748,14 @@ mod keyring_impl {
                                     ),
                                 ));
                             }
-                            let kr_ok =
-                                restore_collections_and_verify(&cols, &prev, idx, &gate).await;
+                            let kr_ok = restore_collections_and_verify(
+                                &cols,
+                                &prev,
+                                idx,
+                                &gate,
+                                fail_closed_when_locked,
+                            )
+                            .await;
                             if !kr_ok {
                                 return Err(CliError::partial_commit(
                                     "recovery_incomplete",
@@ -2575,6 +2783,7 @@ mod keyring_impl {
                                     &prev,
                                     cols.len().saturating_sub(1),
                                     &gate,
+                                    fail_closed_when_locked,
                                 )
                                 .await;
                                 let _ = kr_rb_ok;
@@ -2591,25 +2800,22 @@ mod keyring_impl {
                         if let Err(file_err) =
                             FileSessionBackend.write_slot(&paths_owned, &payload_str)
                         {
-                            let file_rb_ok =
-                                restore_file_and_verify(&paths_owned, prev_file.as_deref(), &gate);
-                            let kr_rb_ok = restore_collections_and_verify(
-                                &cols,
-                                &prev,
-                                cols.len().saturating_sub(1),
+                            return handle_dual_file_write_err(
+                                file_err,
+                                &paths_owned,
+                                prev_file.as_deref(),
                                 &gate,
+                                || {
+                                    restore_collections_and_verify(
+                                        &cols,
+                                        &prev,
+                                        cols.len().saturating_sub(1),
+                                        &gate,
+                                        fail_closed_when_locked,
+                                    )
+                                },
                             )
                             .await;
-                            if !file_rb_ok || !kr_rb_ok {
-                                return Err(CliError::partial_commit(
-                                    "recovery_incomplete",
-                                    format!(
-                                        "{} Dual-write rollback across keyring and disk slot was incomplete; switch journal preserved.",
-                                        file_err.message
-                                    ),
-                                ));
-                            }
-                            return Err(file_err);
                         }
                     }
                     Ok(())
@@ -2653,6 +2859,7 @@ mod keyring_impl {
             let cas_owned = cas.cloned();
             let paths_owned = paths.clone();
             let ep = self.endpoint.clone();
+            let fail_closed_when_locked = self.fail_closed_when_locked;
 
             run_dbus_mutating(move |gate| {
                 Box::pin(async move {
@@ -2660,7 +2867,7 @@ mod keyring_impl {
                     let cols = open_collections(&svc).await?;
                     let mut prev_per_col = Vec::with_capacity(cols.len());
                     for c in &cols {
-                        prev_per_col.push(snapshot_collection(c).await?);
+                        prev_per_col.push(snapshot_collection(c, fail_closed_when_locked).await?);
                     }
 
                     if let Some(ref exp) = cas_owned {
@@ -2680,7 +2887,9 @@ mod keyring_impl {
 
                     let mut cleared_any_col = false;
                     for (idx, c) in cols.iter().enumerate() {
-                        if let Err((clear_err, uncertain)) = clear_collection(c, &gate).await {
+                        if let Err((clear_err, uncertain)) =
+                            clear_collection(c, &gate, fail_closed_when_locked).await
+                        {
                             if uncertain || gate.is_timed_out() {
                                 return Err(CliError::partial_commit(
                                     "recovery_incomplete",
@@ -2696,6 +2905,7 @@ mod keyring_impl {
                                     &prev_per_col,
                                     idx,
                                     &gate,
+                                    fail_closed_when_locked,
                                 )
                                 .await;
                                 if !rb_ok {
@@ -2741,6 +2951,7 @@ mod keyring_impl {
                                         &prev_per_col,
                                         cols.len().saturating_sub(1),
                                         &gate,
+                                        fail_closed_when_locked,
                                     )
                                     .await;
                                 }
@@ -2755,6 +2966,31 @@ mod keyring_impl {
                         // can never delete the local file after caller timeout!
                         gate.enter_mutation()?;
                         if let Err(file_err) = FileSessionBackend.remove_slot(&paths_owned) {
+                            if crate::store::fs_atomic::is_dir_identity_drift_error(&file_err) {
+                                let kr_rb_ok = if transactional_rollback {
+                                    restore_collections_and_verify(
+                                        &cols,
+                                        &prev_per_col,
+                                        cols.len().saturating_sub(1),
+                                        &gate,
+                                        fail_closed_when_locked,
+                                    )
+                                    .await
+                                } else {
+                                    false
+                                };
+                                return Err(CliError::partial_commit(
+                                    "recovery_incomplete",
+                                    format!(
+                                        "{} Disk compensation was skipped to avoid writing into a replaced directory; switch journal preserved.",
+                                        file_err.message
+                                    ),
+                                )
+                                .with_details(serde_json::json!({
+                                    "reason": crate::store::fs_atomic::DIR_IDENTITY_CHANGED_REASON,
+                                    "keyring_rolled_back": kr_rb_ok,
+                                })));
+                            }
                             if transactional_rollback {
                                 let file_rb_ok = restore_file_and_verify(
                                     &paths_owned,
@@ -2766,6 +3002,7 @@ mod keyring_impl {
                                     &prev_per_col,
                                     cols.len().saturating_sub(1),
                                     &gate,
+                                    fail_closed_when_locked,
                                 )
                                 .await;
                                 if !file_rb_ok || !kr_rb_ok {
@@ -3297,5 +3534,110 @@ mod tests {
         );
         assert!(restored);
         assert_eq!(fs::read(&paths.active_slot_file).unwrap(), old_bytes);
+    }
+
+    #[cfg(feature = "secret-service-backend")]
+    #[test]
+    fn synthetic_v131_r3_r2b_dual_file_write_drift_skips_disk_compensation_and_rolls_back_keyring_only(
+    ) {
+        use crate::store::fs_atomic::{
+            install_pinned_write_test_hooks, is_dir_identity_drift_error,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let prev_bytes = br#"{"token":{"access_token":"ya29.a","refresh_token":"1//rt-a","expiry":"2099-01-01T00:00:00Z"},"id_token_email":"alice@example.com"}"#;
+        let next_payload = r#"{"token":{"access_token":"ya29.b","refresh_token":"1//rt-b","expiry":"2099-01-01T00:00:00Z"},"id_token_email":"bob@example.com"}"#;
+        let foreign_bytes = br#"{"token":{"access_token":"ya29.x","refresh_token":"1//rt-foreign","expiry":"2099-01-01T00:00:00Z"},"id_token_email":"stranger@example.com"}"#;
+
+        // Test BOTH pre-rename and post-rename directory swaps with a valid foreign file inside the swapped dir!
+        for is_post_rename in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let paths = HeadlessPaths::with_explicit(
+                tmp.path().join("home"),
+                tmp.path().join("data"),
+                tmp.path().join("cache"),
+            );
+            fs::create_dir_all(&paths.active_slot_dir).unwrap();
+            fs::write(&paths.active_slot_file, prev_bytes).unwrap();
+
+            let orig_dir = paths.active_slot_dir.clone();
+            let moved_dir = paths.home_dir.join(".gemini/antigravity-cli.swapped-out");
+            let swapped_leaf = paths.active_slot_file.clone();
+            let foreign_vec = foreign_bytes.to_vec();
+            let swap_fn: Box<dyn FnOnce() + Send> = Box::new(move || {
+                fs::rename(&orig_dir, &moved_dir).unwrap();
+                fs::create_dir(&orig_dir).unwrap();
+                fs::write(&swapped_leaf, &foreign_vec).unwrap();
+            });
+            let _hook = if is_post_rename {
+                install_pinned_write_test_hooks(paths.active_slot_file.clone(), None, Some(swap_fn))
+            } else {
+                install_pinned_write_test_hooks(paths.active_slot_file.clone(), Some(swap_fn), None)
+            };
+
+            let file_err = FileSessionBackend
+                .write_slot(&paths, next_payload)
+                .unwrap_err();
+            assert!(is_dir_identity_drift_error(&file_err));
+
+            let gate = keyring_impl::MutationGate::new();
+            gate.enter_mutation().unwrap();
+            let kr_calls = Arc::new(AtomicUsize::new(0));
+            let kr_calls_inner = kr_calls.clone();
+            let dual_err = rt
+                .block_on(keyring_impl::handle_dual_file_write_err(
+                    file_err,
+                    &paths,
+                    Some(prev_bytes),
+                    &gate,
+                    move || async move {
+                        kr_calls_inner.fetch_add(1, Ordering::SeqCst);
+                        true
+                    },
+                ))
+                .unwrap_err();
+            assert_eq!(
+                dual_err.exit_code,
+                crate::error::ExitCode::PartialCommitOrRecovery
+            );
+            assert_eq!(dual_err.error_code, "recovery_incomplete");
+            assert!(is_dir_identity_drift_error(&dual_err));
+            assert_eq!(kr_calls.load(Ordering::SeqCst), 1);
+            // Swapped-in directory's foreign credential MUST remain byte-for-byte untouched!
+            assert_eq!(
+                fs::read(&paths.active_slot_file).unwrap(),
+                foreign_bytes,
+                "dual compensation MUST NOT overwrite swapped-in directory (post_rename={is_post_rename})"
+            );
+        }
+
+        // Control: ordinary non-drift I/O error still invokes normal disk rollback + keyring rollback!
+        let tmp_ctrl = tempfile::tempdir().unwrap();
+        let paths_ctrl = HeadlessPaths::with_explicit(
+            tmp_ctrl.path().join("home"),
+            tmp_ctrl.path().join("data"),
+            tmp_ctrl.path().join("cache"),
+        );
+        fs::create_dir_all(&paths_ctrl.active_slot_dir).unwrap();
+        fs::write(&paths_ctrl.active_slot_file, next_payload.as_bytes()).unwrap();
+        let gate_ctrl = keyring_impl::MutationGate::new();
+        gate_ctrl.enter_mutation().unwrap();
+        let ctrl_err = rt
+            .block_on(keyring_impl::handle_dual_file_write_err(
+                CliError::io("io_error", "ordinary disk I/O error"),
+                &paths_ctrl,
+                Some(prev_bytes),
+                &gate_ctrl,
+                || async { true },
+            ))
+            .unwrap_err();
+        assert_eq!(ctrl_err.error_code, "io_error");
+        assert_eq!(fs::read(&paths_ctrl.active_slot_file).unwrap(), prev_bytes);
     }
 }

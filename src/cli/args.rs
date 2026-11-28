@@ -20,6 +20,10 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "BACKEND")]
     pub backend: Option<String>,
 
+    /// Credential slot (`auto` [default], `cli` for `antigravity-cli/antigravity-oauth-token`, or `app` for `jetski-standalone-oauth-token`; overrides AGY_SWITCH_CLI_SLOT)
+    #[arg(long, global = true, value_name = "SLOT")]
+    pub slot: Option<String>,
+
     /// Output machine-readable JSON (`schema_version: 1`)
     #[arg(long, global = true)]
     pub json: bool,

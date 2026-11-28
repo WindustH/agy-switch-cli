@@ -28,6 +28,12 @@ pub async fn run_managed_agy(
     command_args: &[String],
     now_unix: i64,
 ) -> CliResult<i32> {
+    let paths = repo.paths();
+    if paths.slot_kind.is_app() {
+        return Err(CliError::usage(
+            "`run` wraps the official `agy` CLI executable and only supports the `cli` slot (`--slot cli`).",
+        ));
+    }
     if command_args.is_empty() {
         return Err(CliError::usage(
             "Missing command after `--`. Expected: `agy-switch-cli run -- agy [<ARGS>...]`.",
@@ -62,7 +68,6 @@ pub async fn run_managed_agy(
         })?
     };
 
-    let paths = repo.paths();
     let clock = AnchoredClock::new(now_unix);
 
     // 0. Auto-reconcile any pending `switch_journal.json` (or block on `RecoveryIncomplete`) before reading index.json
