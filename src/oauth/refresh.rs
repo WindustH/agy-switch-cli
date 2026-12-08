@@ -833,6 +833,206 @@ pub async fn bind_verified_account_from_pending(
     }
 }
 
+fn resolve_refresh_client(
+    registry: &OAuthClientRegistry,
+    bound_key: Option<&str>,
+    explicit_client_key: Option<&str>,
+) -> CliResult<Option<OAuthClientConfig>> {
+    if let Some(key) = bound_key {
+        Ok(Some(registry.require_bound_client(key)?))
+    } else if let Some(key) = explicit_client_key {
+        Ok(Some(registry.select_for_login(Some(key))?))
+    } else {
+        Ok(None)
+    }
+}
+
+async fn execute_raw_refresh(
+    transport: &dyn HttpTransport,
+    endpoints: &OAuthEndpoints,
+    registry: &OAuthClientRegistry,
+    preselected: Option<OAuthClientConfig>,
+    refresh_token: &str,
+) -> Result<(RawTokenResponse, String), StructuredOAuthError> {
+    if let Some(client) = preselected {
+        refresh_raw_with_client(transport, endpoints, &client, refresh_token)
+            .await
+            .map(|raw| (raw, client.key))
+    } else {
+        probe_refresh_unknown_client(transport, endpoints, registry, refresh_token).await
+    }
+}
+
+fn handle_account_refresh_oauth_error(
+    repo: &StoreRepository,
+    account_id: &str,
+    err: StructuredOAuthError,
+    post_now: i64,
+) -> CliError {
+    let cli_err = err.clone().into_cli_error();
+    match err.kind {
+        OAuthErrorKind::InvalidGrant => persist_disable_or_report_io_error(
+            repo,
+            account_id,
+            DisableReasonCode::RevokedOrExpiredGrant,
+            "OAuth refresh returned invalid_grant.".into(),
+            post_now,
+            cli_err,
+        ),
+        OAuthErrorKind::InsufficientScope => persist_disable_or_report_io_error(
+            repo,
+            account_id,
+            DisableReasonCode::ScopeReauthRequired,
+            "OAuth refresh rejected due to insufficient scopes.".into(),
+            post_now,
+            cli_err,
+        ),
+        _ => cli_err,
+    }
+}
+
+fn normalize_refreshed_token(
+    raw: RawTokenResponse,
+    prev_rt: &str,
+    used_client_key: String,
+    inherit: Option<&TokenRecord>,
+    is_gcp_tos: bool,
+    post_now: i64,
+) -> (TokenRecord, bool) {
+    let rotated_rt = raw
+        .refresh_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| prev_rt.to_string());
+    let was_rotated = rotated_rt != prev_rt;
+    let expires_in = raw.expires_in.max(60);
+    let token = TokenRecord {
+        access_token: raw.access_token.trim().to_string(),
+        refresh_token: rotated_rt,
+        expires_in,
+        expiry_timestamp: post_now.saturating_add(expires_in).max(1),
+        token_type: if raw.token_type.trim().is_empty() {
+            "Bearer".into()
+        } else {
+            raw.token_type
+        },
+        id_token: raw
+            .id_token
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| inherit.and_then(|t| t.id_token.clone())),
+        oauth_client_key: Some(used_client_key),
+        granted_scopes: parse_scope_string(raw.scope.as_deref())
+            .or_else(|| inherit.and_then(|t| t.granted_scopes.clone())),
+        project_id: inherit.and_then(|t| t.project_id.clone()),
+        is_gcp_tos,
+    };
+    (token, was_rotated)
+}
+
+struct NewPendingAuth<'a> {
+    id: &'a str,
+    reserved_seq: u64,
+    flow: PendingAuthFlow,
+    token: &'a TokenRecord,
+    input_rt_digest: Option<String>,
+    custom_label: Option<&'a str>,
+    post_now: i64,
+    was_rotated: bool,
+}
+
+fn persist_new_pending_auth(
+    repo: &StoreRepository,
+    spec: NewPendingAuth<'_>,
+) -> CliResult<(String, String)> {
+    repo.with_write_lock(|tx| {
+        let cur_max = tx.current_max_auth_seq()?;
+        let auth_seq = if spec.reserved_seq >= cur_max {
+            tx.ensure_auth_sequence_at_least(spec.reserved_seq)?;
+            spec.reserved_seq
+        } else {
+            tx.allocate_next_auth_seq()?
+        };
+        let pending = PendingAuthRecord {
+            schema_version: STORE_SCHEMA_VERSION,
+            id: spec.id.to_string(),
+            flow: spec.flow,
+            token: spec.token.clone(),
+            auth_seq,
+            email_mismatch: false,
+            input_rt_digest: spec.input_rt_digest,
+            custom_label: spec
+                .custom_label
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            created_at: spec.post_now,
+        };
+        let fp = pending.cas_fingerprint();
+        let sid = tx.save_pending_auth_cas(&pending, None)?;
+        Ok((sid, fp))
+    })
+    .map_err(|e| wrap_unpersisted_token_exchange_error(e, spec.was_rotated))
+}
+
+fn mark_pending_email_mismatch_cas(
+    repo: &StoreRepository,
+    pending_id: &str,
+    expected_fp: &str,
+) -> CliResult<()> {
+    repo.with_write_lock(|tx| {
+        if let Ok(live_p) = tx.verify_pending_auth_cas(pending_id, expected_fp) {
+            if !live_p.email_mismatch {
+                let mut marked = live_p;
+                marked.email_mismatch = true;
+                tx.save_pending_auth_cas(&marked, Some(expected_fp))?;
+            }
+        }
+        Ok(())
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_handle_existing_account_for_add(
+    repo: &StoreRepository,
+    transport: &dyn HttpTransport,
+    endpoints: &OAuthEndpoints,
+    registry: &OAuthClientRegistry,
+    rt_trimmed: &str,
+    explicit_client_key: Option<&str>,
+    custom_label: Option<&str>,
+    clock: &AnchoredClock,
+) -> CliResult<Option<(AccountRecord, bool)>> {
+    let Some((existing_acc, matched_superseded)) =
+        repo.find_account_match_by_refresh_token_readonly(rt_trimmed)?
+    else {
+        return Ok(None);
+    };
+    if matched_superseded && existing_acc.token.refresh_token.trim() != rt_trimmed {
+        return Err(CliError::conflict(
+            "stale_rotated_refresh_token",
+            format!(
+                "Refusing to add a previously superseded (rotated-away) refresh_token for account '{}'.",
+                existing_acc.id
+            ),
+        ));
+    }
+    refresh_existing_account_for_add(
+        repo,
+        transport,
+        endpoints,
+        registry,
+        &existing_acc.id,
+        rt_trimmed,
+        explicit_client_key,
+        custom_label,
+        clock,
+    )
+    .await
+    .map(Some)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn refresh_existing_account_for_add(
     repo: &StoreRepository,
@@ -851,103 +1051,62 @@ async fn refresh_existing_account_for_add(
         Duration::from_secs(20),
         || async {
             let current_acc = repo.read_account_unchecked(existing_id)?;
-            // If a concurrent holder rotated `rt_trimmed` WHILE we waited for L2, use the latest RT on disk!
+            // If a concurrent holder rotated `rt_trimmed` WHILE we waited for L2, use the latest RT on disk.
             let effective_rt = if repo.account_has_superseded_rt(&current_acc, rt_trimmed)? {
                 current_acc.token.refresh_token.clone()
             } else {
                 rt_trimmed.to_string()
             };
 
-            // Preflight local store directory & target file writeability BEFORE calling `/token` over the network!
+            // Preflight local store directory & target file writeability BEFORE calling `/token` over the network.
             repo.with_write_lock(|tx| tx.preflight_account_refresh_staging(existing_id))?;
 
-            // Enforce RFC 6749 single-client binding on already-bound accounts!
-            let refresh_res = if let Some(ref bound_key) = current_acc.token.oauth_client_key {
-                if let Some(exp_key) = explicit_client_key {
-                    let norm_exp = crate::oauth::registry::normalize_client_key(exp_key);
-                    if !norm_exp.is_empty() && norm_exp != *bound_key {
-                        return Err(CliError::auth(
-                            "oauth_client_mismatch",
-                            format!(
-                                "Account '{}' is already bound to OAuth client '{}' (cannot refresh under a different `--client` key).",
-                                current_acc.id,
-                                crate::oauth::registry::sanitize_key_for_log(bound_key)
-                            ),
-                        ));
-                    }
+            // Enforce RFC 6749 single-client binding on already-bound accounts.
+            if let (Some(bound_key), Some(exp_key)) = (
+                current_acc.token.oauth_client_key.as_deref(),
+                explicit_client_key,
+            ) {
+                let norm_exp = crate::oauth::registry::normalize_client_key(exp_key);
+                if !norm_exp.is_empty() && norm_exp != bound_key {
+                    return Err(CliError::auth(
+                        "oauth_client_mismatch",
+                        format!(
+                            "Account '{}' is already bound to OAuth client '{}' (cannot refresh under a different `--client` key).",
+                            current_acc.id,
+                            crate::oauth::registry::sanitize_key_for_log(bound_key)
+                        ),
+                    ));
                 }
-                let client = registry.require_bound_client(bound_key)?;
-                refresh_raw_with_client(transport, endpoints, &client, &effective_rt)
+            }
+            let preselected = resolve_refresh_client(
+                registry,
+                current_acc.token.oauth_client_key.as_deref(),
+                explicit_client_key,
+            )?;
+            let (raw, used_client_key) =
+                match execute_raw_refresh(transport, endpoints, registry, preselected, &effective_rt)
                     .await
-                    .map(|raw| (raw, client.key))
-            } else if let Some(key) = explicit_client_key {
-                let client = registry.select_for_login(Some(key))?;
-                refresh_raw_with_client(transport, endpoints, &client, &effective_rt)
-                    .await
-                    .map(|raw| (raw, client.key))
-            } else {
-                probe_refresh_unknown_client(transport, endpoints, registry, &effective_rt).await
-            };
-
-            let (raw, used_client_key) = match refresh_res {
-                Ok(pair) => pair,
-                Err(err) => {
-                    let post_now = clock.now_unix();
-                    let cli_err = err.clone().into_cli_error();
-                    return match err.kind {
-                        OAuthErrorKind::InvalidGrant => Err(persist_disable_or_report_io_error(
+                {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        return Err(handle_account_refresh_oauth_error(
                             repo,
                             existing_id,
-                            DisableReasonCode::RevokedOrExpiredGrant,
-                            "OAuth refresh returned invalid_grant.".into(),
-                            post_now,
-                            cli_err,
-                        )),
-                        OAuthErrorKind::InsufficientScope => {
-                            Err(persist_disable_or_report_io_error(
-                                repo,
-                                existing_id,
-                                DisableReasonCode::ScopeReauthRequired,
-                                "OAuth refresh rejected due to insufficient scopes.".into(),
-                                post_now,
-                                cli_err,
-                            ))
-                        }
-                        _ => Err(cli_err),
-                    };
-                }
-            };
+                            err,
+                            clock.now_unix(),
+                        ));
+                    }
+                };
 
             let post_now = clock.now_unix();
-            let rotated_rt = raw
-                .refresh_token
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| effective_rt.clone());
-            let was_rotated = rotated_rt != effective_rt;
-            let expires_in = raw.expires_in.max(60);
-            let new_token = TokenRecord {
-                access_token: raw.access_token.trim().to_string(),
-                refresh_token: rotated_rt,
-                expires_in,
-                expiry_timestamp: post_now.saturating_add(expires_in).max(1),
-                token_type: if raw.token_type.trim().is_empty() {
-                    "Bearer".into()
-                } else {
-                    raw.token_type
-                },
-                id_token: raw
-                    .id_token
-                    .filter(|s| !s.trim().is_empty())
-                    .or_else(|| current_acc.token.id_token.clone()),
-                oauth_client_key: Some(used_client_key),
-                granted_scopes: parse_scope_string(raw.scope.as_deref())
-                    .or_else(|| current_acc.token.granted_scopes.clone()),
-                project_id: current_acc.token.project_id.clone(),
-                is_gcp_tos: current_acc.token.is_gcp_tos,
-            };
+            let (new_token, was_rotated) = normalize_refreshed_token(
+                raw,
+                &effective_rt,
+                used_client_key,
+                Some(&current_acc.token),
+                current_acc.token.is_gcp_tos,
+                post_now,
+            );
 
             // CRITICAL: Persist rotated token IMMEDIATELY under L3 with ZERO `.await` points before `fetch_userinfo`!
             let mut saved_acc = repo
@@ -1078,34 +1237,23 @@ pub async fn bootstrap_and_persist_refresh_token(
     }
     let clock = AnchoredClock::new(now_unix);
 
-    // Case 1: Input refresh_token matches an existing account in `repo` (current or superseded rotation history)!
-    if let Some(existing_acc) = repo.find_account_by_refresh_token_readonly(rt_trimmed)? {
-        if existing_acc.token.refresh_token.trim() != rt_trimmed
-            && repo.account_has_superseded_rt(&existing_acc, rt_trimmed)?
-        {
-            return Err(CliError::conflict(
-                "stale_rotated_refresh_token",
-                format!(
-                    "Refusing to add a previously superseded (rotated-away) refresh_token for account '{}'.",
-                    existing_acc.id
-                ),
-            ));
-        }
-        return refresh_existing_account_for_add(
-            repo,
-            transport,
-            endpoints,
-            registry,
-            &existing_acc.id,
-            rt_trimmed,
-            explicit_client_key,
-            custom_label,
-            &clock,
-        )
-        .await;
+    // Case 1: Input refresh_token matches an existing account in `repo` (current or superseded rotation history).
+    if let Some(res) = try_handle_existing_account_for_add(
+        repo,
+        transport,
+        endpoints,
+        registry,
+        rt_trimmed,
+        explicit_client_key,
+        custom_label,
+        &clock,
+    )
+    .await?
+    {
+        return Ok(res);
     }
 
-    // Case 2: Unknown refresh_token (or resuming from an interrupted `PendingAuthRecord`!)
+    // Case 2: Unknown refresh_token (or resuming from an interrupted `PendingAuthRecord`).
     // Derive deterministic lock ID from any existing matching pending record or `pend-<input_digest[..32]>`.
     let input_digest = token_digest(rt_trimmed);
     let lock_pending_id = repo
@@ -1120,31 +1268,20 @@ pub async fn bootstrap_and_persist_refresh_token(
         &lock_pending_id,
         Duration::from_secs(20),
         || async {
-            // Re-check inside `PendingAuthLock` whether a concurrent caller already bound `rt_trimmed` into `accounts/`!
-            if let Some(existing_acc) = repo.find_account_by_refresh_token_readonly(rt_trimmed)? {
-                if existing_acc.token.refresh_token.trim() != rt_trimmed
-                    && repo.account_has_superseded_rt(&existing_acc, rt_trimmed)?
-                {
-                    return Err(CliError::conflict(
-                        "stale_rotated_refresh_token",
-                        format!(
-                            "Refusing to add a previously superseded (rotated-away) refresh_token for account '{}'.",
-                            existing_acc.id
-                        ),
-                    ));
-                }
-                return refresh_existing_account_for_add(
-                    repo,
-                    transport,
-                    endpoints,
-                    registry,
-                    &existing_acc.id,
-                    rt_trimmed,
-                    explicit_client_key,
-                    custom_label,
-                    &clock,
-                )
-                .await;
+            // Re-check inside `PendingAuthLock` whether a concurrent caller already bound `rt_trimmed` into `accounts/`.
+            if let Some(res) = try_handle_existing_account_for_add(
+                repo,
+                transport,
+                endpoints,
+                registry,
+                rt_trimmed,
+                explicit_client_key,
+                custom_label,
+                &clock,
+            )
+            .await?
+            {
+                return Ok(res);
             }
 
             let existing_pending = match repo.read_pending_auth_opt_readonly(&lock_pending_id)? {
@@ -1182,79 +1319,34 @@ pub async fn bootstrap_and_persist_refresh_token(
                     (prev_p.id, fp, prev_p.token)
                 } else {
                     let prev_id_for_preflight = prev_p.id.clone();
-                    if let Some(ref bound_key) = prev_p.token.oauth_client_key {
-                        let _ = registry.require_bound_client(bound_key)?;
-                    } else if let Some(key) = explicit_client_key {
-                        let _ = registry.select_for_login(Some(key))?;
-                    }
+                    let preselected = resolve_refresh_client(
+                        registry,
+                        prev_p.token.oauth_client_key.as_deref(),
+                        explicit_client_key,
+                    )?;
                     repo.with_write_lock(|tx| {
                         tx.preflight_pending_auth_staging(&prev_id_for_preflight, false)
                     })?;
                     let prev_fp = prev_p.cas_fingerprint();
                     let effective_rt = prev_p.token.refresh_token.clone();
-                    let (raw, used_client_key) =
-                        if let Some(ref bound_key) = prev_p.token.oauth_client_key {
-                            let client = registry.require_bound_client(bound_key)?;
-                            let raw = refresh_raw_with_client(
-                                transport,
-                                endpoints,
-                                &client,
-                                &effective_rt,
-                            )
-                            .await
-                            .map_err(StructuredOAuthError::into_cli_error)?;
-                            (raw, client.key)
-                        } else if let Some(key) = explicit_client_key {
-                            let client = registry.select_for_login(Some(key))?;
-                            let raw = refresh_raw_with_client(
-                                transport,
-                                endpoints,
-                                &client,
-                                &effective_rt,
-                            )
-                            .await
-                            .map_err(StructuredOAuthError::into_cli_error)?;
-                            (raw, client.key)
-                        } else {
-                            probe_refresh_unknown_client(
-                                transport,
-                                endpoints,
-                                registry,
-                                &effective_rt,
-                            )
-                            .await
-                            .map_err(StructuredOAuthError::into_cli_error)?
-                        };
+                    let (raw, used_client_key) = execute_raw_refresh(
+                        transport,
+                        endpoints,
+                        registry,
+                        preselected,
+                        &effective_rt,
+                    )
+                    .await
+                    .map_err(StructuredOAuthError::into_cli_error)?;
                     let post_now = clock.now_unix();
-                    let rotated_rt = raw
-                        .refresh_token
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| effective_rt.clone());
-                    let was_rotated = rotated_rt != effective_rt;
-                    let expires_in = raw.expires_in.max(60);
-                    let next_tok = TokenRecord {
-                        access_token: raw.access_token.trim().to_string(),
-                        refresh_token: rotated_rt,
-                        expires_in,
-                        expiry_timestamp: post_now.saturating_add(expires_in).max(1),
-                        token_type: if raw.token_type.trim().is_empty() {
-                            "Bearer".into()
-                        } else {
-                            raw.token_type
-                        },
-                        id_token: raw
-                            .id_token
-                            .filter(|s| !s.trim().is_empty())
-                            .or_else(|| prev_p.token.id_token.clone()),
-                        oauth_client_key: Some(used_client_key),
-                        granted_scopes: parse_scope_string(raw.scope.as_deref())
-                            .or_else(|| prev_p.token.granted_scopes.clone()),
-                        project_id: prev_p.token.project_id.clone(),
-                        is_gcp_tos: true,
-                    };
+                    let (next_tok, was_rotated) = normalize_refreshed_token(
+                        raw,
+                        &effective_rt,
+                        used_client_key,
+                        Some(&prev_p.token),
+                        true,
+                        post_now,
+                    );
                     let updated_pending = PendingAuthRecord {
                         flow: PendingAuthFlow::AddToken,
                         email_mismatch: false,
@@ -1271,84 +1363,42 @@ pub async fn bootstrap_and_persist_refresh_token(
                     (saved_id, new_fp, next_tok)
                 }
             } else {
-                let preselected_client = match explicit_client_key {
-                    Some(key) => Some(registry.select_for_login(Some(key))?),
-                    None => None,
-                };
-                // Preflight private staging directories, writeability, and reserve `auth_seq` BEFORE `/token` exchange!
+                let preselected = resolve_refresh_client(registry, None, explicit_client_key)?;
+                // Preflight private staging directories, writeability, and reserve `auth_seq` BEFORE `/token` exchange.
                 let reserved_seq = repo
                     .with_write_lock(|tx| {
                         tx.preflight_pending_auth_staging(&lock_pending_id, true)
                     })?
                     .unwrap_or(2);
-                let (raw, used_client_key) = if let Some(client) = preselected_client {
-                    let raw =
-                        refresh_raw_with_client(transport, endpoints, &client, rt_trimmed)
-                            .await
-                            .map_err(StructuredOAuthError::into_cli_error)?;
-                    (raw, client.key)
-                } else {
-                    probe_refresh_unknown_client(transport, endpoints, registry, rt_trimmed)
+                let (raw, used_client_key) =
+                    execute_raw_refresh(transport, endpoints, registry, preselected, rt_trimmed)
                         .await
-                        .map_err(StructuredOAuthError::into_cli_error)?
-                };
+                        .map_err(StructuredOAuthError::into_cli_error)?;
 
                 let post_now = clock.now_unix();
-                let rotated_rt = raw
-                    .refresh_token
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| rt_trimmed.to_string());
-                let was_rotated = rotated_rt != rt_trimmed;
-                let expires_in = raw.expires_in.max(60);
-                let tok = TokenRecord {
-                    access_token: raw.access_token.trim().to_string(),
-                    refresh_token: rotated_rt,
-                    expires_in,
-                    expiry_timestamp: post_now.saturating_add(expires_in).max(1),
-                    token_type: if raw.token_type.trim().is_empty() {
-                        "Bearer".into()
-                    } else {
-                        raw.token_type
-                    },
-                    id_token: raw.id_token.filter(|s| !s.trim().is_empty()),
-                    oauth_client_key: Some(used_client_key),
-                    granted_scopes: parse_scope_string(raw.scope.as_deref()),
-                    project_id: None,
-                    is_gcp_tos: true,
-                };
+                let (tok, was_rotated) = normalize_refreshed_token(
+                    raw,
+                    rt_trimmed,
+                    used_client_key,
+                    None,
+                    true,
+                    post_now,
+                );
 
-                // CRITICAL: Immediately write `0600` durable `PendingAuthRecord` with monotonic `auth_seq` BEFORE awaiting `fetch_userinfo`!
-                let (saved_id, fp) = repo
-                    .with_write_lock(|tx| {
-                        let cur_max = tx.current_max_auth_seq()?;
-                        let auth_seq = if reserved_seq >= cur_max {
-                            tx.ensure_auth_sequence_at_least(reserved_seq)?;
-                            reserved_seq
-                        } else {
-                            tx.allocate_next_auth_seq()?
-                        };
-                        let pending = PendingAuthRecord {
-                            schema_version: STORE_SCHEMA_VERSION,
-                            id: lock_pending_id.clone(),
-                            flow: PendingAuthFlow::AddToken,
-                            token: tok.clone(),
-                            auth_seq,
-                            email_mismatch: false,
-                            input_rt_digest: Some(input_digest.clone()),
-                            custom_label: custom_label
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_owned),
-                            created_at: post_now,
-                        };
-                        let fp = pending.cas_fingerprint();
-                        let sid = tx.save_pending_auth_cas(&pending, None)?;
-                        Ok((sid, fp))
-                    })
-                    .map_err(|e| wrap_unpersisted_token_exchange_error(e, was_rotated))?;
+                // CRITICAL: Immediately write `0600` durable `PendingAuthRecord` with monotonic `auth_seq` BEFORE awaiting `fetch_userinfo`.
+                let (saved_id, fp) = persist_new_pending_auth(
+                    repo,
+                    NewPendingAuth {
+                        id: &lock_pending_id,
+                        reserved_seq,
+                        flow: PendingAuthFlow::AddToken,
+                        token: &tok,
+                        input_rt_digest: Some(input_digest.clone()),
+                        custom_label,
+                        post_now,
+                        was_rotated,
+                    },
+                )?;
                 (saved_id, fp, tok)
             };
 
@@ -1432,35 +1482,20 @@ pub async fn complete_login_exchange_locked(
                 exchange_authorization_code(transport, endpoints, session, code, now_unix).await?;
             let post_now = clock.now_unix();
 
-            // CRITICAL: Immediately persist `0600` durable `PendingAuthRecord` with monotonic `auth_seq` BEFORE `fetch_userinfo` await!
-            let (saved_pending_id, expected_fp) = repo
-                .with_write_lock(|tx| {
-                    let cur_max = tx.current_max_auth_seq()?;
-                    let auth_seq = if reserved_seq >= cur_max {
-                        tx.ensure_auth_sequence_at_least(reserved_seq)?;
-                        reserved_seq
-                    } else {
-                        tx.allocate_next_auth_seq()?
-                    };
-                    let pending = PendingAuthRecord {
-                        schema_version: STORE_SCHEMA_VERSION,
-                        id: pending_id.clone(),
-                        flow: PendingAuthFlow::Login,
-                        token: token.clone(),
-                        auth_seq,
-                        email_mismatch: false,
-                        input_rt_digest: None,
-                        custom_label: custom_label
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned),
-                        created_at: post_now,
-                    };
-                    let fp = pending.cas_fingerprint();
-                    let sid = tx.save_pending_auth_cas(&pending, None)?;
-                    Ok((sid, fp))
-                })
-                .map_err(|e| wrap_unpersisted_token_exchange_error(e, true))?;
+            // CRITICAL: Immediately persist `0600` durable `PendingAuthRecord` with monotonic `auth_seq` BEFORE `fetch_userinfo` await.
+            let (saved_pending_id, expected_fp) = persist_new_pending_auth(
+                repo,
+                NewPendingAuth {
+                    id: &pending_id,
+                    reserved_seq,
+                    flow: PendingAuthFlow::Login,
+                    token: &token,
+                    input_rt_digest: None,
+                    custom_label,
+                    post_now,
+                    was_rotated: true,
+                },
+            )?;
 
             let missing = registry.missing_required_scopes(&token);
             let userinfo_res = fetch_userinfo(transport, endpoints, &token.access_token).await;
@@ -1655,92 +1690,40 @@ where
             });
         }
 
-        let bound_client = match current_acc.token.oauth_client_key.as_deref() {
-            Some(bound_key) => Some(registry.require_bound_client(bound_key)?),
-            None => None,
-        };
-        // Synchronous `L3` preflight BEFORE calling `/token` over the network (never held across `.await`!)
+        let bound_client =
+            resolve_refresh_client(registry, current_acc.token.oauth_client_key.as_deref(), None)?;
+        // Synchronous `L3` preflight BEFORE calling `/token` over the network (never held across `.await`).
         repo.with_write_lock(|tx| tx.preflight_account_refresh_staging(account_id))?;
 
-        let refresh_res = if let Some(client) = bound_client {
-            refresh_raw_with_client(
-                transport,
-                endpoints,
-                &client,
-                &current_acc.token.refresh_token,
-            )
-            .await
-            .map(|raw| (raw, client.key))
-        } else {
-            probe_refresh_unknown_client(
-                transport,
-                endpoints,
-                registry,
-                &current_acc.token.refresh_token,
-            )
-            .await
-        };
-
-        let (raw, resolved_client_key) = match refresh_res {
+        let (raw, resolved_client_key) = match execute_raw_refresh(
+            transport,
+            endpoints,
+            registry,
+            bound_client,
+            &current_acc.token.refresh_token,
+        )
+        .await
+        {
             Ok(pair) => pair,
             Err(err) => {
-                let post_now = clock.now_unix();
-                let cli_err = err.clone().into_cli_error();
-                return match err.kind {
-                    OAuthErrorKind::InvalidGrant => Err(persist_disable_or_report_io_error(
-                        repo,
-                        account_id,
-                        DisableReasonCode::RevokedOrExpiredGrant,
-                        "OAuth refresh returned invalid_grant.".into(),
-                        post_now,
-                        cli_err,
-                    )),
-                    OAuthErrorKind::InsufficientScope => Err(persist_disable_or_report_io_error(
-                        repo,
-                        account_id,
-                        DisableReasonCode::ScopeReauthRequired,
-                        "OAuth refresh rejected due to insufficient scopes.".into(),
-                        post_now,
-                        cli_err,
-                    )),
-                    _ => Err(cli_err),
-                };
+                return Err(handle_account_refresh_oauth_error(
+                    repo,
+                    account_id,
+                    err,
+                    clock.now_unix(),
+                ));
             }
         };
 
         let post_now = clock.now_unix();
-        let rotated_refresh_token = raw
-            .refresh_token
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| current_acc.token.refresh_token.clone());
-
-        let refresh_token_rotated = rotated_refresh_token != current_acc.token.refresh_token;
-        let expires_in = raw.expires_in.max(60);
-        let granted_scopes = parse_scope_string(raw.scope.as_deref())
-            .or_else(|| current_acc.token.granted_scopes.clone());
-
-        let new_token = TokenRecord {
-            access_token: raw.access_token.trim().to_string(),
-            refresh_token: rotated_refresh_token,
-            expires_in,
-            expiry_timestamp: post_now.saturating_add(expires_in).max(1),
-            token_type: if raw.token_type.trim().is_empty() {
-                "Bearer".into()
-            } else {
-                raw.token_type
-            },
-            id_token: raw
-                .id_token
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| current_acc.token.id_token.clone()),
-            oauth_client_key: Some(resolved_client_key),
-            granted_scopes,
-            project_id: current_acc.token.project_id.clone(),
-            is_gcp_tos: current_acc.token.is_gcp_tos,
-        };
+        let (new_token, refresh_token_rotated) = normalize_refreshed_token(
+            raw,
+            &current_acc.token.refresh_token,
+            resolved_client_key,
+            Some(&current_acc.token),
+            current_acc.token.is_gcp_tos,
+            post_now,
+        );
 
         // CRITICAL INVARIANT: Persist `new_token` under L3 StoreWriteLock IMMEDIATELY with ZERO `.await` points
         // between `/token` response parsing and durable disk write, so async cancellation / timeout during
@@ -1868,35 +1851,23 @@ pub async fn complete_reauthorize_exchange_locked(
                     }
 
                     // CRITICAL: Persist `0600` durable `PendingAuthRecord` with monotonic `auth_seq` IMMEDIATELY upon `/token` return
-                    // BEFORE awaiting `fetch_userinfo`, so cancellation or userinfo failure NEVER loses the issued token!
+                    // BEFORE awaiting `fetch_userinfo`, so cancellation or userinfo failure never loses the issued token.
                     let post_now = clock.now_unix();
-                    let (saved_pending_id, expected_fp) = repo
-                        .with_write_lock(|tx| {
-                            let cur_max = tx.current_max_auth_seq()?;
-                            let auth_seq = if reserved_seq >= cur_max {
-                                tx.ensure_auth_sequence_at_least(reserved_seq)?;
-                                reserved_seq
-                            } else {
-                                tx.allocate_next_auth_seq()?
-                            };
-                            let pending = PendingAuthRecord {
-                                schema_version: STORE_SCHEMA_VERSION,
-                                id: pending_id.clone(),
-                                flow: PendingAuthFlow::Reauthorize {
-                                    target_account_id: target_id.clone(),
-                                },
-                                token: new_token.clone(),
-                                auth_seq,
-                                email_mismatch: false,
-                                input_rt_digest: None,
-                                custom_label: None,
-                                created_at: post_now,
-                            };
-                            let fp = pending.cas_fingerprint();
-                            let sid = tx.save_pending_auth_cas(&pending, None)?;
-                            Ok((sid, fp))
-                        })
-                        .map_err(|e| wrap_unpersisted_token_exchange_error(e, true))?;
+                    let (saved_pending_id, expected_fp) = persist_new_pending_auth(
+                        repo,
+                        NewPendingAuth {
+                            id: &pending_id,
+                            reserved_seq,
+                            flow: PendingAuthFlow::Reauthorize {
+                                target_account_id: target_id.clone(),
+                            },
+                            token: &new_token,
+                            input_rt_digest: None,
+                            custom_label: None,
+                            post_now,
+                            was_rotated: true,
+                        },
+                    )?;
 
                     let missing = registry.missing_required_scopes(&new_token);
                     let user_info = match fetch_userinfo(
@@ -1922,16 +1893,7 @@ pub async fn complete_reauthorize_exchange_locked(
                     };
 
                     if !user_info.email.eq_ignore_ascii_case(&current_acc.email) {
-                        repo.with_write_lock(|tx| {
-                            if let Ok(live_p) =
-                                tx.verify_pending_auth_cas(&saved_pending_id, &expected_fp)
-                            {
-                                let mut marked = live_p;
-                                marked.email_mismatch = true;
-                                tx.save_pending_auth_cas(&marked, Some(&expected_fp))?;
-                            }
-                            Ok(())
-                        })?;
+                        mark_pending_email_mismatch_cas(repo, &saved_pending_id, &expected_fp)?;
                         return Err(CliError::auth(
                             "reauthorize_email_mismatch",
                             format!(
@@ -2013,54 +1975,30 @@ async fn refresh_pending_record_token(
     clock: &AnchoredClock,
 ) -> CliResult<(String, String, TokenRecord)> {
     let active_token = &rec.token;
-    let bound_client = match active_token.oauth_client_key.as_deref() {
-        Some(bound_key) => Some(registry.require_bound_client(bound_key)?),
-        None => None,
-    };
+    let bound_client =
+        resolve_refresh_client(registry, active_token.oauth_client_key.as_deref(), None)?;
     let pending_id_for_preflight = rec.id.clone();
     repo.with_write_lock(|tx| tx.preflight_pending_auth_staging(&pending_id_for_preflight, false))?;
 
-    let (raw, used_key) = if let Some(client) = bound_client {
-        refresh_raw_with_client(transport, endpoints, &client, &active_token.refresh_token)
-            .await
-            .map(|raw| (raw, client.key))
-            .map_err(StructuredOAuthError::into_cli_error)?
-    } else {
-        probe_refresh_unknown_client(transport, endpoints, registry, &active_token.refresh_token)
-            .await
-            .map_err(StructuredOAuthError::into_cli_error)?
-    };
+    let (raw, used_key) = execute_raw_refresh(
+        transport,
+        endpoints,
+        registry,
+        bound_client,
+        &active_token.refresh_token,
+    )
+    .await
+    .map_err(StructuredOAuthError::into_cli_error)?;
 
     let post_now = clock.now_unix();
-    let rotated_rt = raw
-        .refresh_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| active_token.refresh_token.clone());
-    let was_rotated = rotated_rt != active_token.refresh_token;
-    let expires_in = raw.expires_in.max(60);
-    let next_token = TokenRecord {
-        access_token: raw.access_token.trim().to_string(),
-        refresh_token: rotated_rt,
-        expires_in,
-        expiry_timestamp: post_now.saturating_add(expires_in).max(1),
-        token_type: if raw.token_type.trim().is_empty() {
-            "Bearer".into()
-        } else {
-            raw.token_type
-        },
-        id_token: raw
-            .id_token
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| active_token.id_token.clone()),
-        oauth_client_key: Some(used_key),
-        granted_scopes: parse_scope_string(raw.scope.as_deref())
-            .or_else(|| active_token.granted_scopes.clone()),
-        project_id: active_token.project_id.clone(),
-        is_gcp_tos: active_token.is_gcp_tos,
-    };
+    let (next_token, was_rotated) = normalize_refreshed_token(
+        raw,
+        &active_token.refresh_token,
+        used_key,
+        Some(active_token),
+        active_token.is_gcp_tos,
+        post_now,
+    );
     let updated_rec = PendingAuthRecord {
         token: next_token.clone(),
         created_at: post_now,
@@ -2328,21 +2266,11 @@ pub async fn resume_pending_auth_records(
 
                                 let current_acc = repo.read_account_unchecked(&tid)?;
                                 if !user_info.email.eq_ignore_ascii_case(&current_acc.email) {
-                                    repo.with_write_lock(|tx| {
-                                        if let Ok(live_p) =
-                                            tx.verify_pending_auth_cas(&active_id, &expected_fp)
-                                        {
-                                            if !live_p.email_mismatch {
-                                                let mut marked = live_p;
-                                                marked.email_mismatch = true;
-                                                tx.save_pending_auth_cas(
-                                                    &marked,
-                                                    Some(&expected_fp),
-                                                )?;
-                                            }
-                                        }
-                                        Ok(())
-                                    })?;
+                                    mark_pending_email_mismatch_cas(
+                                        repo,
+                                        &active_id,
+                                        &expected_fp,
+                                    )?;
                                     return Err(CliError::auth(
                                         "reauthorize_email_mismatch",
                                         format!(

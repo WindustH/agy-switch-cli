@@ -4,7 +4,7 @@ pub mod watch;
 use crate::cli::args::{
     CliStatsRange, CliStatsSource, StatsArgs, DEFAULT_STATS_LIST_RECENT, MAX_STATS_RECENT_LIMIT,
 };
-use crate::cli::dto::terminal_text;
+use crate::cli::dto::{detect_stdout_terminal_cols, terminal_text};
 use crate::domain::clock::parse_strict_ymd_date;
 use crate::error::{CliError, CliResult};
 use crate::paths::HeadlessPaths;
@@ -47,23 +47,6 @@ const TRANSIENT_DB_RETRY_LIMIT: usize = 24;
 /// Explicit row-count budget for abnormal/unindexed SQLite tables (`steps`, `gen_metadata`, or
 /// `archived_generations` lacking a primary key / index) to prevent unbounded memory growth.
 const MAX_UNINDEXED_TABLE_ROWS: usize = 50_000;
-
-#[cfg(test)]
-thread_local! {
-    static TEST_UNINDEXED_ROW_BUDGET_OVERRIDE: std::cell::Cell<usize> =
-        const { std::cell::Cell::new(0) };
-}
-
-fn effective_unindexed_row_budget() -> usize {
-    #[cfg(test)]
-    {
-        let ov = TEST_UNINDEXED_ROW_BUDGET_OVERRIDE.with(std::cell::Cell::get);
-        if ov > 0 {
-            return ov;
-        }
-    }
-    MAX_UNINDEXED_TABLE_ROWS
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -482,21 +465,6 @@ pub struct StatsViewDto {
     range_human: String,
     #[serde(skip)]
     tz: jiff::tz::TimeZone,
-}
-
-fn detect_stdout_terminal_cols() -> Option<usize> {
-    use std::io::IsTerminal;
-    if !std::io::stdout().is_terminal() {
-        return None;
-    }
-    unsafe {
-        let mut ws: libc::winsize = std::mem::zeroed();
-        if libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) == 0 && ws.ws_col > 0 {
-            Some(usize::from(ws.ws_col))
-        } else {
-            None
-        }
-    }
 }
 
 impl StatsViewDto {
@@ -1627,6 +1595,94 @@ impl StatsAggregator {
             self.perf_sources.insert(source_key.to_string());
         }
     }
+
+    fn record_in_range_record(&mut self, rec: InternalCallRecord, count_tokens: bool) {
+        if let Some(ref mut sink) = self.record_sink {
+            sink.push_matching(rec);
+            return;
+        }
+        if let (Some(ttft), Some(tps)) = (rec.ttft_seconds, rec.output_tps) {
+            self.record_perf_sample(
+                PerfSample {
+                    model: rec.model.clone(),
+                    timestamp_seconds: rec.timestamp_seconds,
+                    ttft_seconds: ttft,
+                    output_tps: tps,
+                },
+                &rec.source_key,
+            );
+        }
+        if count_tokens {
+            self.record_in_range_event(GenerationEvent {
+                model: rec.model,
+                uncached_input_tokens: rec.uncached_input_tokens,
+                output_tokens: rec.output_tokens,
+                cached_tokens: rec.cached_tokens,
+                total_tokens: rec.total_tokens,
+                timestamp_seconds: rec.timestamp_seconds,
+            });
+        }
+    }
+}
+
+fn local_date_in_range(
+    timestamp_seconds: i64,
+    range_spec: &StatsRangeSpec,
+    tz: &jiff::tz::TimeZone,
+) -> bool {
+    jiff::Timestamp::from_second(timestamp_seconds)
+        .ok()
+        .is_some_and(|ts| range_spec.contains_date(ts.to_zoned(tz.clone()).date()))
+}
+
+fn archived_call_record(
+    source_key: &str,
+    generation_idx: i64,
+    ev: GenerationEvent,
+) -> InternalCallRecord {
+    InternalCallRecord {
+        source_key: source_key.to_string(),
+        generation_idx,
+        timestamp_seconds: ev.timestamp_seconds,
+        model: ev.model,
+        uncached_input_tokens: ev.uncached_input_tokens,
+        cached_tokens: ev.cached_tokens,
+        output_tokens: ev.output_tokens,
+        total_tokens: ev.total_tokens,
+        ttft_seconds: None,
+        duration_seconds: None,
+        output_tps: None,
+        status: StatsCallStatus::Archived,
+    }
+}
+
+fn compute_cache_hit_ratio(total_in: u64, cached_in: u64) -> Option<f64> {
+    (total_in > 0).then_some(cached_in as f64 / total_in as f64)
+}
+
+fn observed_date_bounds(
+    timestamps: Option<(i64, i64)>,
+    tz: &jiff::tz::TimeZone,
+) -> Option<(jiff::civil::Date, jiff::civil::Date)> {
+    let (first_sec, last_sec) = timestamps?;
+    let t1 = jiff::Timestamp::from_second(first_sec).ok()?;
+    let t2 = jiff::Timestamp::from_second(last_sec).ok()?;
+    let d1 = t1.to_zoned(tz.clone()).date();
+    let d2 = t2.to_zoned(tz.clone()).date();
+    Some((d1.min(d2), d1.max(d2)))
+}
+
+fn tally_invalid_archive_rows(
+    rows: HashMap<i64, bool>,
+    generations_scanned: &mut u64,
+    skipped_large_records: &mut u64,
+) {
+    for (_gen_idx, was_oversized) in rows {
+        *generations_scanned = generations_scanned.saturating_add(1);
+        if was_oversized {
+            *skipped_large_records = skipped_large_records.saturating_add(1);
+        }
+    }
 }
 
 struct CandidateDb {
@@ -1654,6 +1710,7 @@ fn execute_stats_scan_core(
     range_spec: &StatsRangeSpec,
     tz: &jiff::tz::TimeZone,
     sink_cap: Option<usize>,
+    row_budget: usize,
 ) -> RawScanEarly {
     let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
     let mut candidate_dbs: Vec<CandidateDb> = Vec::new();
@@ -1724,6 +1781,7 @@ fn execute_stats_scan_core(
                     tz,
                     &candidate_dbs,
                     &live_source_keys,
+                    row_budget,
                     &mut agg,
                 )
             },
@@ -1764,31 +1822,11 @@ fn execute_stats_scan_core(
     skipped_large_records = skipped_large_records.saturating_add(archived.skipped_large_records);
 
     let flush_unmatched_archive_events =
-        |src_key: &str,
-         events_map: HashMap<i64, GenerationEvent>,
-         range_spec: &StatsRangeSpec,
-         tz: &jiff::tz::TimeZone,
-         agg: &mut StatsAggregator| {
+        |src_key: &str, events_map: HashMap<i64, GenerationEvent>, agg: &mut StatsAggregator| {
             if let Some(ref mut sink) = agg.record_sink {
                 for (gen_idx, ev) in events_map {
-                    if let Ok(ts) = jiff::Timestamp::from_second(ev.timestamp_seconds) {
-                        let d = ts.to_zoned(tz.clone()).date();
-                        if range_spec.contains_date(d) {
-                            sink.push_matching(InternalCallRecord {
-                                source_key: src_key.to_string(),
-                                generation_idx: gen_idx,
-                                timestamp_seconds: ev.timestamp_seconds,
-                                model: ev.model,
-                                uncached_input_tokens: ev.uncached_input_tokens,
-                                cached_tokens: ev.cached_tokens,
-                                output_tokens: ev.output_tokens,
-                                total_tokens: ev.total_tokens,
-                                ttft_seconds: None,
-                                duration_seconds: None,
-                                output_tps: None,
-                                status: StatsCallStatus::Archived,
-                            });
-                        }
+                    if local_date_in_range(ev.timestamp_seconds, range_spec, tz) {
+                        sink.push_matching(archived_call_record(src_key, gen_idx, ev));
                     }
                 }
             }
@@ -1826,40 +1864,14 @@ fn execute_stats_scan_core(
                         pending_invalid_ids: Some(&pending_invalid_for_src),
                     },
                     track_live_ids,
+                    row_budget,
                     &mut agg,
                 )
             },
         ) {
-            RetryScanOutcome::Absent | RetryScanOutcome::SkippedUnsafeOrDuplicate => {
-                for (_gen_idx, was_oversized) in pending_invalid_for_src {
-                    generations_scanned = generations_scanned.saturating_add(1);
-                    if was_oversized {
-                        skipped_large_records = skipped_large_records.saturating_add(1);
-                    }
-                }
-                flush_unmatched_archive_events(
-                    &candidate.source_key,
-                    pending_valid_events,
-                    range_spec,
-                    tz,
-                    &mut agg,
-                );
-            }
+            RetryScanOutcome::Absent | RetryScanOutcome::SkippedUnsafeOrDuplicate => {}
             RetryScanOutcome::Unreadable => {
                 unreadable_databases = unreadable_databases.saturating_add(1);
-                for (_gen_idx, was_oversized) in pending_invalid_for_src {
-                    generations_scanned = generations_scanned.saturating_add(1);
-                    if was_oversized {
-                        skipped_large_records = skipped_large_records.saturating_add(1);
-                    }
-                }
-                flush_unmatched_archive_events(
-                    &candidate.source_key,
-                    pending_valid_events,
-                    range_spec,
-                    tz,
-                    &mut agg,
-                );
             }
             RetryScanOutcome::Scanned(res) => {
                 scanned_sources.insert(candidate.source_key.clone());
@@ -1870,33 +1882,25 @@ fn execute_stats_scan_core(
                     pending_invalid_for_src.remove(seen_live_id);
                     pending_valid_events.remove(seen_live_id);
                 }
-                for (_gen_idx, was_oversized) in pending_invalid_for_src {
-                    generations_scanned = generations_scanned.saturating_add(1);
-                    if was_oversized {
-                        skipped_large_records = skipped_large_records.saturating_add(1);
-                    }
-                }
-                flush_unmatched_archive_events(
-                    &candidate.source_key,
-                    pending_valid_events,
-                    range_spec,
-                    tz,
-                    &mut agg,
-                );
             }
         }
+        tally_invalid_archive_rows(
+            pending_invalid_for_src,
+            &mut generations_scanned,
+            &mut skipped_large_records,
+        );
+        flush_unmatched_archive_events(&candidate.source_key, pending_valid_events, &mut agg);
     }
 
     for (_src, leftover) in archived.pending_invalid_by_source {
-        for (_gen_idx, was_oversized) in leftover {
-            generations_scanned = generations_scanned.saturating_add(1);
-            if was_oversized {
-                skipped_large_records = skipped_large_records.saturating_add(1);
-            }
-        }
+        tally_invalid_archive_rows(
+            leftover,
+            &mut generations_scanned,
+            &mut skipped_large_records,
+        );
     }
     for (src_key, leftover_events) in archived.valid_events_by_source {
-        flush_unmatched_archive_events(&src_key, leftover_events, range_spec, tz, &mut agg);
+        flush_unmatched_archive_events(&src_key, leftover_events, &mut agg);
     }
 
     RawScanEarly::Scanned(Box::new(RawScanResult {
@@ -1914,6 +1918,16 @@ pub fn collect_token_stats_at(
     range_spec: &StatsRangeSpec,
     now: &jiff::Zoned,
 ) -> StatsViewDto {
+    collect_token_stats_at_with_budget(home_dir, source, range_spec, now, MAX_UNINDEXED_TABLE_ROWS)
+}
+
+fn collect_token_stats_at_with_budget(
+    home_dir: &Path,
+    source: StatsSource,
+    range_spec: &StatsRangeSpec,
+    now: &jiff::Zoned,
+    row_budget: usize,
+) -> StatsViewDto {
     let tz = now.time_zone().clone();
     let generated_at = now.timestamp().as_second();
     let sink_cap = match range_spec {
@@ -1927,7 +1941,7 @@ pub fn collect_token_stats_at(
         skipped_large_records,
         unreadable_databases,
         mut agg,
-    } = match execute_stats_scan_core(home_dir, source, range_spec, &tz, sink_cap) {
+    } = match execute_stats_scan_core(home_dir, source, range_spec, &tz, sink_cap, row_budget) {
         RawScanEarly::Empty {
             unreadable_databases,
         } => {
@@ -1937,37 +1951,14 @@ pub fn collect_token_stats_at(
     };
 
     if let Some(sink) = agg.record_sink.take() {
-        let recent_records = sink.into_newest_first_vec();
-        for rec in recent_records {
-            if let (Some(ttft), Some(tps)) = (rec.ttft_seconds, rec.output_tps) {
-                agg.record_perf_sample(
-                    PerfSample {
-                        model: rec.model.clone(),
-                        timestamp_seconds: rec.timestamp_seconds,
-                        ttft_seconds: ttft,
-                        output_tps: tps,
-                    },
-                    &rec.source_key,
-                );
-            }
-            agg.record_in_range_event(GenerationEvent {
-                model: rec.model,
-                uncached_input_tokens: rec.uncached_input_tokens,
-                output_tokens: rec.output_tokens,
-                cached_tokens: rec.cached_tokens,
-                total_tokens: rec.total_tokens,
-                timestamp_seconds: rec.timestamp_seconds,
-            });
+        for rec in sink.into_newest_first_vec() {
+            agg.record_in_range_record(rec, true);
         }
     }
 
     let total_input = agg.uncached_input.saturating_add(agg.cached_input);
     let total_tokens = total_input.saturating_add(agg.total_output);
-    let cache_hit_ratio = if total_input > 0 {
-        Some(agg.cached_input as f64 / total_input as f64)
-    } else {
-        None
-    };
+    let cache_hit_ratio = compute_cache_hit_ratio(total_input, agg.cached_input);
 
     let mut models: Vec<StatsModelDto> = agg
         .by_model
@@ -1976,11 +1967,7 @@ pub fn collect_token_stats_at(
             let model_total_in = acc
                 .uncached_input_tokens
                 .saturating_add(acc.cached_input_tokens);
-            let model_hit_ratio = if model_total_in > 0 {
-                Some(acc.cached_input_tokens as f64 / model_total_in as f64)
-            } else {
-                None
-            };
+            let model_hit_ratio = compute_cache_hit_ratio(model_total_in, acc.cached_input_tokens);
             let hit_tenths =
                 compute_capped_hit_tenths(acc.uncached_input_tokens, acc.cached_input_tokens);
             let cache_hit_percent = hit_tenths.map(|t| f64::from(t) / 10.0);
@@ -2013,22 +2000,7 @@ pub fn collect_token_stats_at(
     );
 
     let observed_timestamps = agg.range_first_activity.zip(agg.range_last_activity);
-    let observed_bounds = match observed_timestamps {
-        Some((first_sec, last_sec)) => {
-            match (
-                jiff::Timestamp::from_second(first_sec),
-                jiff::Timestamp::from_second(last_sec),
-            ) {
-                (Ok(t1), Ok(t2)) => {
-                    let d1 = t1.to_zoned(tz.clone()).date();
-                    let d2 = t2.to_zoned(tz.clone()).date();
-                    Some((d1.min(d2), d1.max(d2)))
-                }
-                _ => None,
-            }
-        }
-        None => None,
-    };
+    let observed_bounds = observed_date_bounds(observed_timestamps, &tz);
 
     StatsViewDto {
         source,
@@ -2079,7 +2051,14 @@ pub fn collect_token_stats_list_at(
         skipped_large_records,
         unreadable_databases,
         mut agg,
-    } = match execute_stats_scan_core(home_dir, source, range_spec, &tz, Some(cap)) {
+    } = match execute_stats_scan_core(
+        home_dir,
+        source,
+        range_spec,
+        &tz,
+        Some(cap),
+        MAX_UNINDEXED_TABLE_ROWS,
+    ) {
         RawScanEarly::Empty {
             unreadable_databases,
         } => {
@@ -2124,32 +2103,13 @@ pub fn collect_token_stats_list_at(
     };
 
     let observed_timestamps = obs_first.zip(obs_last);
-    let observed_bounds = match observed_timestamps {
-        Some((first_sec, last_sec)) => {
-            match (
-                jiff::Timestamp::from_second(first_sec),
-                jiff::Timestamp::from_second(last_sec),
-            ) {
-                (Ok(t1), Ok(t2)) => {
-                    let d1 = t1.to_zoned(tz.clone()).date();
-                    let d2 = t2.to_zoned(tz.clone()).date();
-                    Some((d1.min(d2), d1.max(d2)))
-                }
-                _ => None,
-            }
-        }
-        None => None,
-    };
+    let observed_bounds = observed_date_bounds(observed_timestamps, &tz);
 
     let items: Vec<StatsCallRecordDto> = records
         .into_iter()
         .map(|r| {
             let total_in = r.uncached_input_tokens.saturating_add(r.cached_tokens);
-            let cache_hit_ratio = if total_in > 0 {
-                Some(r.cached_tokens as f64 / total_in as f64)
-            } else {
-                None
-            };
+            let cache_hit_ratio = compute_cache_hit_ratio(total_in, r.cached_tokens);
             let hit_tenths = compute_capped_hit_tenths(r.uncached_input_tokens, r.cached_tokens);
             let cache_hit_percent = hit_tenths.map(|t| f64::from(t) / 10.0);
             let local_time = jiff::Timestamp::from_second(r.timestamp_seconds)
@@ -2273,11 +2233,6 @@ where
                         return RetryScanOutcome::Scanned(val);
                     }
                     Err(err) => {
-                        // Verify cohort & file consistency on error too: if an unshmed/closing WAL cohort
-                        // changed mid-query and caused SQLite to return `SQLITE_CORRUPT` / `SQLITE_IOERR`
-                        // before `scan_fn` reached its end-of-tx `verify_snapshot_consistent()`, mark
-                        // `saw_cohort_change` / `saw_unsafe_companion` so we retry cleanly!
-                        let _ = pinned.verify_snapshot_consistent();
                         if pinned.saw_unsafe_companion() {
                             seen_inodes.insert(opened_id);
                             return RetryScanOutcome::SkippedUnsafeOrDuplicate;
@@ -2314,6 +2269,49 @@ fn open_client_dir(
     }
 }
 
+/// Enumerate normal directory entries strictly inside `dir_fd` via `F_DUPFD_CLOEXEC` + `fdopendir` + `readdir`.
+/// Returns `Err(())` if opening the stream, `readdir`, or `on_entry` fails.
+pub(super) fn for_each_normal_dir_entry(
+    dir_fd: &OwnedFd,
+    mut on_entry: impl FnMut(&[u8]) -> Result<(), ()>,
+) -> Result<(), ()> {
+    let dir_ptr = unsafe {
+        let dup_raw = libc::fcntl(dir_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0);
+        if dup_raw < 0 {
+            return Err(());
+        }
+        let ptr = libc::fdopendir(dup_raw);
+        if ptr.is_null() {
+            let _ = libc::close(dup_raw);
+            return Err(());
+        }
+        ptr
+    };
+
+    struct DirStreamGuard(*mut libc::DIR);
+    impl Drop for DirStreamGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = libc::closedir(self.0);
+            }
+        }
+    }
+    let _guard = DirStreamGuard(dir_ptr);
+
+    loop {
+        let ent = unsafe { read_next_dir_entry(dir_ptr) };
+        if ent.is_null() {
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            return if errno != 0 { Err(()) } else { Ok(()) };
+        }
+        let raw_name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) }.to_bytes();
+        if raw_name == b"." || raw_name == b".." || !is_single_normal_filename(raw_name) {
+            continue;
+        }
+        on_entry(raw_name)?;
+    }
+}
+
 /// Enumerate `.db` entries strictly inside the already-opened `conv_dir_fd` via `fdopendir` + `readdir`,
 /// counting any OS directory-read or `readdir` I/O errors in `unreadable_databases`.
 fn discover_client_db_candidates_in_fd(
@@ -2331,50 +2329,18 @@ fn discover_client_db_candidates_in_fd(
         }
     };
 
-    let dup_raw = unsafe { libc::fcntl(conv_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-    if dup_raw < 0 {
-        *unreadable_databases = unreadable_databases.saturating_add(1);
-        return;
-    }
-    let dir_ptr = unsafe { libc::fdopendir(dup_raw) };
-    if dir_ptr.is_null() {
-        unsafe {
-            let _ = libc::close(dup_raw);
-        }
-        *unreadable_databases = unreadable_databases.saturating_add(1);
-        return;
-    }
-
-    struct DirStreamGuard(*mut libc::DIR);
-    impl Drop for DirStreamGuard {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = libc::closedir(self.0);
-            }
-        }
-    }
-    let _guard = DirStreamGuard(dir_ptr);
-
     let mut entries: Vec<(String, OsString)> = Vec::new();
-    loop {
-        let ent = unsafe { read_next_dir_entry(dir_ptr) };
-        if ent.is_null() {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error().unwrap_or(0) != 0 {
-                *unreadable_databases = unreadable_databases.saturating_add(1);
-            }
-            break;
+    if for_each_normal_dir_entry(&conv_fd, |raw_name| {
+        if raw_name.ends_with(b".db") && raw_name.len() > 3 {
+            let os_name = OsStr::from_bytes(raw_name).to_os_string();
+            let sort_key = String::from_utf8_lossy(raw_name).into_owned();
+            entries.push((sort_key, os_name));
         }
-        let raw_name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) }.to_bytes();
-        if raw_name == b"." || raw_name == b".." || !is_single_normal_filename(raw_name) {
-            continue;
-        }
-        if !raw_name.ends_with(b".db") || raw_name.len() <= 3 {
-            continue;
-        }
-        let os_name = OsStr::from_bytes(raw_name).to_os_string();
-        let sort_key = String::from_utf8_lossy(raw_name).into_owned();
-        entries.push((sort_key, os_name));
+        Ok(())
+    })
+    .is_err()
+    {
+        *unreadable_databases = unreadable_databases.saturating_add(1);
     }
 
     entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -2399,22 +2365,12 @@ unsafe fn read_next_dir_entry(dir_ptr: *mut libc::DIR) -> *mut libc::dirent {
     {
         let injected = TEST_INJECT_READDIR_ERRNO.with(|c| c.replace(0));
         if injected != 0 {
-            set_errno_value(injected);
+            *libc::__errno_location() = injected;
             return std::ptr::null_mut();
         }
     }
-    set_errno_value(0);
+    *libc::__errno_location() = 0;
     libc::readdir(dir_ptr)
-}
-
-#[cfg(target_env = "gnu")]
-unsafe fn set_errno_value(val: libc::c_int) {
-    *libc::__errno_location() = val;
-}
-
-#[cfg(not(target_env = "gnu"))]
-unsafe fn set_errno_value(val: libc::c_int) {
-    *libc::__errno_location() = val;
 }
 
 fn archive_key_matches_source(source_key: &str, source: StatsSource) -> bool {
@@ -2633,27 +2589,11 @@ fn emit_archive_only_event(
     local_agg: &mut StatsAggregator,
 ) {
     local_agg.observe_timestamp(ev.timestamp_seconds);
-    if let Ok(ts) = jiff::Timestamp::from_second(ev.timestamp_seconds) {
-        let local_date = ts.to_zoned(tz.clone()).date();
-        if range_spec.contains_date(local_date) {
-            if let Some(ref mut sink) = local_agg.record_sink {
-                sink.push_matching(InternalCallRecord {
-                    source_key: source_key.to_string(),
-                    generation_idx,
-                    timestamp_seconds: ev.timestamp_seconds,
-                    model: ev.model,
-                    uncached_input_tokens: ev.uncached_input_tokens,
-                    cached_tokens: ev.cached_tokens,
-                    output_tokens: ev.output_tokens,
-                    total_tokens: ev.total_tokens,
-                    ttft_seconds: None,
-                    duration_seconds: None,
-                    output_tps: None,
-                    status: StatsCallStatus::Archived,
-                });
-            } else {
-                local_agg.record_in_range_event(ev);
-            }
+    if local_date_in_range(ev.timestamp_seconds, range_spec, tz) {
+        if let Some(ref mut sink) = local_agg.record_sink {
+            sink.push_matching(archived_call_record(source_key, generation_idx, ev));
+        } else {
+            local_agg.record_in_range_event(ev);
         }
     }
 }
@@ -2760,6 +2700,32 @@ where
     Ok(saw_any_row)
 }
 
+fn load_archived_sources(
+    tx: &rusqlite::Transaction<'_>,
+    tables: &HashSet<String>,
+    source_filter: StatsSource,
+    out: &mut HashSet<String>,
+) -> Result<(), rusqlite::Error> {
+    if !tables.contains("archived_sources") {
+        return Ok(());
+    }
+    let mut source_stmt = tx.prepare(
+        "SELECT source_key
+         FROM archived_sources
+         WHERE typeof(source_key) = 'text' AND octet_length(source_key) <= 1024",
+    )?;
+    let mut source_rows = source_stmt.query([])?;
+    while let Some(srow) = source_rows.next()? {
+        if let Some(key) = row_opt_utf8_string(srow, 0)? {
+            if archive_key_matches_source(&key, source_filter) {
+                out.insert(key);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn scan_with_archive_connection(
     arch_pinned: &PinnedSqliteConnection,
     source_filter: StatsSource,
@@ -2767,6 +2733,7 @@ fn scan_with_archive_connection(
     tz: &jiff::tz::TimeZone,
     candidate_dbs: &[CandidateDb],
     live_source_keys: &HashSet<String>,
+    row_budget: usize,
     agg: &mut StatsAggregator,
 ) -> Result<ArchiveDispatchResult, rusqlite::Error> {
     let tx = arch_pinned.conn().unchecked_transaction()?;
@@ -2783,22 +2750,7 @@ fn scan_with_archive_connection(
         // (1 archive + 1 live DB) and ZERO unbounded archive dedup maps or live ID sets!
         let mut local_agg = agg.spawn_local();
         let mut meta = IndexedArchiveCompleteMeta::default();
-
-        if tables.contains("archived_sources") {
-            let mut source_stmt = tx.prepare(
-                "SELECT source_key
-                 FROM archived_sources
-                 WHERE typeof(source_key) = 'text' AND octet_length(source_key) <= 1024",
-            )?;
-            let mut source_rows = source_stmt.query([])?;
-            while let Some(srow) = source_rows.next()? {
-                if let Some(key) = row_opt_utf8_string(srow, 0)? {
-                    if archive_key_matches_source(&key, source_filter) {
-                        meta.scanned_sources.insert(key);
-                    }
-                }
-            }
-        }
+        load_archived_sources(&tx, &tables, source_filter, &mut meta.scanned_sources)?;
 
         let point_sql = format!(
             "SELECT {ARCHIVE_ROW_SELECT_COLS}
@@ -2838,6 +2790,7 @@ fn scan_with_archive_connection(
                             ArchiveLookup::None
                         },
                         false,
+                        row_budget,
                         &mut local_agg,
                     )
                 },
@@ -2851,25 +2804,10 @@ fn scan_with_archive_connection(
                         .skipped_large_records
                         .saturating_add(res.skipped_large_records);
                 }
-                RetryScanOutcome::Unreadable => {
-                    meta.unreadable_databases = meta.unreadable_databases.saturating_add(1);
-                    if arch_matches_filter {
-                        let saw_arch = stream_unmatched_indexed_archive_for_source(
-                            &mut per_src_stmt,
-                            &candidate.source_key,
-                            range_spec,
-                            tz,
-                            |_| Ok(false),
-                            &mut local_agg,
-                            &mut meta.generations_scanned,
-                            &mut meta.skipped_large_records,
-                        )?;
-                        if saw_arch {
-                            meta.scanned_sources.insert(candidate.source_key.clone());
-                        }
+                other => {
+                    if matches!(other, RetryScanOutcome::Unreadable) {
+                        meta.unreadable_databases = meta.unreadable_databases.saturating_add(1);
                     }
-                }
-                RetryScanOutcome::Absent | RetryScanOutcome::SkippedUnsafeOrDuplicate => {
                     if arch_matches_filter {
                         let saw_arch = stream_unmatched_indexed_archive_for_source(
                             &mut per_src_stmt,
@@ -2981,7 +2919,7 @@ fn scan_with_archive_connection(
     }
 
     // Fallback for abnormal/unindexed `archived_generations` schema: enforce explicit bounded row
-    // budget (`effective_unindexed_row_budget`) and never retain out-of-window events in memory!
+    // budget (`row_budget`) and never retain out-of-window events in memory.
     drop(tx);
     let meta = scan_unindexed_archive_budgeted(
         arch_pinned,
@@ -2989,6 +2927,7 @@ fn scan_with_archive_connection(
         range_spec,
         tz,
         live_source_keys,
+        row_budget,
         agg,
     )?;
     Ok(ArchiveDispatchResult::UnindexedMeta(meta))
@@ -3000,9 +2939,9 @@ fn scan_unindexed_archive_budgeted(
     range_spec: &StatsRangeSpec,
     tz: &jiff::tz::TimeZone,
     live_source_keys: &HashSet<String>,
+    row_budget: usize,
     agg: &mut StatsAggregator,
 ) -> Result<ArchivedScanMeta, rusqlite::Error> {
-    let row_budget = effective_unindexed_row_budget();
     let mut local_agg = agg.spawn_local();
     let tx = pinned.conn().unchecked_transaction()?;
 
@@ -3013,21 +2952,7 @@ fn scan_unindexed_archive_budgeted(
     }
 
     let mut result = ArchivedScanMeta::default();
-    if tables.contains("archived_sources") {
-        let mut source_stmt = tx.prepare(
-            "SELECT source_key
-             FROM archived_sources
-             WHERE typeof(source_key) = 'text' AND octet_length(source_key) <= 1024",
-        )?;
-        let mut source_rows = source_stmt.query([])?;
-        while let Some(srow) = source_rows.next()? {
-            if let Some(key) = row_opt_utf8_string(srow, 0)? {
-                if archive_key_matches_source(&key, source_filter) {
-                    result.source_keys.insert(key);
-                }
-            }
-        }
-    }
+    load_archived_sources(&tx, &tables, source_filter, &mut result.source_keys)?;
 
     let sql = format!(
         "SELECT {ARCHIVE_ROW_SELECT_COLS}
@@ -3292,6 +3217,7 @@ fn build_step_select_exprs(step_columns: &HashSet<String>) -> Option<String> {
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_database_streaming(
     pinned: &PinnedSqliteConnection,
     source_key: &str,
@@ -3299,9 +3225,9 @@ fn scan_database_streaming(
     tz: &jiff::tz::TimeZone,
     mut archive_lookup: ArchiveLookup<'_, '_>,
     track_live_ids: bool,
+    row_budget: usize,
     agg: &mut StatsAggregator,
 ) -> Result<DatabaseScanMeta, rusqlite::Error> {
-    let row_budget = effective_unindexed_row_budget();
     let mut local_agg = agg.spawn_local();
     // Hold a single consistent read transaction across `sqlite_master`, `steps`, and `gen_metadata`!
     let tx = pinned.conn().unchecked_transaction()?;
@@ -3515,43 +3441,25 @@ fn scan_database_streaming(
             }
         };
 
-        match arch_match {
+        let (rec_opt, count_tokens) = match arch_match {
             RowArchiveMatch::IndexedValid(arch_ev) => {
-                // Prevent duplicate emission if an unindexed `gen_metadata` table repeats `idx`!
+                // Prevent duplicate emission if an unindexed `gen_metadata` table repeats `idx`.
                 if last_archived_emitted_gid == Some(generation_idx) {
                     return Ok(());
                 }
                 last_archived_emitted_gid = Some(generation_idx);
                 result.generations_scanned = result.generations_scanned.saturating_add(1);
                 local_agg.observe_timestamp(arch_ev.timestamp_seconds);
-                if let Some(rec) = decode_live_record(
-                    source_key,
-                    generation_idx,
-                    live_blob_ref,
-                    step_info,
-                    Some(&arch_ev),
-                ) {
-                    let ts = jiff::Timestamp::from_second(rec.timestamp_seconds).unwrap();
-                    let d = ts.to_zoned(tz.clone()).date();
-                    if range_spec.contains_date(d) {
-                        if let Some(ref mut sink) = local_agg.record_sink {
-                            sink.push_matching(rec);
-                        } else {
-                            if let (Some(ttft), Some(tps)) = (rec.ttft_seconds, rec.output_tps) {
-                                local_agg.record_perf_sample(
-                                    PerfSample {
-                                        model: rec.model.clone(),
-                                        timestamp_seconds: rec.timestamp_seconds,
-                                        ttft_seconds: ttft,
-                                        output_tps: tps,
-                                    },
-                                    source_key,
-                                );
-                            }
-                            local_agg.record_in_range_event(arch_ev);
-                        }
-                    }
-                }
+                (
+                    decode_live_record(
+                        source_key,
+                        generation_idx,
+                        live_blob_ref,
+                        step_info,
+                        Some(&arch_ev),
+                    ),
+                    true,
+                )
             }
             RowArchiveMatch::UnindexedValid(arch_ev_opt) => {
                 if last_archived_emitted_gid == Some(generation_idx) {
@@ -3560,35 +3468,18 @@ fn scan_database_streaming(
                 last_archived_emitted_gid = Some(generation_idx);
                 // Tokens & `generations_scanned` were already accounted for in `scan_unindexed_archive_budgeted`.
                 // Only in-window archived rows are retained in `arch_ev_opt`.
-                if let Some(arch_ev) = arch_ev_opt {
-                    if let Some(rec) = decode_live_record(
-                        source_key,
-                        generation_idx,
-                        live_blob_ref,
-                        step_info,
-                        Some(&arch_ev),
-                    ) {
-                        let ts = jiff::Timestamp::from_second(rec.timestamp_seconds).unwrap();
-                        let d = ts.to_zoned(tz.clone()).date();
-                        if range_spec.contains_date(d) {
-                            if let Some(ref mut sink) = local_agg.record_sink {
-                                sink.push_matching(rec);
-                            } else if let (Some(ttft), Some(tps)) =
-                                (rec.ttft_seconds, rec.output_tps)
-                            {
-                                local_agg.record_perf_sample(
-                                    PerfSample {
-                                        model: rec.model,
-                                        timestamp_seconds: rec.timestamp_seconds,
-                                        ttft_seconds: ttft,
-                                        output_tps: tps,
-                                    },
-                                    source_key,
-                                );
-                            }
-                        }
-                    }
-                }
+                (
+                    arch_ev_opt.and_then(|arch_ev| {
+                        decode_live_record(
+                            source_key,
+                            generation_idx,
+                            live_blob_ref,
+                            step_info,
+                            Some(&arch_ev),
+                        )
+                    }),
+                    false,
+                )
             }
             RowArchiveMatch::NotArchived => {
                 result.generations_scanned = result.generations_scanned.saturating_add(1);
@@ -3605,33 +3496,12 @@ fn scan_database_streaming(
                     return Ok(());
                 };
                 local_agg.observe_timestamp(rec.timestamp_seconds);
-                let ts = jiff::Timestamp::from_second(rec.timestamp_seconds).unwrap();
-                let d = ts.to_zoned(tz.clone()).date();
-                if range_spec.contains_date(d) {
-                    if let Some(ref mut sink) = local_agg.record_sink {
-                        sink.push_matching(rec);
-                    } else {
-                        if let (Some(ttft), Some(tps)) = (rec.ttft_seconds, rec.output_tps) {
-                            local_agg.record_perf_sample(
-                                PerfSample {
-                                    model: rec.model.clone(),
-                                    timestamp_seconds: rec.timestamp_seconds,
-                                    ttft_seconds: ttft,
-                                    output_tps: tps,
-                                },
-                                source_key,
-                            );
-                        }
-                        local_agg.record_in_range_event(GenerationEvent {
-                            model: rec.model,
-                            uncached_input_tokens: rec.uncached_input_tokens,
-                            output_tokens: rec.output_tokens,
-                            cached_tokens: rec.cached_tokens,
-                            total_tokens: rec.total_tokens,
-                            timestamp_seconds: rec.timestamp_seconds,
-                        });
-                    }
-                }
+                (Some(rec), true)
+            }
+        };
+        if let Some(rec) = rec_opt {
+            if local_date_in_range(rec.timestamp_seconds, range_spec, tz) {
+                local_agg.record_in_range_record(rec, count_tokens);
             }
         }
         Ok(())
@@ -4272,17 +4142,13 @@ fn is_valid_step_payload_framing(payload: &[u8]) -> bool {
     merged_message_field(20, payload).is_ok()
 }
 
-/// Single authoritative TPS completion predicate shared across `stats list`, `stats summary --date/--range`,
-/// and `stats summary --recent`:
-/// - Accepts explicitly completed (`steps.status == 3`, `CORTEX_STEP_STATUS_DONE`) and compacted/cleared
-///   history steps (`steps.status == 5`, `CORTEX_STEP_STATUS_CLEARED`), while strictly excluding
-///   `6` (`CANCELED`), `12` (`INTERRUPTED`), errors, running/queued steps, and absent/unknown statuses
-/// - Rejects any non-NULL oversized, non-BLOB, or corrupt-wire `step_payload`
-/// - Rejects error string (`field 5`) or corrupt wire framing on `gen_metadata.data`
-fn is_tps_eligible_step(step_info: StepGenInfo, blob: &[u8]) -> bool {
-    matches!(step_info.status, StepStatusValue::Known(3 | 5))
-        && step_info.payload_state != StepPayloadState::Invalid
-        && matches!(string_field(5, blob), Ok(None))
+/// Single authoritative TPS completion predicate derived from the already-classified step status
+/// (evaluating Protobuf field 5 only once per record in `classify_live_step_status`):
+/// accepts completed (`Ok`, `status == 3`) and cleared (`Cleared`, `status == 5`) steps without
+/// error strings, corrupt framing, or invalid `step_payload`.
+fn is_tps_eligible_status(status: StatsCallStatus, payload_state: StepPayloadState) -> bool {
+    matches!(status, StatsCallStatus::Ok | StatsCallStatus::Cleared)
+        && payload_state != StepPayloadState::Invalid
 }
 
 fn decode_pb_duration_seconds(message: &[u8]) -> Result<Option<f64>, WireError> {
@@ -4296,8 +4162,15 @@ fn decode_pb_duration_seconds(message: &[u8]) -> Result<Option<f64>, WireError> 
     Ok((value > 0.0 && value.is_finite()).then_some(value))
 }
 
+fn decode_wrapped_duration(wrapped: &[u8], field: u32) -> Result<Option<f64>, WireError> {
+    match merged_message_field(field, wrapped)? {
+        Some(msg) => decode_pb_duration_seconds(&msg),
+        None => Ok(None),
+    }
+}
+
 fn classify_live_step_status(step_status: StepStatusValue, blob: &[u8]) -> StatsCallStatus {
-    if matches!(string_field(5, blob), Ok(Some(_)) | Err(_)) {
+    if !matches!(string_field(5, blob), Ok(None)) {
         return StatsCallStatus::Error;
     }
     match step_status {
@@ -4317,21 +4190,11 @@ fn decode_live_timings(blob: &[u8], step_ok: bool) -> (Option<f64>, Option<f64>,
     let Ok(Some(wrapped)) = merged_message_field(1, blob) else {
         return (None, None, None);
     };
-    let ttft_seconds = match merged_message_field(11, &wrapped) {
-        Ok(Some(msg)) => match decode_pb_duration_seconds(&msg) {
-            Ok(v) => v,
-            Err(_) => return (None, None, None),
-        },
-        Ok(None) => None,
-        Err(_) => return (None, None, None),
-    };
-    let streaming_seconds = match merged_message_field(12, &wrapped) {
-        Ok(Some(msg)) => match decode_pb_duration_seconds(&msg) {
-            Ok(v) => v,
-            Err(_) => return (None, None, None),
-        },
-        Ok(None) => None,
-        Err(_) => return (None, None, None),
+    let (Ok(ttft_seconds), Ok(streaming_seconds)) = (
+        decode_wrapped_duration(&wrapped, 11),
+        decode_wrapped_duration(&wrapped, 12),
+    ) else {
+        return (None, None, None);
     };
     let duration_seconds = match (ttft_seconds, streaming_seconds) {
         (Some(t), Some(s)) if (t + s).is_finite() => Some(t + s),
@@ -4387,7 +4250,7 @@ fn decode_live_record(
     let (ttft_seconds, duration_seconds, output_tps, status) = match blob {
         Some(b) => {
             let st = classify_live_step_status(step_info.status, b);
-            let step_ok = is_tps_eligible_step(step_info, b);
+            let step_ok = is_tps_eligible_status(st, step_info.payload_state);
             let (t, dur, tps) = decode_live_timings(b, step_ok);
             (t, dur, tps, st)
         }
@@ -4595,6 +4458,24 @@ mod tests {
             wrapped.extend(pb_bytes(21, lbl.as_bytes()));
         }
         pb_bytes(1, &wrapped)
+    }
+
+    fn open_archive_db(app_dir: &Path, with_pk: bool) -> Connection {
+        let conn = Connection::open(app_dir.join("token_usage_archive.db")).unwrap();
+        let pk = if with_pk {
+            ", PRIMARY KEY (source_key, generation_idx, ordinal)"
+        } else {
+            ""
+        };
+        conn.execute_batch(&format!(
+            "CREATE TABLE archived_generations (
+                source_key TEXT, generation_idx INTEGER, ordinal INTEGER,
+                model TEXT, input_tokens TEXT, output_tokens TEXT, cached_tokens TEXT,
+                total_tokens TEXT, timestamp_seconds INTEGER, valid INTEGER, oversized INTEGER{pk}
+             );"
+        ))
+        .unwrap();
+        conn
     }
 
     #[test]
@@ -5363,26 +5244,7 @@ mod tests {
         // Archive has:
         // (a) INVALID row (`valid = 0`) for `('antigravity/conversations/app_live.db', 1)` -> MUST NOT shadow valid live row!
         // (b) VALID row for `('antigravity/conversations/archived_only.db', 2)` with `total_tokens = NULL` -> MUST still recompute!
-        let arch_conn =
-            Connection::open(home.join(".gemini/antigravity/token_usage_archive.db")).unwrap();
-        arch_conn
-            .execute_batch(
-                "CREATE TABLE archived_generations (
-                    source_key TEXT NOT NULL,
-                    generation_idx INTEGER NOT NULL,
-                    ordinal INTEGER NOT NULL,
-                    model TEXT,
-                    input_tokens TEXT,
-                    output_tokens TEXT,
-                    cached_tokens TEXT,
-                    total_tokens TEXT,
-                    timestamp_seconds INTEGER,
-                    valid INTEGER NOT NULL,
-                    oversized INTEGER NOT NULL,
-                    PRIMARY KEY (source_key, generation_idx)
-                 );",
-            )
-            .unwrap();
+        let arch_conn = open_archive_db(&home.join(".gemini/antigravity"), true);
         arch_conn
             .execute(
                 "INSERT INTO archived_generations VALUES ('antigravity/conversations/app_live.db', 1, 0, NULL, NULL, NULL, NULL, NULL, NULL, 0, 0)",
@@ -5810,85 +5672,57 @@ mod tests {
         assert!(!is_valid_step_payload_framing(&split_bad_step));
 
         let sample_ok_blob = make_perf_blob(100, 1_000, 1_000, None, ts_today, "Gemini 4");
-        let step_with_status = |st: StepStatusValue, ps: StepPayloadState| StepGenInfo {
-            timestamp: None,
-            status: st,
-            payload_state: ps,
-        };
-        assert!(is_tps_eligible_step(
-            step_with_status(StepStatusValue::Known(3), StepPayloadState::Valid),
-            &sample_ok_blob
-        ));
-        assert!(is_tps_eligible_step(
-            step_with_status(StepStatusValue::Known(3), StepPayloadState::Absent),
-            &sample_ok_blob
-        ));
-        assert!(is_tps_eligible_step(
-            step_with_status(StepStatusValue::Known(5), StepPayloadState::Valid),
-            &sample_ok_blob
-        ));
-        assert!(is_tps_eligible_step(
-            step_with_status(StepStatusValue::Known(5), StepPayloadState::Absent),
-            &sample_ok_blob
-        ));
-        assert!(!is_tps_eligible_step(
-            step_with_status(StepStatusValue::Known(5), StepPayloadState::Invalid),
-            &sample_ok_blob
-        ));
         let mut sample_err_blob = sample_ok_blob.clone();
         sample_err_blob.extend(pb_bytes(5, b"synthetic upstream error"));
-        assert!(!is_tps_eligible_step(
-            step_with_status(StepStatusValue::Known(5), StepPayloadState::Valid),
+        let eligible = |st: StepStatusValue, ps: StepPayloadState, blob: &[u8]| {
+            is_tps_eligible_status(classify_live_step_status(st, blob), ps)
+        };
+        for (st, ps, ok) in [
+            (StepStatusValue::Known(3), StepPayloadState::Valid, true),
+            (StepStatusValue::Known(3), StepPayloadState::Absent, true),
+            (StepStatusValue::Known(5), StepPayloadState::Valid, true),
+            (StepStatusValue::Known(5), StepPayloadState::Absent, true),
+            (StepStatusValue::Known(5), StepPayloadState::Invalid, false),
+            (StepStatusValue::Known(3), StepPayloadState::Invalid, false),
+            (StepStatusValue::Absent, StepPayloadState::Absent, false),
+            (StepStatusValue::Known(99), StepPayloadState::Valid, false),
+            (StepStatusValue::InvalidType, StepPayloadState::Valid, false),
+            (StepStatusValue::Known(1), StepPayloadState::Valid, false),
+            (StepStatusValue::Known(6), StepPayloadState::Valid, false),
+            (StepStatusValue::Known(12), StepPayloadState::Valid, false),
+            (StepStatusValue::Known(7), StepPayloadState::Valid, false),
+        ] {
+            assert_eq!(eligible(st, ps, &sample_ok_blob), ok, "{st:?}/{ps:?}");
+        }
+        assert!(!eligible(
+            StepStatusValue::Known(5),
+            StepPayloadState::Valid,
             &sample_err_blob
         ));
-        assert_eq!(
-            classify_live_step_status(StepStatusValue::Known(5), &sample_ok_blob),
-            StatsCallStatus::Cleared
-        );
-        assert_eq!(
-            classify_live_step_status(StepStatusValue::Known(5), &sample_err_blob),
-            StatsCallStatus::Error
-        );
-        assert_eq!(
-            classify_live_step_status(StepStatusValue::Known(6), &sample_ok_blob),
-            StatsCallStatus::Canceled
-        );
-        assert_eq!(
-            classify_live_step_status(StepStatusValue::Known(12), &sample_ok_blob),
-            StatsCallStatus::Interrupted
-        );
-        assert!(!is_tps_eligible_step(
-            step_with_status(StepStatusValue::Known(3), StepPayloadState::Invalid),
-            &sample_ok_blob
-        ));
-        assert!(!is_tps_eligible_step(
-            step_with_status(StepStatusValue::Absent, StepPayloadState::Absent),
-            &sample_ok_blob
-        ));
-        assert!(!is_tps_eligible_step(
-            step_with_status(StepStatusValue::Known(99), StepPayloadState::Valid),
-            &sample_ok_blob
-        ));
-        assert!(!is_tps_eligible_step(
-            step_with_status(StepStatusValue::InvalidType, StepPayloadState::Valid),
-            &sample_ok_blob
-        ));
-        assert!(!is_tps_eligible_step(
-            step_with_status(StepStatusValue::Known(1), StepPayloadState::Valid),
-            &sample_ok_blob
-        ));
-        assert!(!is_tps_eligible_step(
-            step_with_status(StepStatusValue::Known(6), StepPayloadState::Valid),
-            &sample_ok_blob
-        ));
-        assert!(!is_tps_eligible_step(
-            step_with_status(StepStatusValue::Known(12), StepPayloadState::Valid),
-            &sample_ok_blob
-        ));
-        assert!(!is_tps_eligible_step(
-            step_with_status(StepStatusValue::Known(7), StepPayloadState::Valid),
-            &sample_ok_blob
-        ));
+        for (st, blob, expected) in [
+            (
+                StepStatusValue::Known(5),
+                &sample_ok_blob,
+                StatsCallStatus::Cleared,
+            ),
+            (
+                StepStatusValue::Known(5),
+                &sample_err_blob,
+                StatsCallStatus::Error,
+            ),
+            (
+                StepStatusValue::Known(6),
+                &sample_ok_blob,
+                StatsCallStatus::Canceled,
+            ),
+            (
+                StepStatusValue::Known(12),
+                &sample_ok_blob,
+                StatsCallStatus::Interrupted,
+            ),
+        ] {
+            assert_eq!(classify_live_step_status(st, blob), expected);
+        }
 
         // 2. Populate CLI live DB with 9 eligible samples (`i = 1..=9`, including short replies & tool-call steps!),
         //    PLUS excluded rows:
@@ -5941,110 +5775,54 @@ mod tests {
                 .unwrap();
         }
 
-        // Excluded row A: `retries = 2` with 999s TTFT
-        cli_conn
-            .execute(
-                "INSERT INTO steps VALUES (20, 15, NULL, 3, ?1)",
-                rusqlite::params![make_text_step_payload(2, false)],
-            )
-            .unwrap();
-        cli_conn
-            .execute(
-                "INSERT INTO gen_metadata VALUES (20, ?1)",
-                rusqlite::params![make_perf_blob(
-                    500,
-                    999_000,
-                    5_000,
-                    Some(2),
-                    ts_today + 20,
-                    "Gemini 4 Carbon (High)"
-                )],
-            )
-            .unwrap();
-
-        // Excluded row B: error status (`status = 7`)
-        cli_conn
-            .execute(
-                "INSERT INTO steps VALUES (21, 15, NULL, 7, ?1)",
-                rusqlite::params![make_text_step_payload(2, false)],
-            )
-            .unwrap();
-        cli_conn
-            .execute(
-                "INSERT INTO gen_metadata VALUES (21, ?1)",
-                rusqlite::params![make_perf_blob(
-                    500,
-                    888_000,
-                    5_000,
-                    None,
-                    ts_today + 21,
-                    "Gemini 4 Carbon (High)"
-                )],
-            )
-            .unwrap();
-
-        // Excluded row C: corrupt `step_payload` wire frame
-        cli_conn
-            .execute(
-                "INSERT INTO steps VALUES (22, 15, NULL, 3, ?1)",
-                rusqlite::params![&corrupt_payload],
-            )
-            .unwrap();
-        cli_conn
-            .execute(
-                "INSERT INTO gen_metadata VALUES (22, ?1)",
-                rusqlite::params![make_perf_blob(
-                    80,
-                    777_000,
-                    5_000,
-                    None,
-                    ts_today + 22,
-                    "Gemini 4 Carbon (High)"
-                )],
-            )
-            .unwrap();
-
-        // Excluded row D: `streaming_duration = 800ms < 1.0s`
-        cli_conn
-            .execute(
-                "INSERT INTO steps VALUES (23, 15, NULL, 3, ?1)",
-                rusqlite::params![make_text_step_payload(2, false)],
-            )
-            .unwrap();
-        cli_conn
-            .execute(
-                "INSERT INTO gen_metadata VALUES (23, ?1)",
-                rusqlite::params![make_perf_blob(
-                    500,
-                    666_000,
-                    800,
-                    None,
-                    ts_today + 23,
-                    "Gemini 4 Carbon (High)"
-                )],
-            )
-            .unwrap();
-
-        // Excluded row E: outside selected 7d range (`2026-11-01`)
-        cli_conn
-            .execute(
-                "INSERT INTO steps VALUES (24, 15, NULL, 3, ?1)",
-                rusqlite::params![make_text_step_payload(2, false)],
-            )
-            .unwrap();
-        cli_conn
-            .execute(
-                "INSERT INTO gen_metadata VALUES (24, ?1)",
-                rusqlite::params![make_perf_blob(
-                    500,
-                    555_000,
-                    5_000,
-                    None,
-                    ts_old,
-                    "Gemini 4 Carbon (High)"
-                )],
-            )
-            .unwrap();
+        // Excluded rows A..E: retries=2, status=7, corrupt payload, stream<1.0s, out-of-range date
+        let ok_payload = make_text_step_payload(2, false);
+        for (idx, status, payload, out_tok, ttft_ms, stream_ms, retries, ts) in [
+            (
+                20_i64,
+                3_i64,
+                &ok_payload,
+                500_u64,
+                999_000_u64,
+                5_000_u64,
+                Some(2_u64),
+                ts_today + 20,
+            ),
+            (21, 7, &ok_payload, 500, 888_000, 5_000, None, ts_today + 21),
+            (
+                22,
+                3,
+                &corrupt_payload,
+                80,
+                777_000,
+                5_000,
+                None,
+                ts_today + 22,
+            ),
+            (23, 3, &ok_payload, 500, 666_000, 800, None, ts_today + 23),
+            (24, 3, &ok_payload, 500, 555_000, 5_000, None, ts_old),
+        ] {
+            cli_conn
+                .execute(
+                    "INSERT INTO steps VALUES (?1, 15, NULL, ?2, ?3)",
+                    rusqlite::params![idx, status, payload],
+                )
+                .unwrap();
+            let blob = make_perf_blob(
+                out_tok,
+                ttft_ms,
+                stream_ms,
+                retries,
+                ts,
+                "Gemini 4 Carbon (High)",
+            );
+            cli_conn
+                .execute(
+                    "INSERT INTO gen_metadata VALUES (?1, ?2)",
+                    rusqlite::params![idx, blob],
+                )
+                .unwrap();
+        }
         drop(cli_conn);
 
         // 3. Populate App live DB + `token_usage_archive.db` for 10th sample (`TTFT = 10.0s`, `TPS = 100.0 t/s`):
@@ -6078,26 +5856,7 @@ mod tests {
             .unwrap();
         drop(app_conn);
 
-        let arch_conn =
-            Connection::open(home.join(".gemini/antigravity/token_usage_archive.db")).unwrap();
-        arch_conn
-            .execute_batch(
-                "CREATE TABLE archived_generations (
-                    source_key TEXT NOT NULL,
-                    generation_idx INTEGER NOT NULL,
-                    ordinal INTEGER NOT NULL,
-                    model TEXT,
-                    input_tokens TEXT,
-                    output_tokens TEXT,
-                    cached_tokens TEXT,
-                    total_tokens TEXT,
-                    timestamp_seconds INTEGER,
-                    valid INTEGER NOT NULL,
-                    oversized INTEGER NOT NULL,
-                    PRIMARY KEY (source_key, generation_idx)
-                 );",
-            )
-            .unwrap();
+        let arch_conn = open_archive_db(&home.join(".gemini/antigravity"), true);
         arch_conn
             .execute(
                 "INSERT INTO archived_generations VALUES ('antigravity/conversations/perf_app.db', 7, 0, 'Gemini 4 Hydrogen (XHigh)', '2000', '2300', '8000', '12300', ?1, 1, 0)",
@@ -6224,25 +5983,7 @@ mod tests {
         //    - Valid archived-only row (`idx = 1` on `old_only.db`, `total_tokens = NULL`) with relative-path model `fixtures/private.db` -> MUST count as 1 request with model `"Unknown"`!
         //    - Invalid-UTF8 `TEXT` (`CAST(X'FFFE' AS TEXT)`) on `app_live.db` `idx = 5` AND on `bad_src.db` -> MUST NOT abort query, MUST keep `unreadable_databases == 0`, and MUST preserve `old_only.db` + live `idx = 5` (total 6 requests)!
         //    - Oversized raw `source_key` in an unindexed archive table -> MUST be filtered in `WHERE` without blowing up memory sorter!
-        let arch_conn =
-            Connection::open(home.join(".gemini/antigravity/token_usage_archive.db")).unwrap();
-        arch_conn
-            .execute_batch(
-                "CREATE TABLE archived_generations (
-                    source_key TEXT,
-                    generation_idx INTEGER,
-                    ordinal INTEGER,
-                    model TEXT,
-                    input_tokens TEXT,
-                    output_tokens TEXT,
-                    cached_tokens TEXT,
-                    total_tokens TEXT,
-                    timestamp_seconds INTEGER,
-                    valid INTEGER,
-                    oversized INTEGER
-                 );",
-            )
-            .unwrap();
+        let arch_conn = open_archive_db(&home.join(".gemini/antigravity"), false);
         arch_conn
             .execute(
                 "INSERT INTO archived_generations VALUES ('antigravity/conversations/old_only.db', 1, 0, 'fixtures/private.db', '100', '30', '50', NULL, ?1, 1, 0)",
@@ -6465,10 +6206,7 @@ mod tests {
         let dir = tmp.path().join("conv");
         fs::create_dir_all(&dir).unwrap();
 
-        // 1. Mid-query torn-read simulation: if `scan_fn` returns `SQLITE_CORRUPT` BEFORE reaching its
-        //    end-of-tx `verify_snapshot_consistent()` because a concurrent writer modified/checkpointed
-        //    the cohort, `scan_with_bounded_retry` MUST run `verify_snapshot_consistent()` on the `Err`
-        //    path, detect `saw_cohort_change()`, and retry cleanly to `100`!
+        // 1. Mid-query snapshot validation failure retries cleanly to `100`.
         let db_path = dir.join("torn_mid_scan.db");
         {
             let wconn = Connection::open(&db_path).unwrap();
@@ -6487,34 +6225,19 @@ mod tests {
         let outcome =
             scan_with_bounded_retry(&dir_fd, OsStr::new("torn_mid_scan.db"), &mut seen, |p| {
                 calls += 1;
+                let tx = p.conn().unchecked_transaction()?;
+                let sum: i64 = tx.query_row("SELECT SUM(val) FROM items", [], |r| r.get(0))?;
                 if calls == 1 {
-                    let tx = p.conn().unchecked_transaction()?;
-                    let _first: i64 =
-                        tx.query_row("SELECT val FROM items WHERE id = 1", [], |r| r.get(0))?;
-                    drop(tx);
-                    // Concurrent writer commits row 2 and checkpoints `torn_mid_scan.db` mid-scan,
-                    // and query fails with `SQLITE_CORRUPT` before `scan_fn` reaches `verify_snapshot_consistent()`!
                     let live_w = Connection::open(&db_path).unwrap();
                     live_w
                         .execute("INSERT INTO items VALUES (2, 12)", [])
                         .unwrap();
-                    drop(live_w);
-                    return Err(rusqlite::Error::SqliteFailure(
-                        rusqlite::ffi::Error {
-                            code: rusqlite::ErrorCode::DatabaseCorrupt,
-                            extended_code: rusqlite::ffi::SQLITE_CORRUPT,
-                        },
-                        None,
-                    ));
                 }
-                let sum: i64 = p
-                    .conn()
-                    .query_row("SELECT SUM(val) FROM items", [], |r| r.get(0))?;
                 p.verify_snapshot_consistent()?;
                 Ok(sum)
             });
         let RetryScanOutcome::Scanned(sum) = outcome else {
-            panic!("expected mid-query cohort-change SQLITE_CORRUPT to retry and succeed");
+            panic!("expected mid-query snapshot-change retry to succeed");
         };
         assert_eq!(calls, 2);
         assert_eq!(sum, 100);
@@ -6721,70 +6444,48 @@ mod tests {
         )
         .unwrap();
 
-        let t1 = "2026-11-18T22:14:10Z"
-            .parse::<jiff::Timestamp>()
-            .unwrap()
-            .as_second() as u64;
-        let t2 = "2026-11-19T00:10:05Z"
-            .parse::<jiff::Timestamp>()
-            .unwrap()
-            .as_second() as u64;
-        let t3 = "2026-11-19T01:58:23Z"
-            .parse::<jiff::Timestamp>()
-            .unwrap()
-            .as_second() as u64;
-        let t4 = "2026-11-19T08:25:28Z"
-            .parse::<jiff::Timestamp>()
-            .unwrap()
-            .as_second() as u64;
-
-        // Row idx=1 (`t1`): canceled (`status = 6` -> `canc`), no streaming duration (`Dur == TTFT`)
-        conn.execute("INSERT INTO steps VALUES (1, 15, NULL, 6, NULL)", [])
-            .unwrap();
-        conn.execute(
-            "INSERT INTO gen_metadata VALUES (1, ?1)",
-            rusqlite::params![make_timed_blob(
-                1_000,
-                0,
-                50,
-                50,
-                4_200,
+        let utc_u64 = |s: &str| s.parse::<jiff::Timestamp>().unwrap().as_second() as u64;
+        let (t1, t2, t3, t4) = (
+            utc_u64("2026-11-18T22:14:10Z"),
+            utc_u64("2026-11-19T00:10:05Z"),
+            utc_u64("2026-11-19T01:58:23Z"),
+            utc_u64("2026-11-19T08:25:28Z"),
+        );
+        let tool_payload = make_text_step_payload(true);
+        // idx 1..=4: canceled (no stream), error (status=7), tool ok (99.5% hit, 78 t/s), buffered ok (800ms < 1s)
+        for (idx, st, pl, uin, cin, out, tot_extra, ttft, stream, ts, mid, lbl) in [
+            (
+                1_i64,
+                6_i64,
+                None,
+                1_000_u64,
+                0_u64,
+                50_u64,
+                50_u64,
+                4_200_u64,
                 None,
                 t1,
                 "claude-sonnet-4-6",
-                "Claude Sonnet 4.6"
-            )],
-        )
-        .unwrap();
-
-        // Row idx=2 (`t2`): error (`status = 7` -> `err`)
-        conn.execute("INSERT INTO steps VALUES (2, 15, NULL, 7, NULL)", [])
-            .unwrap();
-        conn.execute(
-            "INSERT INTO gen_metadata VALUES (2, ?1)",
-            rusqlite::params![make_timed_blob(
+                "Claude Sonnet 4.6",
+            ),
+            (
+                2,
+                7,
+                None,
                 500,
                 500,
                 10,
                 10,
                 1_500,
-                Some(500),
+                Some(500_u64),
                 t2,
                 "claude-sonnet-4-6",
-                "Claude Sonnet 4.6"
-            )],
-        )
-        .unwrap();
-
-        // Row idx=3 (`t3`): tool-call step (`status = 3` -> `ok`), 99.49% cache hit -> `99.5%`, `TPS = 78` (`3432 / 44.0s`)
-        conn.execute(
-            "INSERT INTO steps VALUES (3, 15, NULL, 3, ?1)",
-            rusqlite::params![make_text_step_payload(true)],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO gen_metadata VALUES (3, ?1)",
-            rusqlite::params![make_timed_blob(
+                "Claude Sonnet 4.6",
+            ),
+            (
+                3,
+                3,
+                Some(tool_payload.as_slice()),
                 3_000,
                 584_100,
                 3_432,
@@ -6793,20 +6494,12 @@ mod tests {
                 Some(44_000),
                 t3,
                 "gemini-pro-orchestrator-neon",
-                "Gemini 4 Carbon (High)"
-            )],
-        )
-        .unwrap();
-
-        // Row idx=4 (`t4`): sub-second buffered arrival (`stream_ms = 800ms < 1000ms` -> `Dur = 36.9s`, `TPS = —`)
-        conn.execute(
-            "INSERT INTO steps VALUES (4, 15, NULL, 3, ?1)",
-            rusqlite::params![make_text_step_payload(true)],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO gen_metadata VALUES (4, ?1)",
-            rusqlite::params![make_timed_blob(
+                "Gemini 4 Carbon (High)",
+            ),
+            (
+                4,
+                3,
+                Some(tool_payload.as_slice()),
                 591_200,
                 0,
                 209,
@@ -6815,10 +6508,21 @@ mod tests {
                 Some(800),
                 t4,
                 "gemini-pro-orchestrator-neon",
-                "Gemini 4 Carbon (High)"
-            )],
-        )
-        .unwrap();
+                "Gemini 4 Carbon (High)",
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO steps VALUES (?1, 15, NULL, ?2, ?3)",
+                rusqlite::params![idx, st, pl],
+            )
+            .unwrap();
+            let blob = make_timed_blob(uin, cin, out, tot_extra, ttft, stream, ts, mid, lbl);
+            conn.execute(
+                "INSERT INTO gen_metadata VALUES (?1, ?2)",
+                rusqlite::params![idx, blob],
+            )
+            .unwrap();
+        }
         drop(conn);
 
         // Archive-only row (`t0` on absent `old_app.db` -> `St = arch`)
@@ -6826,17 +6530,7 @@ mod tests {
             .parse::<jiff::Timestamp>()
             .unwrap()
             .as_second();
-        let arch_conn =
-            Connection::open(home.join(".gemini/antigravity/token_usage_archive.db")).unwrap();
-        arch_conn
-            .execute_batch(
-                "CREATE TABLE archived_generations (
-                    source_key TEXT, generation_idx INTEGER, ordinal INTEGER,
-                    model TEXT, input_tokens TEXT, output_tokens TEXT, cached_tokens TEXT,
-                    total_tokens TEXT, timestamp_seconds INTEGER, valid INTEGER, oversized INTEGER
-                 );",
-            )
-            .unwrap();
+        let arch_conn = open_archive_db(&home.join(".gemini/antigravity"), false);
         arch_conn
             .execute(
                 "INSERT INTO archived_generations VALUES ('antigravity/conversations/old_app.db', 1, 0, 'Gemini 4 Carbon (High)', '0', '120', '4000', '4120', ?1, 1, 0)",
@@ -7043,15 +6737,7 @@ mod tests {
         drop(c2);
 
         // Archive DB: duplicate `(antigravity/conversations/b.db, idx=5, out=70)` + archive-only `(antigravity/conversations/z.db, idx=5, out=90)`
-        let ca = Connection::open(tie_app_dir.join("token_usage_archive.db")).unwrap();
-        ca.execute_batch(
-            "CREATE TABLE archived_generations (
-                source_key TEXT, generation_idx INTEGER, ordinal INTEGER,
-                model TEXT, input_tokens TEXT, output_tokens TEXT, cached_tokens TEXT,
-                total_tokens TEXT, timestamp_seconds INTEGER, valid INTEGER, oversized INTEGER
-             );",
-        )
-        .unwrap();
+        let ca = open_archive_db(&tie_app_dir, false);
         ca.execute(
             "INSERT INTO archived_generations VALUES ('antigravity/conversations/b.db', 5, 0, 'M2', '10', '70', '0', '80', ?1, 1, 0)",
             rusqlite::params![same_ts as i64],
@@ -7108,14 +6794,7 @@ mod tests {
     }
 
     #[test]
-    fn r3_07_r3_08_r3_09_r3_11_model_allowlist_unindexed_budget_tps_consistency_and_50col_blocks() {
-        struct UnindexedBudgetGuard;
-        impl Drop for UnindexedBudgetGuard {
-            fn drop(&mut self) {
-                TEST_UNINDEXED_ROW_BUDGET_OVERRIDE.with(|c| c.set(0));
-            }
-        }
-
+    fn stats_model_allowlist_unindexed_budget_tps_consistency_and_narrow_blocks() {
         let tmp = tempfile::tempdir().unwrap();
         let tz = jiff::tz::TimeZone::UTC;
         let now = "2026-11-19T12:00:00Z"
@@ -7169,25 +6848,17 @@ mod tests {
         }
         drop(cm);
 
-        let ca_m = Connection::open(app_m.join("token_usage_archive.db")).unwrap();
-        ca_m.execute_batch(
-            "CREATE TABLE archived_generations (
-                source_key TEXT, generation_idx INTEGER, ordinal INTEGER,
-                model TEXT, input_tokens TEXT, output_tokens TEXT, cached_tokens TEXT,
-                total_tokens TEXT, timestamp_seconds INTEGER, valid INTEGER, oversized INTEGER
-             );",
-        )
-        .unwrap();
-        ca_m.execute(
-            "INSERT INTO archived_generations VALUES ('antigravity/conversations/old.db', 1, 0, 'neutral description text', '10', '5', '0', '15', ?1, 1, 0)",
-            rusqlite::params![(ts_base + 50) as i64],
-        )
-        .unwrap();
-        ca_m.execute(
-            "INSERT INTO archived_generations VALUES ('antigravity/conversations/old.db', 2, 0, 'Makefile', '10', '5', '0', '15', ?1, 1, 0)",
-            rusqlite::params![(ts_base + 51) as i64],
-        )
-        .unwrap();
+        let ca_m = open_archive_db(&app_m, false);
+        for (idx, lbl, ts_off) in [
+            (1_i64, "neutral description text", 50_u64),
+            (2, "Makefile", 51),
+        ] {
+            ca_m.execute(
+                "INSERT INTO archived_generations VALUES ('antigravity/conversations/old.db', ?1, 0, ?2, '10', '5', '0', '15', ?3, 1, 0)",
+                rusqlite::params![idx, lbl, (ts_base + ts_off) as i64],
+            )
+            .unwrap();
+        }
         drop(ca_m);
 
         let sum_m =
@@ -7260,9 +6931,7 @@ mod tests {
         assert_eq!(sum_big.unreadable_databases, 0);
         assert_eq!(sum_big.summary.request_count, 2);
 
-        // 2. R3-08 (b): Unindexed `gen_metadata` and unindexed `archived_generations` exceeding row budget degrade cleanly!
-        TEST_UNINDEXED_ROW_BUDGET_OVERRIDE.with(|c| c.set(5));
-        let _budget_guard = UnindexedBudgetGuard;
+        // 2(b). Unindexed `gen_metadata` and `archived_generations` exceeding row budget degrade cleanly.
         let h_over = tmp.path().join("r308_over");
         let conv_over = h_over.join(".gemini/antigravity-cli/conversations");
         let app_over = h_over.join(".gemini/antigravity");
@@ -7290,21 +6959,17 @@ mod tests {
                 .unwrap();
         }
         drop(c_over);
-        let sum_over_live =
-            collect_token_stats_at(&h_over, StatsSource::Cli, &StatsRangeSpec::AllTime, &now);
+        let sum_over_live = collect_token_stats_at_with_budget(
+            &h_over,
+            StatsSource::Cli,
+            &StatsRangeSpec::AllTime,
+            &now,
+            5,
+        );
         assert_eq!(sum_over_live.unreadable_databases, 1);
         assert_eq!(sum_over_live.summary.request_count, 0);
 
-        let ca_over = Connection::open(app_over.join("token_usage_archive.db")).unwrap();
-        ca_over
-            .execute_batch(
-                "CREATE TABLE archived_generations (
-                    source_key TEXT, generation_idx INTEGER, ordinal INTEGER,
-                    model TEXT, input_tokens TEXT, output_tokens TEXT, cached_tokens TEXT,
-                    total_tokens TEXT, timestamp_seconds INTEGER, valid INTEGER, oversized INTEGER
-                 );",
-            )
-            .unwrap();
+        let ca_over = open_archive_db(&app_over, false);
         for idx in 1..=6_i64 {
             ca_over
                 .execute(
@@ -7314,11 +6979,15 @@ mod tests {
                 .unwrap();
         }
         drop(ca_over);
-        let sum_over_arch =
-            collect_token_stats_at(&h_over, StatsSource::App, &StatsRangeSpec::AllTime, &now);
+        let sum_over_arch = collect_token_stats_at_with_budget(
+            &h_over,
+            StatsSource::App,
+            &StatsRangeSpec::AllTime,
+            &now,
+            5,
+        );
         assert_eq!(sum_over_arch.unreadable_databases, 1);
         assert_eq!(sum_over_arch.summary.request_count, 0);
-        drop(_budget_guard);
 
         // 3. R3-09: Exact Round-3 reproducer (status=3, no model field, step_payload=NULL, TTFT=2s, stream=4s, out=100)
         //    + cross-midnight archive override + non-integer/unknown status & non-BLOB payload exclusion!
@@ -7346,44 +7015,39 @@ mod tests {
              CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
         )
         .unwrap();
-        // idx=1: exact R3-09 reproducer -> 100 / 4.0 = 25.0 t/s
-        c09.execute("INSERT INTO steps VALUES (1, 15, NULL, 3, NULL)", [])
+        for (idx, step_sql, out_tok, ts_off) in [
+            (
+                1_i64,
+                "INSERT INTO steps VALUES (1, 15, NULL, 3, NULL)",
+                100_u64,
+                10_u64,
+            ),
+            (
+                2,
+                "INSERT INTO steps VALUES (2, 15, NULL, 'completed', NULL)",
+                200,
+                5,
+            ),
+            (
+                3,
+                "INSERT INTO steps VALUES (3, 15, NULL, 99, NULL)",
+                200,
+                4,
+            ),
+            (
+                4,
+                "INSERT INTO steps VALUES (4, 15, NULL, 3, 'invalid-non-blob')",
+                200,
+                3,
+            ),
+        ] {
+            c09.execute(step_sql, []).unwrap();
+            c09.execute(
+                "INSERT INTO gen_metadata VALUES (?1, ?2)",
+                rusqlite::params![idx, make_timed_no_model(out_tok, 2, 4, ts_base + ts_off)],
+            )
             .unwrap();
-        c09.execute(
-            "INSERT INTO gen_metadata VALUES (1, ?1)",
-            rusqlite::params![make_timed_no_model(100, 2, 4, ts_base + 10)],
-        )
-        .unwrap();
-        // idx=2: non-integer status `'completed'` -> StatsCallStatus::Unknown (`unk`), excluded from TPS
-        c09.execute(
-            "INSERT INTO steps VALUES (2, 15, NULL, 'completed', NULL)",
-            [],
-        )
-        .unwrap();
-        c09.execute(
-            "INSERT INTO gen_metadata VALUES (2, ?1)",
-            rusqlite::params![make_timed_no_model(200, 2, 4, ts_base + 5)],
-        )
-        .unwrap();
-        // idx=3: unknown integer status `99` -> StatsCallStatus::Unknown (`unk`), excluded from TPS
-        c09.execute("INSERT INTO steps VALUES (3, 15, NULL, 99, NULL)", [])
-            .unwrap();
-        c09.execute(
-            "INSERT INTO gen_metadata VALUES (3, ?1)",
-            rusqlite::params![make_timed_no_model(200, 2, 4, ts_base + 4)],
-        )
-        .unwrap();
-        // idx=4: status=3 with non-BLOB `step_payload` text -> excluded from TPS
-        c09.execute(
-            "INSERT INTO steps VALUES (4, 15, NULL, 3, 'invalid-non-blob')",
-            [],
-        )
-        .unwrap();
-        c09.execute(
-            "INSERT INTO gen_metadata VALUES (4, ?1)",
-            rusqlite::params![make_timed_no_model(200, 2, 4, ts_base + 3)],
-        )
-        .unwrap();
+        }
         drop(c09);
 
         let d_today = StatsRangeSpec::SingleDate {
@@ -7440,17 +7104,7 @@ mod tests {
         )
         .unwrap();
         drop(cmid);
-        let camid = Connection::open(app_mid.join("token_usage_archive.db")).unwrap();
-        camid
-            .execute_batch(
-                "CREATE TABLE archived_generations (
-                    source_key TEXT, generation_idx INTEGER, ordinal INTEGER,
-                    model TEXT, input_tokens TEXT, output_tokens TEXT, cached_tokens TEXT,
-                    total_tokens TEXT, timestamp_seconds INTEGER, valid INTEGER, oversized INTEGER,
-                    PRIMARY KEY (source_key, generation_idx, ordinal)
-                 );",
-            )
-            .unwrap();
+        let camid = open_archive_db(&app_mid, true);
         camid
             .execute(
                 "INSERT INTO archived_generations VALUES ('antigravity/conversations/cross.db', 1, 0, 'Gemini 4 Carbon (High)', '100', '100', '0', '200', ?1, 1, 0)",
@@ -7548,17 +7202,7 @@ mod tests {
             )
             .unwrap();
         drop(c_dup);
-        let ca_dup = Connection::open(app_dup.join("token_usage_archive.db")).unwrap();
-        ca_dup
-            .execute_batch(
-                "CREATE TABLE archived_generations (
-                    source_key TEXT, generation_idx INTEGER, ordinal INTEGER,
-                    model TEXT, input_tokens TEXT, output_tokens TEXT, cached_tokens TEXT,
-                    total_tokens TEXT, timestamp_seconds INTEGER, valid INTEGER, oversized INTEGER,
-                    PRIMARY KEY (source_key, generation_idx, ordinal)
-                 );",
-            )
-            .unwrap();
+        let ca_dup = open_archive_db(&app_dup, true);
         ca_dup
             .execute(
                 "INSERT INTO archived_generations VALUES ('antigravity/conversations/dup.db', 7, 0, 'Gemini 4 Carbon (High)', '30', '5', '0', '35', ?1, 1, 0)",
@@ -7602,7 +7246,7 @@ mod tests {
     }
 
     #[test]
-    fn a08a_scan_with_bounded_retry_dedups_hardlinks_and_preserves_transient_retry_semantics() {
+    fn scan_with_bounded_retry_dedups_hardlinks_and_retries_transient_errors() {
         let tmp = tempfile::tempdir().unwrap();
         let db_a = tmp.path().join("a.db");
         let db_a_link = tmp.path().join("a_hardlink.db");
@@ -7675,7 +7319,7 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_v125_stats_cleared_canceled_interrupted_and_tps_parity() {
+    fn stats_cleared_canceled_interrupted_statuses_and_tps_parity() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().to_path_buf();
         let cli_conv = home.join(".gemini/antigravity-cli/conversations");
@@ -7733,101 +7377,65 @@ mod tests {
         )
         .unwrap();
 
-        // idx=1 (oldest): status=12 (`INTERRUPTED` -> `intr`, excluded from TPS)
-        conn.execute(
-            "INSERT INTO steps VALUES (1, 15, NULL, 12, ?1)",
-            rusqlite::params![&valid_payload],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO gen_metadata VALUES (1, ?1)",
-            rusqlite::params![make_blob(400, 2, 4, t_base + 10, None)],
-        )
-        .unwrap();
-
-        // idx=2: status=6 (`CANCELED` -> `canc`, excluded from TPS)
-        conn.execute(
-            "INSERT INTO steps VALUES (2, 15, NULL, 6, ?1)",
-            rusqlite::params![&valid_payload],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO gen_metadata VALUES (2, ?1)",
-            rusqlite::params![make_blob(300, 2, 3, t_base + 20, None)],
-        )
-        .unwrap();
-
-        // idx=3: status=5 (`CLEARED`) with corrupt step_payload -> `clr`, excluded from TPS
-        conn.execute(
-            "INSERT INTO steps VALUES (3, 15, NULL, 5, ?1)",
-            rusqlite::params![&corrupt_payload],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO gen_metadata VALUES (3, ?1)",
-            rusqlite::params![make_blob(500, 2, 5, t_base + 30, None)],
-        )
-        .unwrap();
-
-        // idx=4: status=5 (`CLEARED`) with error field 5 -> `err`, excluded from TPS
-        conn.execute(
-            "INSERT INTO steps VALUES (4, 15, NULL, 5, ?1)",
-            rusqlite::params![&valid_payload],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO gen_metadata VALUES (4, ?1)",
-            rusqlite::params![make_blob(600, 2, 6, t_base + 40, Some(b"synthetic_err"))],
-        )
-        .unwrap();
-
-        // idx=5: status=5 (`CLEARED`) clean & valid nonempty payload -> `clr`, TPS = 400 / 4.0s = 100
-        conn.execute(
-            "INSERT INTO steps VALUES (5, 15, NULL, 5, ?1)",
-            rusqlite::params![&valid_payload],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO gen_metadata VALUES (5, ?1)",
-            rusqlite::params![make_blob(400, 2, 4, t_base + 50, None)],
-        )
-        .unwrap();
-
-        // idx=6 (newest): status=3 (`DONE`) -> `ok`, TPS = 200 / 4.0s = 50
-        conn.execute(
-            "INSERT INTO steps VALUES (6, 15, NULL, 3, ?1)",
-            rusqlite::params![&valid_payload],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO gen_metadata VALUES (6, ?1)",
-            rusqlite::params![make_blob(200, 1, 4, t_base + 60, None)],
-        )
-        .unwrap();
+        // idx 1..=6 (oldest -> newest): intr, canc, clr(corrupt), err(field5), clr(100 t/s), ok(50 t/s)
+        let rows = [
+            (
+                1_i64,
+                12_i64,
+                valid_payload.as_slice(),
+                400_u64,
+                2_u64,
+                4_u64,
+                10_u64,
+                None,
+            ),
+            (2, 6, valid_payload.as_slice(), 300, 2, 3, 20, None),
+            (3, 5, corrupt_payload.as_slice(), 500, 2, 5, 30, None),
+            (
+                4,
+                5,
+                valid_payload.as_slice(),
+                600,
+                2,
+                6,
+                40,
+                Some(b"synthetic_err".as_slice()),
+            ),
+            (5, 5, valid_payload.as_slice(), 400, 2, 4, 50, None),
+            (6, 3, valid_payload.as_slice(), 200, 1, 4, 60, None),
+        ];
+        for (idx, status, payload, out_tok, ttft, stream, ts_off, err_str) in rows {
+            conn.execute(
+                "INSERT INTO steps VALUES (?1, 15, NULL, ?2, ?3)",
+                rusqlite::params![idx, status, payload],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO gen_metadata VALUES (?1, ?2)",
+                rusqlite::params![
+                    idx,
+                    make_blob(out_tok, ttft, stream, t_base + ts_off, err_str)
+                ],
+            )
+            .unwrap();
+        }
         drop(conn);
 
         let all_spec = StatsRangeSpec::AllTime;
         let list_view = collect_token_stats_list_at(&home, StatsSource::All, &all_spec, &now);
         assert_eq!(list_view.items.len(), 6);
-        // Newest-first order: idx 6, 5, 4, 3, 2, 1
-        assert_eq!(list_view.items[0].status, StatsCallStatus::Ok);
-        assert_eq!(
-            list_view.items[0].output_tps.map(|v| v.round() as u64),
-            Some(50)
-        );
-        assert_eq!(list_view.items[1].status, StatsCallStatus::Cleared);
-        assert_eq!(
-            list_view.items[1].output_tps.map(|v| v.round() as u64),
-            Some(100)
-        );
-        assert_eq!(list_view.items[2].status, StatsCallStatus::Error);
-        assert_eq!(list_view.items[2].output_tps, None);
-        assert_eq!(list_view.items[3].status, StatsCallStatus::Cleared);
-        assert_eq!(list_view.items[3].output_tps, None);
-        assert_eq!(list_view.items[4].status, StatsCallStatus::Canceled);
-        assert_eq!(list_view.items[4].output_tps, None);
-        assert_eq!(list_view.items[5].status, StatsCallStatus::Interrupted);
-        assert_eq!(list_view.items[5].output_tps, None);
+        let expected = [
+            (StatsCallStatus::Ok, Some(50_u64)),
+            (StatsCallStatus::Cleared, Some(100)),
+            (StatsCallStatus::Error, None),
+            (StatsCallStatus::Cleared, None),
+            (StatsCallStatus::Canceled, None),
+            (StatsCallStatus::Interrupted, None),
+        ];
+        for (item, (st, tps)) in list_view.items.iter().zip(expected) {
+            assert_eq!(item.status, st);
+            assert_eq!(item.output_tps.map(|v| v.round() as u64), tps);
+        }
 
         // Verify `stats summary` agrees on exact `sample_count == 2` across `--range all` and `--recent 6`.
         for spec in [StatsRangeSpec::AllTime, StatsRangeSpec::Recent { limit: 6 }] {

@@ -1,28 +1,30 @@
 use crate::cli::args::{StatsWindowArgs, MAX_STATS_WATCH_INTERVAL_SECS};
-use crate::cli::dto::terminal_text;
+use crate::cli::dto::{query_stdout_winsize, terminal_text};
+use crate::cli::secret_input::{
+    ensure_interactive_tty, recv_opt_signal, ExitSignals, TermiosSignalGuard,
+    LEAVE_ALT_AND_SHOW_CURSOR,
+};
 use crate::error::{CliError, CliResult};
 use crate::paths::HeadlessPaths;
 use crate::stats::{
-    collect_token_stats_list_with_now, collect_token_stats_with_now, open_trusted_stats_gemini_dir,
-    resolve_stats_range_spec, truncate_display_width, StatsListViewDto, StatsSource, StatsViewDto,
-    APP_DIR_NAME, CLI_DIR_NAME, CONVERSATIONS_DIR, GEMINI_DIR, TOKEN_ARCHIVE_FILE,
+    collect_token_stats_list_with_now, collect_token_stats_with_now, for_each_normal_dir_entry,
+    open_trusted_stats_gemini_dir, resolve_stats_range_spec, truncate_display_width,
+    StatsListViewDto, StatsSource, StatsViewDto, APP_DIR_NAME, CLI_DIR_NAME, CONVERSATIONS_DIR,
+    GEMINI_DIR, TOKEN_ARCHIVE_FILE,
 };
-use crate::store::fs_atomic::{is_single_normal_filename, open_child_dir_nofollow, ChildDirOpen};
-use std::ffi::{CStr, CString, OsStr};
-use std::io::{self, IsTerminal, Write};
+use crate::store::fs_atomic::{open_child_dir_nofollow, ChildDirOpen};
+use std::ffi::{CString, OsStr};
+use std::io::{self, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use unicode_width::UnicodeWidthStr;
 
-static ACTIVE_WATCH_FD: AtomicI32 = AtomicI32::new(-1);
-static mut SAVED_WATCH_TERMIOS: libc::termios = unsafe { std::mem::zeroed() };
 const ENTER_ALT_AND_HIDE_CURSOR: &[u8] = b"\x1b[?1049h\x1b[?25l";
-const LEAVE_ALT_AND_SHOW_CURSOR: &[u8] = b"\x1b[?25h\x1b[?1049l";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatsWatchView {
@@ -75,143 +77,56 @@ impl CachedStatsSnapshot {
     }
 }
 
-extern "C" fn restore_watch_sigquit_handler(sig: libc::c_int) {
-    let fd = ACTIVE_WATCH_FD.swap(-1, Ordering::SeqCst);
-    if fd >= 0 {
-        unsafe {
-            let _ = libc::write(
-                libc::STDOUT_FILENO,
-                LEAVE_ALT_AND_SHOW_CURSOR.as_ptr().cast(),
-                LEAVE_ALT_AND_SHOW_CURSOR.len(),
-            );
-            let _ = libc::tcsetattr(fd, libc::TCSANOW, &raw const SAVED_WATCH_TERMIOS);
-        }
-    }
-    unsafe {
-        let mut dfl: libc::sigaction = std::mem::zeroed();
-        dfl.sa_sigaction = libc::SIG_DFL;
-        libc::sigemptyset(&mut dfl.sa_mask);
-        let _ = libc::sigaction(sig, &dfl, std::ptr::null_mut());
-        let _ = libc::raise(sig);
-    }
-}
-
 struct WatchTerminalGuard {
-    orig_termios: Option<libc::termios>,
-    prev_sigquit: Option<libc::sigaction>,
+    _sig_guard: Option<TermiosSignalGuard>,
 }
 
 impl WatchTerminalGuard {
     fn enter() -> CliResult<Self> {
-        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-            return Err(CliError::usage(
-                "`agy-switch-cli stats --watch` requires an interactive terminal (TTY).",
-            ));
-        }
-
-        let mut orig: libc::termios = unsafe { std::mem::zeroed() };
-        let has_orig = unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut orig) } == 0;
-        let prev_sigquit = if has_orig {
-            unsafe {
-                SAVED_WATCH_TERMIOS = orig;
-                ACTIVE_WATCH_FD.store(libc::STDIN_FILENO, Ordering::SeqCst);
-                let mut sa: libc::sigaction = std::mem::zeroed();
-                sa.sa_sigaction = restore_watch_sigquit_handler as *const () as libc::sighandler_t;
-                libc::sigemptyset(&mut sa.sa_mask);
-                sa.sa_flags = libc::SA_RESETHAND;
-                let mut old: libc::sigaction = std::mem::zeroed();
-                if libc::sigaction(libc::SIGQUIT, &sa, &mut old) == 0 {
-                    Some(old)
-                } else {
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
-        if has_orig {
-            let mut raw = orig;
-            raw.c_lflag &= !(libc::ICANON | libc::ECHO);
-            raw.c_cc[libc::VMIN] = 1;
-            raw.c_cc[libc::VTIME] = 0;
-            if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) } != 0 {
-                let err = io::Error::last_os_error();
-                ACTIVE_WATCH_FD.store(-1, Ordering::SeqCst);
-                if let Some(ref old_sq) = prev_sigquit {
-                    unsafe {
-                        let _ = libc::sigaction(libc::SIGQUIT, old_sq, std::ptr::null_mut());
-                    }
-                }
-                return Err(CliError::io(
+        ensure_interactive_tty("stats --watch")?;
+        let sig_guard = TermiosSignalGuard::try_install_sigquit_alt(libc::STDIN_FILENO);
+        if let Some(ref g) = sig_guard {
+            g.apply_modified(|raw| {
+                raw.c_lflag &= !(libc::ICANON | libc::ECHO);
+                raw.c_cc[libc::VMIN] = 1;
+                raw.c_cc[libc::VTIME] = 0;
+            })
+            .map_err(|err| {
+                CliError::io(
                     "watch_termios_failed",
                     format!("Cannot configure terminal mode for `stats --watch`: {err}"),
-                ));
-            }
+                )
+            })?;
         }
-
         let mut out = io::stdout();
-        if let Err(err) = out
-            .write_all(ENTER_ALT_AND_HIDE_CURSOR)
+        out.write_all(ENTER_ALT_AND_HIDE_CURSOR)
             .and_then(|_| out.flush())
-        {
-            if has_orig {
-                unsafe {
-                    let _ = libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &orig);
-                }
-            }
-            ACTIVE_WATCH_FD.store(-1, Ordering::SeqCst);
-            if let Some(ref old_sq) = prev_sigquit {
-                unsafe {
-                    let _ = libc::sigaction(libc::SIGQUIT, old_sq, std::ptr::null_mut());
-                }
-            }
-            return Err(CliError::io(
-                "watch_alt_screen_failed",
-                format!("Cannot initialize alternate terminal screen: {err}"),
-            ));
-        }
-
+            .map_err(|err| {
+                CliError::io(
+                    "watch_alt_screen_failed",
+                    format!("Cannot initialize alternate terminal screen: {err}"),
+                )
+            })?;
         Ok(Self {
-            orig_termios: has_orig.then_some(orig),
-            prev_sigquit,
+            _sig_guard: sig_guard,
         })
     }
 }
 
 impl Drop for WatchTerminalGuard {
     fn drop(&mut self) {
-        // Restore alternate screen and termios while the idempotent SIGQUIT handler is still armed,
-        // then disarm ACTIVE_WATCH_FD and restore the previous SIGQUIT disposition.
         let mut out = io::stdout();
         let _ = out.write_all(LEAVE_ALT_AND_SHOW_CURSOR);
         let _ = out.flush();
-        if let Some(ref orig) = self.orig_termios {
-            unsafe {
-                let _ = libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, orig);
-            }
-        }
-        ACTIVE_WATCH_FD.store(-1, Ordering::SeqCst);
-        if let Some(ref old_sq) = self.prev_sigquit {
-            unsafe {
-                let _ = libc::sigaction(libc::SIGQUIT, old_sq, std::ptr::null_mut());
-            }
-        }
     }
 }
 
-fn resolve_winsize(ioctl_rc: libc::c_int, ws_col: u16, ws_row: u16) -> (usize, usize) {
-    if ioctl_rc == 0 {
-        (usize::from(ws_col), usize::from(ws_row))
-    } else {
-        (120, 24)
-    }
+fn resolve_winsize(winsize: Option<(u16, u16)>) -> (usize, usize) {
+    winsize.map_or((120, 24), |(c, r)| (usize::from(c), usize::from(r)))
 }
 
 fn current_terminal_size() -> (usize, usize) {
-    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) };
-    resolve_winsize(rc, ws.ws_col, ws.ws_row)
+    resolve_winsize(query_stdout_winsize())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -412,37 +327,40 @@ fn stat_from_raw(st: &libc::stat) -> StatMeta {
 
 #[allow(clippy::unnecessary_cast)]
 fn fstat_dir_identity(fd: &OwnedFd) -> Option<StatMeta> {
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } == 0 {
-        // Track directory identity and permissions only so unrelated sibling files
-        // do not invalidate the SQLite fingerprint via directory mtime/ctime bumps.
-        Some(StatMeta {
-            dev: st.st_dev as u64,
-            ino: st.st_ino as u64,
-            mode: st.st_mode as u32,
-            size: 0,
-            mtime: 0,
-            mtime_nsec: 0,
-            ctime: 0,
-            ctime_nsec: 0,
-        })
-    } else {
-        None
-    }
+    let st = unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        if libc::fstat(fd.as_raw_fd(), &mut st) != 0 {
+            return None;
+        }
+        st
+    };
+    // Track directory identity and permissions only so unrelated sibling files
+    // do not invalidate the SQLite fingerprint via directory mtime/ctime bumps.
+    Some(StatMeta {
+        dev: st.st_dev as u64,
+        ino: st.st_ino as u64,
+        mode: st.st_mode as u32,
+        size: 0,
+        mtime: 0,
+        mtime_nsec: 0,
+        ctime: 0,
+        ctime_nsec: 0,
+    })
 }
 
 fn fstatat_nofollow(dir_fd: &OwnedFd, name: &OsStr) -> Result<Option<StatMeta>, ()> {
     let Ok(c_name) = CString::new(name.as_bytes()) else {
         return Ok(None);
     };
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    let rc = unsafe {
-        libc::fstatat(
+    let (rc, st) = unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        let rc = libc::fstatat(
             dir_fd.as_raw_fd(),
             c_name.as_ptr(),
             &mut st,
             libc::AT_SYMLINK_NOFOLLOW,
-        )
+        );
+        (rc, st)
     };
     if rc == 0 {
         Ok(Some(stat_from_raw(&st)))
@@ -492,49 +410,11 @@ fn scan_opened_client_dir_fingerprint(
         fstat_dir_identity(&conv_fd).ok_or(())?,
     ));
 
-    let dup_raw = unsafe { libc::fcntl(conv_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-    if dup_raw < 0 {
-        return Err(());
-    }
-    let dir_ptr = unsafe { libc::fdopendir(dup_raw) };
-    if dir_ptr.is_null() {
-        unsafe {
-            let _ = libc::close(dup_raw);
-        }
-        return Err(());
-    }
-
-    struct DirGuard(*mut libc::DIR);
-    impl Drop for DirGuard {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = libc::closedir(self.0);
-            }
-        }
-    }
-    let _guard = DirGuard(dir_ptr);
-
-    loop {
-        unsafe {
-            *libc::__errno_location() = 0;
-        }
-        let ent = unsafe { libc::readdir(dir_ptr) };
-        if ent.is_null() {
-            let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            if errno != 0 {
-                return Err(());
-            }
-            break;
-        }
-        let raw_name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) }.to_bytes();
-        if raw_name == b"." || raw_name == b".." || !is_single_normal_filename(raw_name) {
-            continue;
-        }
+    for_each_normal_dir_entry(&conv_fd, |raw_name| {
         if !is_watched_sqlite_filename(raw_name) {
-            continue;
+            return Ok(());
         }
-        let os_name = OsStr::from_bytes(raw_name);
-        if let Some(meta) = fstatat_nofollow(&conv_fd, os_name)? {
+        if let Some(meta) = fstatat_nofollow(&conv_fd, OsStr::from_bytes(raw_name))? {
             entries.push((
                 format!(
                     "file:{client_dir_name}/{CONVERSATIONS_DIR}/{}",
@@ -543,9 +423,8 @@ fn scan_opened_client_dir_fingerprint(
                 meta,
             ));
         }
-    }
-
-    Ok(())
+        Ok(())
+    })
 }
 
 fn scan_client_dir_fingerprint(
@@ -745,18 +624,11 @@ pub async fn run_stats_watch(
     }
     // Fail fast on invalid range flags and non-TTY before touching signals or terminal state.
     let _ = resolve_stats_range_spec(args, jiff::Zoned::now().date())?;
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Err(CliError::usage(
-            "`agy-switch-cli stats --watch` requires an interactive terminal (TTY).",
-        ));
-    }
+    ensure_interactive_tty("stats --watch")?;
 
     // Install catchable signal listeners BEFORE mutating termios or entering alternate screen
     // so signals arriving during terminal startup cannot bypass `WatchTerminalGuard::drop`.
-    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
-    let mut sigterm =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+    let mut exit_sigs = ExitSignals::install();
     let mut sigwinch =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change()).ok();
 
@@ -802,30 +674,7 @@ pub async fn run_stats_watch(
                     res = &mut scan_handle => {
                         break Some(res);
                     }
-                    _ = async {
-                        match sigint.as_mut() {
-                            Some(s) => { s.recv().await; }
-                            None => std::future::pending::<()>().await,
-                        }
-                    } => {
-                        aborted_early = true;
-                        break None;
-                    }
-                    _ = async {
-                        match sigterm.as_mut() {
-                            Some(s) => { s.recv().await; }
-                            None => std::future::pending::<()>().await,
-                        }
-                    } => {
-                        aborted_early = true;
-                        break None;
-                    }
-                    _ = async {
-                        match sighup.as_mut() {
-                            Some(s) => { s.recv().await; }
-                            None => std::future::pending::<()>().await,
-                        }
-                    } => {
+                    _ = exit_sigs.recv() => {
                         aborted_early = true;
                         break None;
                     }
@@ -928,38 +777,10 @@ pub async fn run_stats_watch(
                     need_redraw = true;
                 }
             }
-            _ = async {
-                match sigwinch.as_mut() {
-                    Some(s) => { s.recv().await; }
-                    None => std::future::pending::<()>().await,
-                }
-            } => {
+            _ = recv_opt_signal(&mut sigwinch) => {
                 need_redraw = true;
             }
-            _ = async {
-                match sigint.as_mut() {
-                    Some(s) => { s.recv().await; }
-                    None => std::future::pending::<()>().await,
-                }
-            } => {
-                break;
-            }
-            _ = async {
-                match sigterm.as_mut() {
-                    Some(s) => { s.recv().await; }
-                    None => std::future::pending::<()>().await,
-                }
-            } => {
-                break;
-            }
-            _ = async {
-                match sighup.as_mut() {
-                    Some(s) => { s.recv().await; }
-                    None => std::future::pending::<()>().await,
-                }
-            } => {
-                break;
-            }
+            _ = exit_sigs.recv() => break,
             maybe_key = key_rx.recv() => {
                 match maybe_key {
                     None | Some(WatchKey::Quit) => break,
@@ -1119,12 +940,11 @@ mod tests {
 
     #[test]
     fn resolve_winsize_preserves_zero_dimensions_on_ioctl_success_and_falls_back_on_error() {
-        assert_eq!(resolve_winsize(0, 100, 24), (100, 24));
-        assert_eq!(resolve_winsize(0, 0, 5), (0, 5));
-        assert_eq!(resolve_winsize(0, 80, 0), (80, 0));
-        assert_eq!(resolve_winsize(0, 0, 0), (0, 0));
-        assert_eq!(resolve_winsize(-1, 0, 0), (120, 24));
-        assert_eq!(resolve_winsize(-1, 80, 24), (120, 24));
+        assert_eq!(resolve_winsize(Some((100, 24))), (100, 24));
+        assert_eq!(resolve_winsize(Some((0, 5))), (0, 5));
+        assert_eq!(resolve_winsize(Some((80, 0))), (80, 0));
+        assert_eq!(resolve_winsize(Some((0, 0))), (0, 0));
+        assert_eq!(resolve_winsize(None), (120, 24));
     }
 
     #[test]

@@ -397,178 +397,62 @@ fn secret_input_export_and_legacy_import_guards_work_end_to_end() {
 }
 
 #[test]
-fn real_pty_termios_secret_input_suppresses_echo_and_restores_terminal() {
-    use std::os::fd::{AsRawFd, FromRawFd};
-
-    let env = IsolatedEnv::new();
-
-    let mut master_fd: libc::c_int = -1;
-    let mut slave_fd: libc::c_int = -1;
-    let rc = unsafe {
-        libc::openpty(
-            &mut master_fd,
-            &mut slave_fd,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    };
-    assert_eq!(rc, 0, "openpty failed");
-
-    let inspect_slave_fd = unsafe { libc::dup(slave_fd) };
-    assert!(inspect_slave_fd >= 0);
-
-    let slave_in = unsafe { fs::File::from_raw_fd(slave_fd) };
-    let mut master = unsafe { fs::File::from_raw_fd(master_fd) };
-    let inspect_slave = unsafe { fs::File::from_raw_fd(inspect_slave_fd) };
-
-    // Spawn `accounts add` connected to the real PTY slave stdin!
-    // Use `--proxy http://127.0.0.1:9` so after reading the secret it immediately fails fast offline without hitting real network.
-    let child = env
-        .cli_cmd()
-        .args(["--proxy", "http://127.0.0.1:9", "accounts", "add"])
-        .stdin(Stdio::from(slave_in))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-
-    // Poll deterministically until child disables ECHO via `tcsetattr` (no blind sleep!)
-    let mut echo_cleared = false;
-    for _ in 0..80 {
-        let mut t: libc::termios = unsafe { std::mem::zeroed() };
-        if unsafe { libc::tcgetattr(inspect_slave.as_raw_fd(), &mut t) } == 0
-            && (t.c_lflag & libc::ECHO) == 0
-        {
-            echo_cleared = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert!(
-        echo_cleared,
-        "Child did not disable ECHO on PTY before prompt"
-    );
-
-    master
-        .write_all(b"1//PTY_TOP_SECRET_NEVER_ECHOED\n")
-        .unwrap();
-    master.flush().unwrap();
-
-    let output = child.wait_with_output().unwrap();
-
-    // Verify normal exit ALSO restored terminal ECHO on the PTY!
-    let mut post_termios: libc::termios = unsafe { std::mem::zeroed() };
-    assert_eq!(
-        unsafe { libc::tcgetattr(inspect_slave.as_raw_fd(), &mut post_termios) },
-        0
-    );
-    assert_ne!(
-        post_termios.c_lflag & libc::ECHO,
-        0,
-        "Terminal ECHO must be restored after normal exit from secret prompt!"
-    );
-
-    // Set master non-blocking and drain everything echoed back by the PTY line discipline!
-    unsafe {
-        let flags = libc::fcntl(master.as_raw_fd(), libc::F_GETFL);
-        let _ = libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
-    }
+fn real_pty_termios_secret_input_suppresses_echo_and_restores_on_exit_and_sigint() {
     use std::io::Read;
-    let mut echoed = Vec::new();
-    let mut buf = [0u8; 512];
-    while let Ok(n) = master.read(&mut buf) {
-        if n == 0 {
-            break;
-        }
-        echoed.extend_from_slice(&buf[..n]);
-    }
-    let echoed_str = String::from_utf8_lossy(&echoed);
-    assert!(
-        !echoed_str.contains("PTY_TOP_SECRET_NEVER_ECHOED"),
-        "CRITICAL: PTY echoed secret back to terminal: {echoed_str:?}"
-    );
-    let combined_out = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        !combined_out.contains("PTY_TOP_SECRET_NEVER_ECHOED"),
-        "Secret leaked in stdout/stderr: {combined_out}"
-    );
-}
-
-#[test]
-fn real_pty_sigint_during_secret_prompt_restores_terminal_echo() {
-    use std::os::fd::FromRawFd;
-
     let env = IsolatedEnv::new();
 
-    let mut master_fd: libc::c_int = -1;
-    let mut slave_fd: libc::c_int = -1;
-    let rc = unsafe {
-        libc::openpty(
-            &mut master_fd,
-            &mut slave_fd,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    };
-    assert_eq!(rc, 0, "openpty failed");
-
-    // Duplicate slave_fd so parent can inspect `tcgetattr` after child takes one fd
-    let inspect_slave_fd = unsafe { libc::dup(slave_fd) };
-    assert!(inspect_slave_fd >= 0);
-
-    let slave_in = unsafe { fs::File::from_raw_fd(slave_fd) };
-    let _master = unsafe { fs::File::from_raw_fd(master_fd) };
-    let inspect_slave = unsafe { fs::File::from_raw_fd(inspect_slave_fd) };
-
-    let mut child = env
-        .cli_cmd()
-        .args(["accounts", "add"])
-        .stdin(Stdio::from(slave_in))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-
-    // Poll until child disables ECHO on the PTY
-    use std::os::fd::AsRawFd;
-    let mut echo_was_cleared = false;
-    for _ in 0..40 {
-        let mut t: libc::termios = unsafe { std::mem::zeroed() };
-        if unsafe { libc::tcgetattr(inspect_slave.as_raw_fd(), &mut t) } == 0
-            && (t.c_lflag & libc::ECHO) == 0
-        {
-            echo_was_cleared = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(15));
-    }
+    // 1. Normal exit: suppresses ECHO while reading, never leaks secret, restores ECHO.
+    let mut cmd = env.cli_cmd();
+    cmd.args(["--proxy", "http://127.0.0.1:9", "accounts", "add"]);
+    let mut pty = common::PtyChild::spawn(cmd, 80, 24, false);
     assert!(
-        echo_was_cleared,
-        "Child never cleared ECHO on PTY before SIGINT"
+        (0..80).any(|_| {
+            if !pty.echo_enabled() {
+                true
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                false
+            }
+        }),
+        "child did not disable ECHO before secret prompt"
     );
-
-    // Send SIGINT while child is blocked inside `read_line`!
-    unsafe {
-        libc::kill(child.id() as i32, libc::SIGINT);
+    pty.send(b"1//PTY_TOP_SECRET_NEVER_ECHOED\n");
+    let _ = pty.child.wait().unwrap();
+    assert!(
+        pty.echo_enabled(),
+        "ECHO must be restored after normal exit"
+    );
+    let mut echoed = Vec::new();
+    pty.drain(&mut echoed);
+    let mut stderr_buf = Vec::new();
+    if let Some(mut se) = pty.child.stderr.take() {
+        let _ = se.read_to_end(&mut stderr_buf);
     }
-    let _ = child.wait().unwrap();
+    assert!(!String::from_utf8_lossy(&echoed).contains("PTY_TOP_SECRET_NEVER_ECHOED"));
+    assert!(!String::from_utf8_lossy(&stderr_buf).contains("PTY_TOP_SECRET_NEVER_ECHOED"));
 
-    // Verify `restore_echo_signal_handler` restored `ECHO` on the PTY!
-    let mut post: libc::termios = unsafe { std::mem::zeroed() };
-    assert_eq!(
-        unsafe { libc::tcgetattr(inspect_slave.as_raw_fd(), &mut post) },
-        0
+    // 2. SIGINT during `read_line`: signal handler restores ECHO on the PTY.
+    let mut sig_cmd = env.cli_cmd();
+    sig_cmd.args(["accounts", "add"]);
+    let mut sig_pty = common::PtyChild::spawn(sig_cmd, 80, 24, false);
+    assert!(
+        (0..60).any(|_| {
+            if !sig_pty.echo_enabled() {
+                true
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                false
+            }
+        }),
+        "child did not disable ECHO before SIGINT"
     );
-    assert_ne!(
-        post.c_lflag & libc::ECHO,
-        0,
-        "CRITICAL: Terminal ECHO remained disabled after SIGINT!"
+    unsafe {
+        libc::kill(sig_pty.child.id() as i32, libc::SIGINT);
+    }
+    let _ = sig_pty.child.wait().unwrap();
+    assert!(
+        sig_pty.echo_enabled(),
+        "ECHO remained disabled after SIGINT"
     );
 }
 
@@ -878,7 +762,7 @@ fn synthetic_human_timestamps_session_id_strip_and_pty_tui_batch_shortcuts_work_
 }
 
 #[test]
-fn synthetic_v120_audit_fixes_relative_home_closed_wal_zero_write_and_unknown_flag_redaction() {
+fn relative_home_closed_wal_zero_write_and_unknown_flag_redaction() {
     let env = IsolatedEnv::new();
 
     // 1. P0-01: Non-empty relative `HOME` MUST be rejected (`exit 8`, `invalid_home`), never accepted via `dirs` fallback!
@@ -1045,7 +929,7 @@ fn synthetic_v120_audit_fixes_relative_home_closed_wal_zero_write_and_unknown_fl
 }
 
 #[test]
-fn synthetic_v120_switch_running_guard_modes() {
+fn switch_running_guard_modes() {
     let env = IsolatedEnv::new();
     env.init_agy_slot_dir();
     let now = jiff::Timestamp::now().as_second();
@@ -1167,7 +1051,7 @@ fn synthetic_v120_switch_running_guard_modes() {
 }
 
 #[test]
-fn synthetic_v120_signoff_round2_exact_backend_literals_tui_json_rollback_and_proxy_redaction() {
+fn exact_backend_literals_tui_json_rollback_and_proxy_redaction() {
     let env = IsolatedEnv::new();
     let now = agy_switch_cli::domain::clock::current_unix_seconds();
     let repo = StoreRepository::new(env.paths());
@@ -1432,7 +1316,7 @@ fn synthetic_v120_signoff_round2_exact_backend_literals_tui_json_rollback_and_pr
 }
 
 #[test]
-fn synthetic_v120_status_probe_stats_list_single_slot_refresh_and_tui_reorder_delete() {
+fn status_probe_stats_list_single_slot_refresh_and_tui_reorder_delete() {
     use agy_switch_cli::domain::quota::{PrimaryModelQuota, QuotaBucket, QuotaGroup};
 
     let env = IsolatedEnv::new();
@@ -1905,7 +1789,7 @@ fn synthetic_v120_status_probe_stats_list_single_slot_refresh_and_tui_reorder_de
 }
 
 #[test]
-fn synthetic_v120_round3_status_pgid_path_secret_order_and_tui_ctrl_d() {
+fn status_pgid_path_secret_order_and_tui_ctrl_d() {
     let env = IsolatedEnv::new();
     let _slot_dir = env.init_agy_slot_dir();
     let now = jiff::Timestamp::now().as_second();
@@ -2101,7 +1985,7 @@ fn synthetic_v120_round3_status_pgid_path_secret_order_and_tui_ctrl_d() {
 
 #[cfg(feature = "tui")]
 #[test]
-fn synthetic_v124_tui_pty_mark_export_label_and_detail_m2() {
+fn tui_pty_mark_export_label_and_detail_view() {
     use agy_switch_cli::domain::account::TransferBundle;
     use std::time::Duration;
 
@@ -2324,7 +2208,7 @@ fn synthetic_v124_tui_pty_mark_export_label_and_detail_m2() {
 }
 
 #[test]
-fn synthetic_v124_status_app_probe_concurrent_export_and_disable_without_reason() {
+fn status_app_probe_concurrent_export_and_disable_without_reason() {
     use agy_switch_cli::transport::user_agent::ANTIGRAVITY_APP_DIR_ENV;
 
     let env = IsolatedEnv::new();
@@ -2551,7 +2435,7 @@ fn synthetic_v124_status_app_probe_concurrent_export_and_disable_without_reason(
 }
 
 #[test]
-fn synthetic_v127_official_cli_usage_delegation_offline_switch_sync_back_and_from_local() {
+fn official_cli_usage_delegation_offline_switch_sync_back_and_from_local() {
     use agy_switch_cli::domain::account::AccountRecord;
     use agy_switch_cli::domain::token::TokenRecord;
     use agy_switch_cli::store::repository::StoreRepository;
@@ -3533,7 +3417,7 @@ exit 0
 }
 
 #[test]
-fn synthetic_v131_app_slot_end_to_end_policy_3a_switch_sync_back_process_and_guards() {
+fn app_slot_end_to_end_switch_sync_back_process_and_guards() {
     let env = IsolatedEnv::new();
     let now = jiff::Timestamp::now().as_second();
 

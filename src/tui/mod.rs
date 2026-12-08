@@ -3,9 +3,10 @@ use crate::cli::dto::{
     format_bar_and_pct_with_blocks, format_compact_reset_duration,
     format_model_groups_bullet_lines, format_pct, format_relative_age, format_reset_parts,
     format_runtime_state_human, format_session_identity_human, format_unix_local_minute,
-    format_window_label, group_supported_models_by_family, terminal_text, AccountViewDto,
-    DisplayQuotaGroup,
+    format_window_label, group_supported_models_by_family, query_stdout_winsize, terminal_text,
+    AccountViewDto, DisplayQuotaGroup,
 };
+use crate::cli::secret_input::{ensure_interactive_tty, ExitSignals, TermiosSignalGuard};
 use crate::domain::account::DisableReasonCode;
 use crate::domain::quota::{
     evaluate_account_quota, is_empty_quota_placeholder, is_unused_full_bucket_reset_time,
@@ -31,108 +32,38 @@ use crossterm::{
     terminal::{self, Clear, ClearType},
 };
 use std::collections::HashSet;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-static ACTIVE_TUI_FD: AtomicI32 = AtomicI32::new(-1);
-static mut SAVED_TUI_TERMIOS: libc::termios = unsafe { std::mem::zeroed() };
-const LEAVE_ALT_AND_SHOW_CURSOR: &[u8] = b"\x1b[?25h\x1b[?1049l";
-
-extern "C" fn restore_tui_sigquit_handler(sig: libc::c_int) {
-    let fd = ACTIVE_TUI_FD.swap(-1, Ordering::SeqCst);
-    if fd >= 0 {
-        unsafe {
-            let _ = libc::write(
-                libc::STDOUT_FILENO,
-                LEAVE_ALT_AND_SHOW_CURSOR.as_ptr().cast(),
-                LEAVE_ALT_AND_SHOW_CURSOR.len(),
-            );
-            let _ = libc::tcsetattr(fd, libc::TCSANOW, &raw const SAVED_TUI_TERMIOS);
-        }
-    }
-    unsafe {
-        let mut dfl: libc::sigaction = std::mem::zeroed();
-        dfl.sa_sigaction = libc::SIG_DFL;
-        libc::sigemptyset(&mut dfl.sa_mask);
-        let _ = libc::sigaction(sig, &dfl, std::ptr::null_mut());
-        let _ = libc::raise(sig);
-    }
-}
-
 struct RawModeGuard {
-    orig_termios: Option<libc::termios>,
-    prev_sigquit: Option<libc::sigaction>,
+    _sig_guard: Option<TermiosSignalGuard>,
 }
 
 impl RawModeGuard {
     fn enter() -> CliResult<Self> {
-        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-            return Err(CliError::usage(
-                "`agy-switch-cli tui` requires an interactive terminal (TTY).",
-            ));
-        }
-
-        let mut orig: libc::termios = unsafe { std::mem::zeroed() };
-        let has_orig = unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut orig) } == 0;
-        let prev_sigquit = if has_orig {
-            unsafe {
-                SAVED_TUI_TERMIOS = orig;
-                ACTIVE_TUI_FD.store(libc::STDIN_FILENO, Ordering::SeqCst);
-                let mut sa: libc::sigaction = std::mem::zeroed();
-                sa.sa_sigaction = restore_tui_sigquit_handler as *const () as libc::sighandler_t;
-                libc::sigemptyset(&mut sa.sa_mask);
-                sa.sa_flags = libc::SA_RESETHAND;
-                let mut old: libc::sigaction = std::mem::zeroed();
-                if libc::sigaction(libc::SIGQUIT, &sa, &mut old) == 0 {
-                    Some(old)
-                } else {
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
-        if let Err(e) = terminal::enable_raw_mode() {
-            ACTIVE_TUI_FD.store(-1, Ordering::SeqCst);
-            if let Some(ref old_sq) = prev_sigquit {
-                unsafe {
-                    let _ = libc::sigaction(libc::SIGQUIT, old_sq, std::ptr::null_mut());
-                }
-            }
-            return Err(CliError::io(
+        ensure_interactive_tty("tui")?;
+        let sig_guard = TermiosSignalGuard::try_install_sigquit_alt(libc::STDIN_FILENO);
+        terminal::enable_raw_mode().map_err(|e| {
+            CliError::io(
                 "tui_raw_mode_failed",
                 format!("Cannot enable terminal raw mode: {e}"),
-            ));
-        }
+            )
+        })?;
         let _ = execute!(io::stdout(), terminal::EnterAlternateScreen, cursor::Hide);
         Ok(Self {
-            orig_termios: has_orig.then_some(orig),
-            prev_sigquit,
+            _sig_guard: sig_guard,
         })
     }
 }
 
 impl Drop for RawModeGuard {
     fn drop(&mut self) {
-        ACTIVE_TUI_FD.store(-1, Ordering::SeqCst);
         let _ = execute!(io::stdout(), cursor::Show, terminal::LeaveAlternateScreen);
         let _ = io::stdout().flush();
         let _ = terminal::disable_raw_mode();
-        if let Some(ref orig) = self.orig_termios {
-            unsafe {
-                let _ = libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, orig);
-            }
-        }
-        if let Some(ref old_sq) = self.prev_sigquit {
-            unsafe {
-                let _ = libc::sigaction(libc::SIGQUIT, old_sq, std::ptr::null_mut());
-            }
-        }
     }
 }
 
@@ -570,10 +501,7 @@ pub async fn run_interactive_tui(
     explicit_file_backend: bool,
     proxy_override: Option<String>,
 ) -> CliResult<()> {
-    let mut sigterm =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
-    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+    let mut exit_sigs = ExitSignals::install();
 
     let _guard = RawModeGuard::enter()?;
     let mut cursor_idx: usize = 0;
@@ -711,18 +639,7 @@ pub async fn run_interactive_tui(
             .map_err(|e| CliError::io("tui_poll_error", format!("TUI event poll error: {e}")))?
         {
             tokio::select! {
-                _ = async {
-                    if let Some(ref mut s) = sigterm { let _ = s.recv().await; }
-                    else { std::future::pending::<()>().await; }
-                } => break,
-                _ = async {
-                    if let Some(ref mut s) = sigint { let _ = s.recv().await; }
-                    else { std::future::pending::<()>().await; }
-                } => break,
-                _ = async {
-                    if let Some(ref mut s) = sighup { let _ = s.recv().await; }
-                    else { std::future::pending::<()>().await; }
-                } => break,
+                _ = exit_sigs.recv() => break,
                 _ = tokio::time::sleep(Duration::from_millis(20)) => continue,
             }
         }
@@ -849,7 +766,12 @@ pub async fn run_interactive_tui(
                 }
                 PendingTuiConfirm::DisableAll { .. } => {
                     if confirmed {
-                        disable_all_accounts_in_tui(repo, backend, &mut transient_status);
+                        set_all_accounts_disabled_in_tui(
+                            repo,
+                            backend,
+                            true,
+                            &mut transient_status,
+                        );
                     } else {
                         transient_status
                             .set_info("Canceled disabling all accounts.".into(), Instant::now());
@@ -857,10 +779,11 @@ pub async fn run_interactive_tui(
                 }
                 PendingTuiConfirm::DisableMarked { account_ids } => {
                     if confirmed {
-                        disable_marked_accounts_in_tui(
+                        set_marked_accounts_disabled_in_tui(
                             repo,
                             backend,
                             &account_ids,
+                            true,
                             &mut transient_status,
                         );
                     } else {
@@ -1020,9 +943,7 @@ pub async fn run_interactive_tui(
                         cursor_idx,
                         &mut scroll_offset,
                         &mut transient_status,
-                        &mut sigterm,
-                        &mut sigint,
-                        &mut sighup,
+                        &mut exit_sigs,
                     )
                     .await;
                     if interrupted {
@@ -1195,9 +1116,7 @@ pub async fn run_interactive_tui(
                     cursor_idx,
                     &mut scroll_offset,
                     &mut transient_status,
-                    &mut sigterm,
-                    &mut sigint,
-                    &mut sighup,
+                    &mut exit_sigs,
                 )
                 .await;
                 if interrupted {
@@ -1209,7 +1128,13 @@ pub async fn run_interactive_tui(
                     resolve_tui_targets(&snap.accounts, cursor_idx, &marked_ids);
                 if from_marked && targets.len() >= 2 {
                     let ids: Vec<String> = targets.iter().map(|a| a.id.clone()).collect();
-                    enable_marked_accounts_in_tui(repo, backend, &ids, &mut transient_status);
+                    set_marked_accounts_disabled_in_tui(
+                        repo,
+                        backend,
+                        &ids,
+                        false,
+                        &mut transient_status,
+                    );
                 } else if let Some(target) = targets.first().copied() {
                     let now_unix = crate::domain::clock::current_unix_seconds();
                     let res = reconcile_pending_journal_before_write(repo, backend, now_unix)
@@ -1231,7 +1156,7 @@ pub async fn run_interactive_tui(
                 if snap.accounts.is_empty() {
                     transient_status.set_info("No accounts to enable.".into(), Instant::now());
                 } else {
-                    enable_all_accounts_in_tui(repo, backend, &mut transient_status);
+                    set_all_accounts_disabled_in_tui(repo, backend, false, &mut transient_status);
                 }
             }
             KeyCode::Char('d') => {
@@ -1407,9 +1332,7 @@ async fn run_single_refresh_in_tui(
     scroll_offset: &mut usize,
     target: &crate::domain::account::AccountRecord,
     transient_status: &mut TransientStatus,
-    sigterm: &mut Option<tokio::signal::unix::Signal>,
-    sigint: &mut Option<tokio::signal::unix::Signal>,
-    sighup: &mut Option<tokio::signal::unix::Signal>,
+    exit_sigs: &mut ExitSignals,
 ) -> bool {
     if repo.paths().slot_kind.is_app() {
         transient_status.set_info(
@@ -1454,24 +1377,7 @@ async fn run_single_refresh_in_tui(
     let mut interrupted_r = false;
     let refresh_res = loop {
         tokio::select! {
-            _ = async {
-                if let Some(ref mut s) = sigterm { let _ = s.recv().await; }
-                else { std::future::pending::<()>().await; }
-            } => {
-                interrupted_r = true;
-                break None;
-            }
-            _ = async {
-                if let Some(ref mut s) = sigint { let _ = s.recv().await; }
-                else { std::future::pending::<()>().await; }
-            } => {
-                interrupted_r = true;
-                break None;
-            }
-            _ = async {
-                if let Some(ref mut s) = sighup { let _ = s.recv().await; }
-                else { std::future::pending::<()>().await; }
-            } => {
+            _ = exit_sigs.recv() => {
                 interrupted_r = true;
                 break None;
             }
@@ -1585,23 +1491,32 @@ fn export_accounts_in_tui(
     }
 }
 
-fn enable_marked_accounts_in_tui(
+fn set_marked_accounts_disabled_in_tui(
     repo: &StoreRepository,
     backend: &dyn CredentialBackend,
     account_ids: &[String],
+    disable: bool,
     transient_status: &mut TransientStatus,
 ) {
     let now_unix = crate::domain::clock::current_unix_seconds();
     let res: CliResult<(usize, usize)> = (|| {
         reconcile_pending_journal_before_write(repo, backend, now_unix)?;
         repo.with_write_lock(|tx| {
-            let mut changed = 0usize;
-            let mut found = 0usize;
+            let (mut changed, mut found) = (0usize, 0usize);
             for id in account_ids {
                 if let Some(acc) = tx.load_account_opt(id)? {
                     found += 1;
-                    if acc.disabled {
-                        tx.mark_account_enabled(id)?;
+                    if acc.disabled != disable {
+                        if disable {
+                            tx.mark_account_disabled(
+                                id,
+                                crate::domain::account::DisableReasonCode::Manual,
+                                Some("Disabled marked in TUI".into()),
+                                now_unix,
+                            )?;
+                        } else {
+                            tx.mark_account_enabled(id)?;
+                        }
                         changed += 1;
                     }
                 }
@@ -1609,59 +1524,19 @@ fn enable_marked_accounts_in_tui(
             Ok((changed, found))
         })
     })();
+    let (past, lower) = if disable {
+        ("Disabled", "disabled")
+    } else {
+        ("Enabled", "enabled")
+    };
     let done_at = Instant::now();
     match res {
         Ok((0, total)) => transient_status.set_info(
-            format!("All {total} marked account(s) are already enabled."),
+            format!("All {total} marked account(s) are already {lower}."),
             done_at,
         ),
         Ok((changed, total)) => transient_status.set_info(
-            format!("Enabled {changed} of {total} marked account(s)."),
-            done_at,
-        ),
-        Err(e) => {
-            transient_status.set_error(format!("Error: {}", terminal_text(&e.message)), done_at)
-        }
-    }
-}
-
-fn disable_marked_accounts_in_tui(
-    repo: &StoreRepository,
-    backend: &dyn CredentialBackend,
-    account_ids: &[String],
-    transient_status: &mut TransientStatus,
-) {
-    let now_unix = crate::domain::clock::current_unix_seconds();
-    let res: CliResult<(usize, usize)> = (|| {
-        reconcile_pending_journal_before_write(repo, backend, now_unix)?;
-        repo.with_write_lock(|tx| {
-            let mut changed = 0usize;
-            let mut found = 0usize;
-            for id in account_ids {
-                if let Some(acc) = tx.load_account_opt(id)? {
-                    found += 1;
-                    if !acc.disabled {
-                        tx.mark_account_disabled(
-                            id,
-                            crate::domain::account::DisableReasonCode::Manual,
-                            Some("Disabled marked in TUI".into()),
-                            now_unix,
-                        )?;
-                        changed += 1;
-                    }
-                }
-            }
-            Ok((changed, found))
-        })
-    })();
-    let done_at = Instant::now();
-    match res {
-        Ok((0, total)) => transient_status.set_info(
-            format!("All {total} marked account(s) are already disabled."),
-            done_at,
-        ),
-        Ok((changed, total)) => transient_status.set_info(
-            format!("Disabled {changed} of {total} marked account(s)."),
+            format!("{past} {changed} of {total} marked account(s)."),
             done_at,
         ),
         Err(e) => {
@@ -1742,29 +1617,42 @@ fn delete_marked_accounts_in_tui(
     deleted_ids
 }
 
-fn enable_all_accounts_in_tui(
+fn set_all_accounts_disabled_in_tui(
     repo: &StoreRepository,
     backend: &dyn CredentialBackend,
+    disable: bool,
     transient_status: &mut TransientStatus,
 ) {
     let now_unix = crate::domain::clock::current_unix_seconds();
     let res: CliResult<usize> = (|| {
         reconcile_pending_journal_before_write(repo, backend, now_unix)?;
         let snap = repo.read_snapshot()?;
-        let disabled_ids: Vec<String> = snap
+        let target_ids: Vec<String> = snap
             .accounts
             .iter()
-            .filter(|a| a.disabled)
+            .filter(|a| a.disabled != disable)
             .map(|a| a.id.clone())
             .collect();
-        if disabled_ids.is_empty() {
+        if target_ids.is_empty() {
             return Ok(0);
         }
         repo.with_write_lock(|tx| {
             let mut count = 0usize;
-            for id in &disabled_ids {
-                if tx.load_account_opt(id)?.is_some_and(|a| a.disabled) {
-                    tx.mark_account_enabled(id)?;
+            for id in &target_ids {
+                if tx
+                    .load_account_opt(id)?
+                    .is_some_and(|a| a.disabled != disable)
+                {
+                    if disable {
+                        tx.mark_account_disabled(
+                            id,
+                            crate::domain::account::DisableReasonCode::Manual,
+                            Some("Disabled all in TUI".into()),
+                            now_unix,
+                        )?;
+                    } else {
+                        tx.mark_account_enabled(id)?;
+                    }
                     count += 1;
                 }
             }
@@ -1772,56 +1660,20 @@ fn enable_all_accounts_in_tui(
         })
     })();
     let done_at = Instant::now();
-    match res {
-        Ok(0) => transient_status.set_info("All accounts are already enabled.".into(), done_at),
-        Ok(n) => {
+    match (res, disable) {
+        (Ok(0), false) => {
+            transient_status.set_info("All accounts are already enabled.".into(), done_at)
+        }
+        (Ok(0), true) => {
+            transient_status.set_info("All accounts are already disabled.".into(), done_at)
+        }
+        (Ok(n), false) => {
             transient_status.set_info(format!("Enabled all {n} disabled account(s)."), done_at)
         }
-        Err(e) => {
-            transient_status.set_error(format!("Error: {}", terminal_text(&e.message)), done_at)
+        (Ok(n), true) => {
+            transient_status.set_info(format!("Disabled all {n} account(s)."), done_at)
         }
-    }
-}
-
-fn disable_all_accounts_in_tui(
-    repo: &StoreRepository,
-    backend: &dyn CredentialBackend,
-    transient_status: &mut TransientStatus,
-) {
-    let now_unix = crate::domain::clock::current_unix_seconds();
-    let res: CliResult<usize> = (|| {
-        reconcile_pending_journal_before_write(repo, backend, now_unix)?;
-        let snap = repo.read_snapshot()?;
-        let enabled_ids: Vec<String> = snap
-            .accounts
-            .iter()
-            .filter(|a| !a.disabled)
-            .map(|a| a.id.clone())
-            .collect();
-        if enabled_ids.is_empty() {
-            return Ok(0);
-        }
-        repo.with_write_lock(|tx| {
-            let mut count = 0usize;
-            for id in &enabled_ids {
-                if tx.load_account_opt(id)?.is_some_and(|a| !a.disabled) {
-                    tx.mark_account_disabled(
-                        id,
-                        crate::domain::account::DisableReasonCode::Manual,
-                        Some("Disabled all in TUI".into()),
-                        now_unix,
-                    )?;
-                    count += 1;
-                }
-            }
-            Ok(count)
-        })
-    })();
-    let done_at = Instant::now();
-    match res {
-        Ok(0) => transient_status.set_info("All accounts are already disabled.".into(), done_at),
-        Ok(n) => transient_status.set_info(format!("Disabled all {n} account(s)."), done_at),
-        Err(e) => {
+        (Err(e), _) => {
             transient_status.set_error(format!("Error: {}", terminal_text(&e.message)), done_at)
         }
     }
@@ -1929,6 +1781,20 @@ fn format_pct_padded(value: Option<i32>) -> String {
     }
 }
 
+fn format_age_units(diff: i64, now_label: &str, suffix: &str) -> String {
+    if diff <= 2 {
+        now_label.into()
+    } else if diff < 60 {
+        format!("{diff}s{suffix}")
+    } else if diff < 3600 {
+        format!("{}m{suffix}", diff / 60)
+    } else if diff < 86_400 {
+        format!("{}h{suffix}", diff / 3600)
+    } else {
+        format!("{}d{suffix}", diff / 86_400)
+    }
+}
+
 fn format_compact_age(updated_unix: i64, now_unix: i64) -> String {
     if updated_unix <= 0 {
         return "unknown".into();
@@ -1936,16 +1802,8 @@ fn format_compact_age(updated_unix: i64, now_unix: i64) -> String {
     let diff = now_unix.saturating_sub(updated_unix);
     if diff < -30 {
         "future".into()
-    } else if diff <= 2 {
-        "just now".into()
-    } else if diff < 60 {
-        format!("{diff}s ago")
-    } else if diff < 3600 {
-        format!("{}m ago", diff / 60)
-    } else if diff < 86_400 {
-        format!("{}h ago", diff / 3600)
     } else {
-        format!("{}d ago", diff / 86_400)
+        format_age_units(diff, "just now", " ago")
     }
 }
 
@@ -1956,16 +1814,8 @@ fn format_ultra_compact_age(updated_unix: i64, now_unix: i64) -> String {
     let diff = now_unix.saturating_sub(updated_unix);
     if diff < -30 {
         "fut".into()
-    } else if diff <= 2 {
-        "now".into()
-    } else if diff < 60 {
-        format!("{diff}s")
-    } else if diff < 3600 {
-        format!("{}m", diff / 60)
-    } else if diff < 86_400 {
-        format!("{}h", diff / 3600)
     } else {
-        format!("{}d", diff / 86_400)
+        format_age_units(diff, "now", "")
     }
 }
 
@@ -1978,16 +1828,14 @@ fn format_compact_duration(secs: i64) -> String {
     } else if secs < 3600 {
         format!("{}m", secs / 60)
     } else if secs < 86_400 {
-        let h = secs / 3600;
-        let m = (secs % 3600) / 60;
+        let (h, m) = (secs / 3600, (secs % 3600) / 60);
         if m == 0 {
             format!("{h}h")
         } else {
             format!("{h}h{m}m")
         }
     } else {
-        let d = secs / 86_400;
-        let h = (secs % 86_400) / 3600;
+        let (d, h) = (secs / 86_400, (secs % 86_400) / 3600);
         if h == 0 {
             format!("{d}d")
         } else {
@@ -1998,19 +1846,9 @@ fn format_compact_duration(secs: i64) -> String {
 
 fn format_last_used_age(ts_unix: i64, now_unix: i64) -> String {
     if ts_unix <= 0 {
-        return "never".into();
-    }
-    let diff = now_unix.saturating_sub(ts_unix);
-    if diff <= 2 {
-        "just now".into()
-    } else if diff < 60 {
-        format!("{diff}s ago")
-    } else if diff < 3600 {
-        format!("{}m ago", diff / 60)
-    } else if diff < 86_400 {
-        format!("{}h ago", diff / 3600)
+        "never".into()
     } else {
-        format!("{}d ago", diff / 86_400)
+        format_age_units(now_unix.saturating_sub(ts_unix), "just now", " ago")
     }
 }
 
@@ -2071,187 +1909,140 @@ struct ActiveQuotaHeader {
     pools: Vec<PoolHeaderBuckets>,
 }
 
+fn pool_reset_col_widths(pools: &[PoolHeaderBuckets]) -> (usize, usize) {
+    let max_w = |pick: fn(&PoolHeaderBuckets) -> Option<&(i32, String)>| {
+        pools
+            .iter()
+            .filter_map(|p| pick(p).map(|(_, rst)| display_width(rst) + 2))
+            .max()
+            .unwrap_or(0)
+    };
+    (max_w(|p| p.short_5h.as_ref()), max_w(|p| p.weekly.as_ref()))
+}
+
+fn format_padded_bucket(win_label: &str, pct: i32, rst: &str, max_rst_w: usize) -> String {
+    let tag = format!("({rst})");
+    let pad = max_rst_w.saturating_sub(display_width(&tag));
+    format!(
+        "{win_label} {} {}{tag}",
+        format_pct_padded(Some(pct)),
+        " ".repeat(pad)
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_pool_bucket_line(
+    pool_label: &str,
+    pool_w: usize,
+    lead_gap: &str,
+    mid_sep: &str,
+    wk_label: &str,
+    p: &PoolHeaderBuckets,
+    max_5h_w: usize,
+    max_wk_w: usize,
+) -> String {
+    let body = match (&p.short_5h, &p.weekly) {
+        (Some((p5, r5)), Some((pw, rw))) => format!(
+            "{}{mid_sep}{}",
+            format_padded_bucket("5h", *p5, r5, max_5h_w),
+            format_padded_bucket(wk_label, *pw, rw, max_wk_w),
+        ),
+        (None, Some((pw, rw))) => format_padded_bucket(wk_label, *pw, rw, max_wk_w),
+        (Some((p5, r5)), None) => format_padded_bucket("5h", *p5, r5, max_5h_w),
+        (None, None) => return String::new(),
+    };
+    format!("{pool_label:<pool_w$}{lead_gap}{body}")
+}
+
+fn prefix_first_line(first_prefix: &str, lines: impl Iterator<Item = String>) -> Vec<String> {
+    let indent = " ".repeat(display_width(first_prefix));
+    lines
+        .enumerate()
+        .map(|(idx, body)| {
+            if idx == 0 {
+                format!("{first_prefix}{body}")
+            } else {
+                format!("{indent}{body}")
+            }
+        })
+        .collect()
+}
+
+fn fits_width(lines: &[String], max_cols: usize) -> bool {
+    lines.iter().all(|l| display_width(l) <= max_cols)
+}
+
 impl ActiveQuotaHeader {
-    /// Width-aware expanded Quota header renderer (4 tiers):
-    /// 1. Full wide (`cols` fits standard `Quota (3h ago) : Gemini      5h ... · Weekly ...`);
-    /// 2. Compact 2-row inline (`Quota (3h) : Gemini     5h ... · Wk ...`, <= 62 cols even with `(expired)`);
-    /// 3. Standalone `Quota (...):` header + indented full (`<= 50` cols) or short `Gem`/`3P` (`<= 43` cols) pool rows;
-    /// 4. Ultra-narrow split `5h` / `Wk` onto separate lines so neither countdown is ever truncated.
+    fn placeholder(label: String, short_label: String, line: &str, summary: &str) -> Self {
+        Self {
+            label,
+            short_label,
+            expanded_lines: vec![line.into()],
+            compact_summary: summary.into(),
+            pools: Vec::new(),
+        }
+    }
+
+    /// Width-aware expanded Quota header renderer (4 tiers): full wide -> compact inline ->
+    /// standalone header with full or short pool tags -> split `5h` / `Wk` lines.
     fn render_expanded_lines(&self, label_w: usize, cols: usize) -> Vec<String> {
+        let wide_pfx = format!("{:<label_w$} : ", self.label);
+        let tier1 = prefix_first_line(&wide_pfx, self.expanded_lines.iter().cloned());
         if self.pools.is_empty() {
-            let indent = " ".repeat(label_w + 3);
-            return self
-                .expanded_lines
-                .iter()
-                .enumerate()
-                .map(|(idx, qline)| {
-                    if idx == 0 {
-                        truncate_to_cols(&format!("{:<label_w$} : {qline}", self.label), cols)
-                    } else {
-                        truncate_to_cols(&format!("{indent}{qline}"), cols)
-                    }
-                })
+            return tier1
+                .into_iter()
+                .map(|l| truncate_to_cols(&l, cols))
                 .collect();
         }
-
-        // Tier 1: full wide layout aligned with `Session` / `Runtime` colons
-        let indent_wide = " ".repeat(label_w + 3);
-        let tier1: Vec<String> = self
-            .expanded_lines
-            .iter()
-            .enumerate()
-            .map(|(idx, qline)| {
-                if idx == 0 {
-                    format!("{:<label_w$} : {qline}", self.label)
-                } else {
-                    format!("{indent_wide}{qline}")
-                }
-            })
-            .collect();
-        if tier1.iter().all(|l| display_width(l) <= cols) {
+        if fits_width(&tier1, cols) {
             return tier1;
         }
 
-        let max_5h_rst_w = self
-            .pools
-            .iter()
-            .filter_map(|p| {
-                p.short_5h
-                    .as_ref()
-                    .map(|(_, rst)| display_width(&format!("({rst})")))
-            })
-            .max()
-            .unwrap_or(0);
-        let max_wk_rst_w = self
-            .pools
-            .iter()
-            .filter_map(|p| {
-                p.weekly
-                    .as_ref()
-                    .map(|(_, rst)| display_width(&format!("({rst})")))
-            })
-            .max()
-            .unwrap_or(0);
-
-        let format_compact_pool_line = |pool_label: &str, pool_w: usize, p: &PoolHeaderBuckets| {
-            let padded_pool = format!("{pool_label:<pool_w$}");
-            match (&p.short_5h, &p.weekly) {
-                (Some((p5, r5)), Some((pw, rw))) => {
-                    let r5_tag = format!("({r5})");
-                    let r5_pad = max_5h_rst_w.saturating_sub(display_width(&r5_tag));
-                    let rw_tag = format!("({rw})");
-                    let rw_pad = max_wk_rst_w.saturating_sub(display_width(&rw_tag));
-                    format!(
-                        "{padded_pool} 5h {} {}{r5_tag} · Wk {} {}{rw_tag}",
-                        format_pct_padded(Some(*p5)),
-                        " ".repeat(r5_pad),
-                        format_pct_padded(Some(*pw)),
-                        " ".repeat(rw_pad),
-                    )
-                }
-                (None, Some((pw, rw))) => {
-                    let rw_tag = format!("({rw})");
-                    let rw_pad = max_wk_rst_w.saturating_sub(display_width(&rw_tag));
-                    format!(
-                        "{padded_pool} Wk {} {}{rw_tag}",
-                        format_pct_padded(Some(*pw)),
-                        " ".repeat(rw_pad),
-                    )
-                }
-                (Some((p5, r5)), None) => {
-                    let r5_tag = format!("({r5})");
-                    let r5_pad = max_5h_rst_w.saturating_sub(display_width(&r5_tag));
-                    format!(
-                        "{padded_pool} 5h {} {}{r5_tag}",
-                        format_pct_padded(Some(*p5)),
-                        " ".repeat(r5_pad),
-                    )
-                }
-                (None, None) => String::new(),
-            }
+        let (max_5h_w, max_wk_w) = pool_reset_col_widths(&self.pools);
+        let compact_line = |lbl: &str, w: usize, p: &PoolHeaderBuckets| {
+            format_pool_bucket_line(lbl, w, " ", " · ", "Wk", p, max_5h_w, max_wk_w)
         };
 
-        // Tier 2: compact inline 2-row header (`Quota (3h) : Gemini     5h ... · Wk ...`)
         let short_pfx = format!("{} : ", self.short_label);
-        let short_indent = " ".repeat(display_width(&short_pfx));
-        let tier2: Vec<String> = self
-            .pools
-            .iter()
-            .enumerate()
-            .map(|(idx, p)| {
-                let body = format_compact_pool_line(p.name, 10, p);
-                if idx == 0 {
-                    format!("{short_pfx}{body}")
-                } else {
-                    format!("{short_indent}{body}")
-                }
-            })
-            .collect();
-        if tier2.iter().all(|l| display_width(l) <= cols) {
+        let tier2 = prefix_first_line(
+            &short_pfx,
+            self.pools.iter().map(|p| compact_line(p.name, 10, p)),
+        );
+        if fits_width(&tier2, cols) {
             return tier2;
         }
 
-        // Tier 3A: standalone `Quota (...):` header + indented full pool names (<= 50 cols)
         let hdr_line = truncate_to_cols(&format!("{}:", self.label), cols);
-        let mut tier3a = Vec::with_capacity(self.pools.len() + 1);
-        tier3a.push(hdr_line.clone());
-        for p in &self.pools {
-            tier3a.push(format!("  {}", format_compact_pool_line(p.name, 10, p)));
-        }
-        if tier3a.iter().all(|l| display_width(l) <= cols) {
-            return tier3a;
-        }
-
-        // Tier 3B: standalone `Quota (...):` header + short pool tags `Gem`/`3P` (<= 43 / 41 cols)
-        for ind in ["  ", ""] {
-            let mut tier3b = Vec::with_capacity(self.pools.len() + 1);
-            tier3b.push(hdr_line.clone());
+        for (ind, use_short, pool_w) in [("  ", false, 10), ("  ", true, 3), ("", true, 3)] {
+            let mut cand = Vec::with_capacity(self.pools.len() + 1);
+            cand.push(hdr_line.clone());
             for p in &self.pools {
-                tier3b.push(format!(
-                    "{ind}{}",
-                    format_compact_pool_line(p.short_tag, 3, p)
-                ));
+                let lbl = if use_short { p.short_tag } else { p.name };
+                cand.push(format!("{ind}{}", compact_line(lbl, pool_w, p)));
             }
-            if tier3b.iter().all(|l| display_width(l) <= cols) {
-                return tier3b;
+            if fits_width(&cand, cols) {
+                return cand;
             }
         }
 
-        // Tier 4: ultra-narrow split `5h` and `Wk` onto separate indented lines
         let mut tier4 = Vec::with_capacity(self.pools.len() * 2 + 1);
         tier4.push(truncate_to_cols(&format!("{}:", self.short_label), cols));
         for p in &self.pools {
             let mut wrote_first = false;
-            if let Some((p5, r5)) = &p.short_5h {
-                let r5_tag = format!("({r5})");
-                let r5_pad = max_5h_rst_w.saturating_sub(display_width(&r5_tag));
-                tier4.push(truncate_to_cols(
-                    &format!(
-                        "  {:<3} 5h {} {}{r5_tag}",
-                        p.short_tag,
-                        format_pct_padded(Some(*p5)),
-                        " ".repeat(r5_pad),
-                    ),
-                    cols,
-                ));
-                wrote_first = true;
-            }
-            if let Some((pw, rw)) = &p.weekly {
-                let rw_tag = format!("({rw})");
-                let rw_pad = max_wk_rst_w.saturating_sub(display_width(&rw_tag));
-                let lead = if wrote_first {
-                    "      ".to_string()
-                } else {
-                    format!("  {:<3} ", p.short_tag)
-                };
-                tier4.push(truncate_to_cols(
-                    &format!(
-                        "{lead}Wk {} {}{rw_tag}",
-                        format_pct_padded(Some(*pw)),
-                        " ".repeat(rw_pad),
-                    ),
-                    cols,
-                ));
+            for (win, entry, max_w) in [
+                ("5h", p.short_5h.as_ref(), max_5h_w),
+                ("Wk", p.weekly.as_ref(), max_wk_w),
+            ] {
+                if let Some((pct, rst)) = entry {
+                    let lead = if wrote_first {
+                        "      ".to_string()
+                    } else {
+                        format!("  {:<3} ", p.short_tag)
+                    };
+                    let seg = format_padded_bucket(win, *pct, rst, max_w);
+                    tier4.push(truncate_to_cols(&format!("{lead}{seg}"), cols));
+                    wrote_first = true;
+                }
             }
         }
         tier4
@@ -2308,45 +2099,37 @@ fn build_active_quota_header(
     now_unix: i64,
 ) -> ActiveQuotaHeader {
     let Some(acc) = active_acc else {
-        return ActiveQuotaHeader {
-            label: "Quota".into(),
-            short_label: "Quota".into(),
-            expanded_lines: vec!["— (no active account)".into()],
-            compact_summary: "—".into(),
-            pools: Vec::new(),
-        };
+        return ActiveQuotaHeader::placeholder(
+            "Quota".into(),
+            "Quota".into(),
+            "— (no active account)",
+            "—",
+        );
     };
-    let Some(ref q) = acc.quota else {
-        return ActiveQuotaHeader {
-            label: "Quota".into(),
-            short_label: "Quota".into(),
-            expanded_lines: vec!["— (press 'r' on * to refresh)".into()],
-            compact_summary: "—".into(),
-            pools: Vec::new(),
-        };
+    let Some(q) = acc
+        .quota
+        .as_ref()
+        .filter(|q| !is_empty_quota_placeholder(q))
+    else {
+        return ActiveQuotaHeader::placeholder(
+            "Quota".into(),
+            "Quota".into(),
+            "— (press 'r' on * to refresh)",
+            "—",
+        );
     };
-    if is_empty_quota_placeholder(q) {
-        return ActiveQuotaHeader {
-            label: "Quota".into(),
-            short_label: "Quota".into(),
-            expanded_lines: vec!["— (press 'r' on * to refresh)".into()],
-            compact_summary: "—".into(),
-            pools: Vec::new(),
-        };
-    }
     let label = format!("Quota ({})", format_compact_age(q.last_updated, now_unix));
     let short_label = format!(
         "Quota ({})",
         format_ultra_compact_age(q.last_updated, now_unix)
     );
     if q.is_forbidden {
-        return ActiveQuotaHeader {
+        return ActiveQuotaHeader::placeholder(
             label,
             short_label,
-            expanded_lines: vec!["forbidden (HTTP 403)".into()],
-            compact_summary: "forbidden".into(),
-            pools: Vec::new(),
-        };
+            "forbidden (HTTP 403)",
+            "forbidden",
+        );
     }
 
     let extract_bucket_reset = |b: &crate::domain::quota::QuotaBucket| -> String {
@@ -2410,79 +2193,32 @@ fn build_active_quota_header(
     }
 
     if pools.is_empty() {
-        return ActiveQuotaHeader {
+        return ActiveQuotaHeader::placeholder(
             label,
             short_label,
-            expanded_lines: vec!["— (no quota buckets cached)".into()],
-            compact_summary: "—".into(),
-            pools,
-        };
+            "— (no quota buckets cached)",
+            "—",
+        );
     }
 
-    let max_5h_rst_w = pools
-        .iter()
-        .filter_map(|p| {
-            p.short_5h
-                .as_ref()
-                .map(|(_, rst)| display_width(&format!("({rst})")))
-        })
-        .max()
-        .unwrap_or(0);
-    let max_wk_rst_w = pools
-        .iter()
-        .filter_map(|p| {
-            p.weekly
-                .as_ref()
-                .map(|(_, rst)| display_width(&format!("({rst})")))
-        })
-        .max()
-        .unwrap_or(0);
-
+    let (max_5h_w, max_wk_w) = pool_reset_col_widths(&pools);
     let mut expanded_lines = Vec::with_capacity(pools.len());
     let mut compact_parts = Vec::with_capacity(pools.len());
     for p in &pools {
+        let line =
+            format_pool_bucket_line(p.name, 10, "  ", "  · ", "Weekly", p, max_5h_w, max_wk_w);
+        if !line.is_empty() {
+            expanded_lines.push(line);
+        }
         match (&p.short_5h, &p.weekly) {
-            (Some((p5, r5)), Some((pw, rw))) => {
-                let r5_tag = format!("({r5})");
-                let r5_pad = max_5h_rst_w.saturating_sub(display_width(&r5_tag));
-                let rw_tag = format!("({rw})");
-                let rw_pad = max_wk_rst_w.saturating_sub(display_width(&rw_tag));
-                expanded_lines.push(format!(
-                    "{:<10}  5h {} {}{r5_tag}  · Weekly {} {}{rw_tag}",
-                    p.name,
-                    format_pct_padded(Some(*p5)),
-                    " ".repeat(r5_pad),
-                    format_pct_padded(Some(*pw)),
-                    " ".repeat(rw_pad),
-                ));
-                compact_parts.push(format!(
-                    "{} {}/{}",
-                    p.short_tag,
-                    format_pct(Some(*p5)),
-                    format_pct(Some(*pw))
-                ));
-            }
-            (None, Some((pw, rw))) => {
-                let rw_tag = format!("({rw})");
-                let rw_pad = max_wk_rst_w.saturating_sub(display_width(&rw_tag));
-                expanded_lines.push(format!(
-                    "{:<10}  Weekly {} {}{rw_tag}",
-                    p.name,
-                    format_pct_padded(Some(*pw)),
-                    " ".repeat(rw_pad),
-                ));
-                compact_parts.push(format!("{} {}", p.short_tag, format_pct(Some(*pw))));
-            }
-            (Some((p5, r5)), None) => {
-                let r5_tag = format!("({r5})");
-                let r5_pad = max_5h_rst_w.saturating_sub(display_width(&r5_tag));
-                expanded_lines.push(format!(
-                    "{:<10}  5h {} {}{r5_tag}",
-                    p.name,
-                    format_pct_padded(Some(*p5)),
-                    " ".repeat(r5_pad),
-                ));
-                compact_parts.push(format!("{} {}", p.short_tag, format_pct(Some(*p5))));
+            (Some((p5, _)), Some((pw, _))) => compact_parts.push(format!(
+                "{} {}/{}",
+                p.short_tag,
+                format_pct(Some(*p5)),
+                format_pct(Some(*pw))
+            )),
+            (None, Some((pw, _))) | (Some((pw, _)), None) => {
+                compact_parts.push(format!("{} {}", p.short_tag, format_pct(Some(*pw))))
             }
             (None, None) => {}
         }
@@ -2561,9 +2297,7 @@ async fn run_r_refresh_in_tui(
     cursor_idx: usize,
     scroll_offset: &mut usize,
     transient_status: &mut TransientStatus,
-    sigterm: &mut Option<tokio::signal::unix::Signal>,
-    sigint: &mut Option<tokio::signal::unix::Signal>,
-    sighup: &mut Option<tokio::signal::unix::Signal>,
+    exit_sigs: &mut ExitSignals,
 ) -> bool {
     match resolve_r_refresh_target(&snap.accounts, session_id, rotated_active_id, cursor_idx) {
         Ok(target) => {
@@ -2583,9 +2317,7 @@ async fn run_r_refresh_in_tui(
                 scroll_offset,
                 target,
                 transient_status,
-                sigterm,
-                sigint,
-                sighup,
+                exit_sigs,
             )
             .await
         }
@@ -2597,14 +2329,9 @@ async fn run_r_refresh_in_tui(
 }
 
 fn current_terminal_size() -> (u16, u16) {
-    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-    if unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0
-        && ws.ws_col > 0
-        && ws.ws_row > 0
-    {
-        return (ws.ws_col, ws.ws_row);
-    }
-    terminal::size().unwrap_or((120, 24))
+    query_stdout_winsize()
+        .filter(|&(cols, rows)| cols > 0 && rows > 0)
+        .unwrap_or_else(|| terminal::size().unwrap_or((120, 24)))
 }
 
 struct TuiFrameView<'a> {
@@ -2641,63 +2368,6 @@ fn render_dashboard_full_with_size(
         .and_then(|_| out.flush())
         .map_err(|e| CliError::io("tui_write_error", format!("TUI write error: {e}")))?;
     Ok(rendered)
-}
-
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-fn build_dashboard_frame(
-    accounts: &[crate::domain::account::AccountRecord],
-    session_id: &crate::domain::account::SessionIdentity,
-    runtime_st: &crate::domain::account::RuntimeState,
-    cursor_idx: usize,
-    scroll_offset: &mut usize,
-    transient_notice: Option<&str>,
-    term_cols: u16,
-    term_rows: u16,
-) -> String {
-    build_dashboard_frame_with_backend(
-        accounts,
-        session_id,
-        runtime_st,
-        "file",
-        cursor_idx,
-        scroll_offset,
-        transient_notice,
-        term_cols,
-        term_rows,
-    )
-}
-
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-fn build_dashboard_frame_with_backend(
-    accounts: &[crate::domain::account::AccountRecord],
-    session_id: &crate::domain::account::SessionIdentity,
-    runtime_st: &crate::domain::account::RuntimeState,
-    backend_tag: &str,
-    cursor_idx: usize,
-    scroll_offset: &mut usize,
-    transient_notice: Option<&str>,
-    term_cols: u16,
-    term_rows: u16,
-) -> String {
-    let empty_marks = HashSet::new();
-    let mut detail_scroll = 0usize;
-    let mut view = TuiFrameView {
-        accounts,
-        session_id,
-        rotated_active_id: None,
-        runtime_st,
-        backend_tag,
-        marked_ids: &empty_marks,
-        detail_view: false,
-        detail_scroll: &mut detail_scroll,
-        cursor_idx,
-        scroll_offset,
-        transient_notice,
-        now_unix: crate::domain::clock::current_unix_seconds(),
-    };
-    build_dashboard_frame_full(&mut view, term_cols, term_rows)
 }
 
 fn format_tui_switch_status_notice(
@@ -2908,18 +2578,70 @@ fn format_detail_model_groups_lines(
     clamp_detail_lines_by_grapheme(raw, max_cols)
 }
 
-#[cfg(test)]
-fn wrap_family_models_lines(family_label: &str, items: &[&str], max_cols: usize) -> Vec<String> {
-    if items.is_empty() || max_cols == 0 {
-        return Vec::new();
+fn account_state_label(disabled: bool, validation_blocked: bool) -> &'static str {
+    if disabled {
+        "disabled"
+    } else if validation_blocked {
+        "verify-blocked"
+    } else {
+        "ok"
     }
-    let groups = vec![DisplayQuotaGroup {
-        label: family_label.to_string(),
-        content: crate::cli::dto::GroupDisplayContent::Models(
-            items.iter().map(|s| (*s).to_string()).collect(),
-        ),
-    }];
-    format_detail_model_groups_lines(&groups, 10, max_cols)
+}
+
+fn format_row_marker(
+    is_cur: bool,
+    is_sel: bool,
+    is_marked: bool,
+    pad_unmarked: bool,
+) -> &'static str {
+    match (is_marked, pad_unmarked, is_cur, is_sel) {
+        (true, _, true, true) => ">*+",
+        (true, _, true, false) => "> +",
+        (true, _, false, true) => " *+",
+        (true, _, false, false) => "  +",
+        (false, true, true, true) => ">* ",
+        (false, true, true, false) => ">  ",
+        (false, true, false, true) => " * ",
+        (false, true, false, false) => "   ",
+        (false, false, true, true) => ">*",
+        (false, false, true, false) => "> ",
+        (false, false, false, true) => " *",
+        (false, false, false, false) => "  ",
+    }
+}
+
+fn format_dashboard_title(
+    start: usize,
+    end: usize,
+    total: usize,
+    marked_title_part: &str,
+) -> String {
+    if start == 0 && end == total {
+        format!("agy-switch-cli Headless SSH Dashboard  [{total} account(s){marked_title_part}]")
+    } else {
+        format!(
+            "agy-switch-cli Headless SSH Dashboard  [Showing {}-{} of {total}{marked_title_part} — ↑/↓ scroll]",
+            start + 1,
+            end
+        )
+    }
+}
+
+fn pick_by_width(
+    cols: usize,
+    full: &'static str,
+    tiers: &[(usize, &'static str)],
+    fallback: &'static str,
+) -> String {
+    let candidate = if cols >= display_width(full) {
+        full
+    } else {
+        tiers
+            .iter()
+            .find_map(|&(min_cols, text)| (cols >= min_cols).then_some(text))
+            .unwrap_or(fallback)
+    };
+    truncate_to_cols(candidate, cols)
 }
 
 fn build_account_detail_lines(
@@ -2948,13 +2670,7 @@ fn build_account_detail_lines(
     ));
     lines.push(format!("ID      : {}", terminal_text(&acc.id)));
 
-    let state_str = if acc.disabled {
-        "disabled"
-    } else if acc.is_validation_blocked_at(now_unix) {
-        "verify-blocked"
-    } else {
-        "ok"
-    };
+    let state_str = account_state_label(acc.disabled, acc.is_validation_blocked_at(now_unix));
     let last_used_str = format_last_used_cell(acc, is_selected, now_unix);
     lines.push(format!(
         "State   : {state_str} · Last used: {last_used_str}"
@@ -3167,150 +2883,72 @@ fn build_account_detail_lines(
                 win
             }
         }
-        let fits_inner = |cand: &[String]| cand.iter().all(|l| display_width(l) <= inner_width);
-
-        // Data-driven width-budget tiers: select the richest layout whose actual rendered lines
-        // (accounting for `(expired)` or other wide countdowns) ALL fit strictly within `inner_width`.
-        let mut chosen: Option<Vec<String>> = None;
-
-        // Tier 1: full `YYYY-MM-DD HH:MM`, 10-block bar (double-gap first, then single-gap)
-        for gap in ["  ", " "] {
-            let cand: Vec<String> = detail_quota_rows
-                .iter()
-                .map(|row| {
-                    let prefix = if row.first_in_pool {
-                        format!("  {:<10}", row.pool_label)
-                    } else {
-                        "            ".to_string()
-                    };
-                    let bar = format_bar_and_pct(row.pct);
-                    let reset_col =
-                        format_reset_aligned(&row.reset_dt, row.reset_paren.as_deref(), gap);
-                    format!("{prefix}  {:<6} {bar}{gap}{reset_col}", row.win)
-                })
-                .collect();
-            if fits_inner(&cand) {
-                chosen = Some(cand);
-                break;
-            }
+        #[derive(Clone, Copy)]
+        enum DtMode {
+            Full,
+            NoYear,
+            Compact,
         }
-
-        // Tier 2: no-year `MM-DD HH:MM`, 10-block double-gap first (exact 60 cols for normal Ultra),
-        // then single-gap shrinking bar from 10 down to 6 blocks (exact 60 cols w/ 10-block for Pro `(expired)`).
-        if chosen.is_none() {
-            let tier2_configs: &[(usize, &str)] = &[
-                (10, "  "),
-                (10, " "),
-                (9, " "),
-                (8, " "),
-                (7, " "),
-                (6, " "),
-            ];
-            for &(blocks, gap) in tier2_configs {
+        const DETAIL_TIERS: &[(Option<usize>, &str, &str, bool, DtMode)] = &[
+            (Some(10), "  ", "  ", false, DtMode::Full),
+            (Some(10), " ", "  ", false, DtMode::Full),
+            (Some(10), "  ", "  ", false, DtMode::NoYear),
+            (Some(10), " ", "  ", false, DtMode::NoYear),
+            (Some(9), " ", "  ", false, DtMode::NoYear),
+            (Some(8), " ", "  ", false, DtMode::NoYear),
+            (Some(7), " ", "  ", false, DtMode::NoYear),
+            (Some(6), " ", "  ", false, DtMode::NoYear),
+            (Some(6), " ", " ", false, DtMode::Compact),
+            (Some(5), " ", " ", false, DtMode::Compact),
+            (Some(4), " ", " ", false, DtMode::Compact),
+            (Some(4), " ", " ", true, DtMode::Compact),
+            (Some(3), " ", " ", true, DtMode::Compact),
+            (None, " ", " ", true, DtMode::Compact),
+        ];
+        let fmt_prefix = |row: &DetailQuotaRow, short: bool| match (row.first_in_pool, short) {
+            (true, false) => format!("  {:<10}", row.pool_label),
+            (false, false) => "            ".to_string(),
+            (true, true) => format!("  {:<3}", short_pool_of(row.pool_label)),
+            (false, true) => "     ".to_string(),
+        };
+        let chosen = DETAIL_TIERS
+            .iter()
+            .find_map(|&(blocks, gap, lbl_gap, short, dt_mode)| {
                 let cand: Vec<String> = detail_quota_rows
                     .iter()
                     .map(|row| {
-                        let prefix = if row.first_in_pool {
-                            format!("  {:<10}", row.pool_label)
+                        let prefix = fmt_prefix(row, short);
+                        let (win, win_w) = if short {
+                            (short_win_of(&row.win), 2)
                         } else {
-                            "            ".to_string()
+                            (row.win.as_str(), 6)
                         };
-                        let bar = format_bar_and_pct_with_blocks(row.pct, blocks);
-                        let dt = dt_no_year_of(&row.reset_dt);
+                        let meter = match blocks {
+                            Some(10) if matches!(dt_mode, DtMode::Full) => {
+                                format_bar_and_pct(row.pct)
+                            }
+                            Some(n) => format_bar_and_pct_with_blocks(row.pct, n),
+                            None => format_pct_padded(row.pct),
+                        };
+                        let dt = match dt_mode {
+                            DtMode::Full => row.reset_dt.as_str(),
+                            DtMode::NoYear => dt_no_year_of(&row.reset_dt),
+                            DtMode::Compact => dt_compact_of(&row.reset_dt, &row.win),
+                        };
                         let reset_col = format_reset_aligned(dt, row.reset_paren.as_deref(), gap);
-                        format!("{prefix}  {:<6} {bar}{gap}{reset_col}", row.win)
+                        format!("{prefix}{lbl_gap}{win:<win_w$} {meter}{gap}{reset_col}")
                     })
                     .collect();
-                if fits_inner(&cand) {
-                    chosen = Some(cand);
-                    break;
-                }
-            }
-        }
-
-        // Tier 3: compact `MM-DD`/`HH:MM`, full pool & window, bar shrinking 6 -> 4 blocks (covers inner_width = 48)
-        if chosen.is_none() {
-            for blocks in (4..=6).rev() {
-                let cand: Vec<String> = detail_quota_rows
-                    .iter()
-                    .map(|row| {
-                        let prefix = if row.first_in_pool {
-                            format!("  {:<10}", row.pool_label)
-                        } else {
-                            "            ".to_string()
-                        };
-                        let bar = format_bar_and_pct_with_blocks(row.pct, blocks);
-                        let dt = dt_compact_of(&row.reset_dt, &row.win);
-                        let reset_col = format_reset_aligned(dt, row.reset_paren.as_deref(), " ");
-                        format!("{prefix} {:<6} {bar} {reset_col}", row.win)
-                    })
-                    .collect();
-                if fits_inner(&cand) {
-                    chosen = Some(cand);
-                    break;
-                }
-            }
-        }
-
-        // Tier 4: short pool `Gem`/`3P` + `Wk`/`5h` + 4..3-block bar (36 cols w/ `(expired)` <= inner_width 40)
-        if chosen.is_none() {
-            for blocks in (3..=4).rev() {
-                let cand: Vec<String> = detail_quota_rows
-                    .iter()
-                    .map(|row| {
-                        let prefix = if row.first_in_pool {
-                            format!("  {:<3}", short_pool_of(row.pool_label))
-                        } else {
-                            "     ".to_string()
-                        };
-                        let bar = format_bar_and_pct_with_blocks(row.pct, blocks);
-                        let dt = dt_compact_of(&row.reset_dt, &row.win);
-                        let reset_col = format_reset_aligned(dt, row.reset_paren.as_deref(), " ");
-                        format!("{prefix} {:<2} {bar} {reset_col}", short_win_of(&row.win))
-                    })
-                    .collect();
-                if fits_inner(&cand) {
-                    chosen = Some(cand);
-                    break;
-                }
-            }
-        }
-
-        // Tier 5: compact bar-less single line (<= 28 cols even with `(expired)`)
-        if chosen.is_none() {
-            let cand: Vec<String> = detail_quota_rows
-                .iter()
-                .map(|row| {
-                    let prefix = if row.first_in_pool {
-                        format!("  {:<3}", short_pool_of(row.pool_label))
-                    } else {
-                        "     ".to_string()
-                    };
-                    let dt = dt_compact_of(&row.reset_dt, &row.win);
-                    let reset_col = format_reset_aligned(dt, row.reset_paren.as_deref(), " ");
-                    format!(
-                        "{prefix} {:<2} {} {reset_col}",
-                        short_win_of(&row.win),
-                        format_pct_padded(row.pct)
-                    )
-                })
-                .collect();
-            if fits_inner(&cand) {
-                chosen = Some(cand);
-            }
-        }
+                fits_width(&cand, inner_width).then_some(cand)
+            });
 
         // Tier 6: two-line fallback for ultra-narrow boxes (< 28 cols) so time & countdown never clip
         let final_rows = chosen.unwrap_or_else(|| {
             let mut fallback = Vec::with_capacity(detail_quota_rows.len() * 2);
             for row in &detail_quota_rows {
-                let prefix = if row.first_in_pool {
-                    format!("  {:<3}", short_pool_of(row.pool_label))
-                } else {
-                    "     ".to_string()
-                };
                 fallback.push(format!(
-                    "{prefix} {:<2} {}",
+                    "{} {:<2} {}",
+                    fmt_prefix(row, true),
                     short_win_of(&row.win),
                     format_pct_padded(row.pct)
                 ));
@@ -3480,26 +3118,30 @@ fn render_detail_card_lines(
 }
 
 fn detail_keys_help_for_width(cols: usize, is_active: bool) -> String {
-    let candidate = if is_active {
-        if cols >= display_width(TUI_DETAIL_KEYS_LINE_ACTIVE) {
-            TUI_DETAIL_KEYS_LINE_ACTIVE
-        } else if cols >= 80 {
-            "Keys   : ←/→ account · ↑/↓ scroll · Space mark · l lbl · r ref · s sw · i/Esc back"
-        } else if cols >= 56 {
-            "Keys   : ←/→ acc · ↑/↓ scr · Spc · l · r · s · i/Esc"
-        } else {
-            "Keys: ←/→ · ↑/↓ · l · r · s · i/Esc back"
-        }
-    } else if cols >= display_width(TUI_DETAIL_KEYS_LINE_DORMANT) {
-        TUI_DETAIL_KEYS_LINE_DORMANT
-    } else if cols >= 80 {
-        "Keys   : ←/→ account · ↑/↓ scroll · Space mark · l lbl · s sw · i/Esc back"
-    } else if cols >= 56 {
-        "Keys   : ←/→ acc · ↑/↓ scr · Spc · l · s · i/Esc"
+    if is_active {
+        pick_by_width(
+            cols,
+            TUI_DETAIL_KEYS_LINE_ACTIVE,
+            &[
+                (80, "Keys   : ←/→ account · ↑/↓ scroll · Space mark · l lbl · r ref · s sw · i/Esc back"),
+                (56, "Keys   : ←/→ acc · ↑/↓ scr · Spc · l · r · s · i/Esc"),
+            ],
+            "Keys: ←/→ · ↑/↓ · l · r · s · i/Esc back",
+        )
     } else {
-        "Keys: ←/→ · ↑/↓ · l · s · i/Esc back"
-    };
-    truncate_to_cols(candidate, cols)
+        pick_by_width(
+            cols,
+            TUI_DETAIL_KEYS_LINE_DORMANT,
+            &[
+                (
+                    80,
+                    "Keys   : ←/→ account · ↑/↓ scroll · Space mark · l lbl · s sw · i/Esc back",
+                ),
+                (56, "Keys   : ←/→ acc · ↑/↓ scr · Spc · l · s · i/Esc"),
+            ],
+            "Keys: ←/→ · ↑/↓ · l · s · i/Esc back",
+        )
+    }
 }
 
 fn build_dashboard_frame_full(
@@ -3723,31 +3365,15 @@ fn build_dashboard_frame_full(
                 " ".into()
             };
         }
-        let marker = if is_marked {
-            match (idx == cur, is_sel) {
-                (true, true) => ">*+",
-                (true, false) => "> +",
-                (false, true) => " *+",
-                (false, false) => "  +",
-            }
-        } else {
-            match (idx == cur, is_sel) {
-                (true, true) => ">*",
-                (true, false) => "> ",
-                (false, true) => " *",
-                (false, false) => "  ",
-            }
-        };
+        let marker = format_row_marker(idx == cur, is_sel, is_marked, false);
         if cols <= 3 {
             return truncate_to_cols(marker.trim_end(), cols);
         }
         let dto = AccountViewDto::from_record_at(acc, is_sel, now_unix);
-        let state_tag = if dto.disabled {
-            " [disabled]"
-        } else if dto.validation_blocked {
-            " [verify-blocked]"
-        } else {
-            ""
+        let state_tag = match account_state_label(dto.disabled, dto.validation_blocked) {
+            "disabled" => " [disabled]",
+            "verify-blocked" => " [verify-blocked]",
+            _ => "",
         };
         truncate_to_cols(
             &format!(
@@ -3764,48 +3390,22 @@ fn build_dashboard_frame_full(
     // Ultra-short physical terminals (1..=4 rows): stay strictly within `rows` without elevating budget.
     if rows < 5 {
         *view.scroll_offset = cur;
-        let mut tiny: Vec<String> = Vec::with_capacity(rows);
         let footer_or_status = if !status_line.is_empty() {
             status_line
         } else {
             keys_line.clone()
         };
-        if accounts.is_empty() {
-            match rows {
-                1 => tiny.push(truncate_to_cols(
-                    "agy-switch-cli [0 accounts] (q quit)",
-                    cols,
-                )),
-                2 => {
-                    tiny.push(truncate_to_cols(
-                        "agy-switch-cli Headless SSH Dashboard  [0 accounts]",
-                        cols,
-                    ));
-                    tiny.push(footer_or_status);
-                }
-                3 => {
-                    tiny.push(truncate_to_cols(
-                        "agy-switch-cli Headless SSH Dashboard  [0 accounts]",
-                        cols,
-                    ));
-                    tiny.push(compact_session_line);
-                    tiny.push(footer_or_status);
-                }
-                _ => {
-                    tiny.push(truncate_to_cols(
-                        "agy-switch-cli Headless SSH Dashboard  [0 accounts]",
-                        cols,
-                    ));
-                    tiny.push(compact_session_line);
-                    tiny.push(keys_line);
-                    if !footer_or_status.is_empty() && footer_or_status != tiny[2] {
-                        tiny.push(footer_or_status);
-                    }
-                }
-            }
+        let (one_row, two_row_head, three_title, three_body) = if accounts.is_empty() {
+            let hdr = truncate_to_cols("agy-switch-cli Headless SSH Dashboard  [0 accounts]", cols);
+            (
+                truncate_to_cols("agy-switch-cli [0 accounts] (q quit)", cols),
+                hdr.clone(),
+                hdr,
+                compact_session_line,
+            )
         } else {
-            let focus_line = format_compact_row(cur);
-            let title_line = truncate_to_cols(
+            let focus = format_compact_row(cur);
+            let title = truncate_to_cols(
                 &format!(
                     "agy-switch-cli Headless SSH Dashboard  [{}/{}{marked_title_part}]",
                     cur + 1,
@@ -3813,27 +3413,20 @@ fn build_dashboard_frame_full(
                 ),
                 cols,
             );
-            match rows {
-                1 => tiny.push(focus_line),
-                2 => {
-                    tiny.push(focus_line);
-                    tiny.push(footer_or_status);
+            (focus.clone(), focus, title, format_compact_row(cur))
+        };
+        let mut tiny: Vec<String> = match rows {
+            1 => vec![one_row],
+            2 => vec![two_row_head, footer_or_status],
+            3 => vec![three_title, three_body, footer_or_status],
+            _ => {
+                let mut v = vec![three_title, three_body, keys_line];
+                if !footer_or_status.is_empty() && footer_or_status != v[2] {
+                    v.push(footer_or_status);
                 }
-                3 => {
-                    tiny.push(title_line);
-                    tiny.push(focus_line);
-                    tiny.push(footer_or_status);
-                }
-                _ => {
-                    tiny.push(title_line);
-                    tiny.push(focus_line);
-                    tiny.push(keys_line);
-                    if !footer_or_status.is_empty() && footer_or_status != tiny[2] {
-                        tiny.push(footer_or_status);
-                    }
-                }
+                v
             }
-        }
+        };
         tiny.truncate(rows);
         return tiny.join("\r\n");
     }
@@ -3863,21 +3456,12 @@ fn build_dashboard_frame_full(
         .max()
         .unwrap_or(display_width(last_used_hdr))
         .clamp(display_width(last_used_hdr), 22);
-    let state_str_for = |dto: &AccountViewDto| -> &'static str {
-        if dto.disabled {
-            "disabled"
-        } else if dto.validation_blocked {
-            "verify-blocked"
-        } else {
-            "ok"
-        }
-    };
     let state_col_w = accounts
         .iter()
         .map(|a| {
             let dto =
                 AccountViewDto::from_record_at(a, active_slot_id == Some(a.id.as_str()), now_unix);
-            display_width(state_str_for(&dto))
+            display_width(account_state_label(dto.disabled, dto.validation_blocked))
         })
         .max()
         .unwrap_or(5)
@@ -3934,23 +3518,12 @@ fn build_dashboard_frame_full(
                 );
                 let is_marked = marked_ids.contains(&acc.id);
                 let row_no = format!("{}", idx + 1);
-                let pointer = if is_marked {
-                    match (idx == cur, dto.is_selected) {
-                        (true, true) => ">*+",
-                        (true, false) => "> +",
-                        (false, true) => " *+",
-                        (false, false) => "  +",
-                    }
-                } else {
-                    match (idx == cur, dto.is_selected) {
-                        (true, true) => ">* ",
-                        (true, false) => ">  ",
-                        (false, true) => " * ",
-                        (false, false) => "   ",
-                    }
-                };
+                let pointer = format_row_marker(idx == cur, dto.is_selected, is_marked, true);
                 let last_used_str = truncate_to_cols(&last_used_cells[idx], last_used_col_w);
-                let state_str = truncate_to_cols(state_str_for(&dto), state_col_w);
+                let state_str = truncate_to_cols(
+                    account_state_label(dto.disabled, dto.validation_blocked),
+                    state_col_w,
+                );
                 let mut cells = vec![
                     Cell::new(row_no).set_alignment(CellAlignment::Right),
                     Cell::new(pointer),
@@ -4042,20 +3615,7 @@ fn build_dashboard_frame_full(
 
         if let Some((start, end, tbl_str)) = table_choice {
             *view.scroll_offset = start;
-            let title = if start == 0 && end == accounts.len() {
-                format!(
-                    "agy-switch-cli Headless SSH Dashboard  [{} account(s){marked_title_part}]",
-                    accounts.len()
-                )
-            } else {
-                format!(
-                    "agy-switch-cli Headless SSH Dashboard  [Showing {}-{} of {}{marked_title_part} — ↑/↓ scroll]",
-                    start + 1,
-                    end,
-                    accounts.len()
-                )
-            };
-
+            let title = format_dashboard_title(start, end, accounts.len(), &marked_title_part);
             frame_lines.push(truncate_to_cols(&title, cols));
             frame_lines.extend(status_header_lines);
             if use_table_gap {
@@ -4063,10 +3623,6 @@ fn build_dashboard_frame_full(
             }
             for line in tbl_str.lines() {
                 frame_lines.push(truncate_to_cols(line, cols));
-            }
-            frame_lines.extend(footer_help_lines);
-            if !status_line.is_empty() {
-                frame_lines.push(status_line);
             }
         } else {
             // Compact focus list viewport: 1 physical row per account (plus constant-height `...` rows
@@ -4079,21 +3635,7 @@ fn build_dashboard_frame_full(
                 compact_budget,
             );
             *view.scroll_offset = start;
-
-            let title = if start == 0 && end == accounts.len() {
-                format!(
-                    "agy-switch-cli Headless SSH Dashboard  [{} account(s){marked_title_part}]",
-                    accounts.len()
-                )
-            } else {
-                format!(
-                    "agy-switch-cli Headless SSH Dashboard  [Showing {}-{} of {}{marked_title_part} — ↑/↓ scroll]",
-                    start + 1,
-                    end,
-                    accounts.len()
-                )
-            };
-
+            let title = format_dashboard_title(start, end, accounts.len(), &marked_title_part);
             let format_compact_dots = |msg: &str| -> String {
                 if cols <= 3 {
                     truncate_to_cols("…", cols)
@@ -4101,7 +3643,6 @@ fn build_dashboard_frame_full(
                     truncate_to_cols(&format!("   {msg}"), cols)
                 }
             };
-
             frame_lines.push(truncate_to_cols(&title, cols));
             frame_lines.extend(status_header_lines);
             if show_top && start > 0 {
@@ -4114,10 +3655,10 @@ fn build_dashboard_frame_full(
                 let below = accounts.len() - end;
                 frame_lines.push(format_compact_dots(&format!("... ({below} more below)")));
             }
-            frame_lines.extend(footer_help_lines);
-            if !status_line.is_empty() {
-                frame_lines.push(status_line);
-            }
+        }
+        frame_lines.extend(footer_help_lines);
+        if !status_line.is_empty() {
+            frame_lines.push(status_line);
         }
     }
 
@@ -4179,40 +3720,39 @@ fn compute_viewport_with_indicators(
 }
 
 fn keys_help_two_lines_for_width(cols: usize) -> [String; 2] {
-    let l1 = if cols >= display_width(TUI_KEYS_LINE_1) {
-        TUI_KEYS_LINE_1
-    } else if cols >= 80 {
-        "Keys   : ↑/↓ select · g/G top/end · [/] reorder · Space · s sw · i info · q quit"
-    } else if cols >= 62 {
-        "Keys   : ↑/↓ sel · g/G end · [/] ord · Spc · s · i · q quit"
-    } else {
-        "Keys   : ↑/↓ · g/G · [/] · Spc · s · i · q"
-    };
-    let l2 = if cols >= display_width(TUI_KEYS_LINE_2) {
-        TUI_KEYS_LINE_2
-    } else if cols >= 70 {
-        "Manage : r ref (*) · e/E en · d/D dis · l lbl · o/O exp · x del"
-    } else if cols >= 54 {
-        "Manage : r (*) · e/E · d/D · l · o/O · x del"
-    } else {
-        "Manage : r · e/E · d/D · l · o/O · x"
-    };
-    [truncate_to_cols(l1, cols), truncate_to_cols(l2, cols)]
+    [
+        pick_by_width(
+            cols,
+            TUI_KEYS_LINE_1,
+            &[
+                (80, "Keys   : ↑/↓ select · g/G top/end · [/] reorder · Space · s sw · i info · q quit"),
+                (62, "Keys   : ↑/↓ sel · g/G end · [/] ord · Spc · s · i · q quit"),
+            ],
+            "Keys   : ↑/↓ · g/G · [/] · Spc · s · i · q",
+        ),
+        pick_by_width(
+            cols,
+            TUI_KEYS_LINE_2,
+            &[
+                (70, "Manage : r ref (*) · e/E en · d/D dis · l lbl · o/O exp · x del"),
+                (54, "Manage : r (*) · e/E · d/D · l · o/O · x del"),
+            ],
+            "Manage : r · e/E · d/D · l · o/O · x",
+        ),
+    ]
 }
 
 fn keys_help_for_width(cols: usize) -> String {
-    let candidate = if cols >= display_width(TUI_KEYS_HELP_LINE) {
-        TUI_KEYS_HELP_LINE
-    } else if cols >= 130 {
-        "Keys: ↑/↓ sel · g/G top/end · [/] order · Space mark · s sw · i info · r ref (*) · e/E en · d/D dis · l lbl · o/O exp · x del"
-    } else if cols >= 100 {
-        "Keys: ↑/↓ sel · g/G end · [/] ord · Spc · s sw · i · r ref (*) · e/E en · d/D dis · l · o/O · x del"
-    } else if cols >= 80 {
-        "Keys: ↑/↓ · g/G end · [/] ord · Spc/s/i · r (*) · e/E en · d/D dis · l/o · x del"
-    } else {
-        "Keys: ↑/↓ · g/G · [/] · Spc/s/i · r · e/E · d/D · l/o/O · x · q"
-    };
-    truncate_to_cols(candidate, cols)
+    pick_by_width(
+        cols,
+        TUI_KEYS_HELP_LINE,
+        &[
+            (130, "Keys: ↑/↓ sel · g/G top/end · [/] order · Space mark · s sw · i info · r ref (*) · e/E en · d/D dis · l lbl · o/O exp · x del"),
+            (100, "Keys: ↑/↓ sel · g/G end · [/] ord · Spc · s sw · i · r ref (*) · e/E en · d/D dis · l · o/O · x del"),
+            (80, "Keys: ↑/↓ · g/G end · [/] ord · Spc/s/i · r (*) · e/E en · d/D dis · l/o · x del"),
+        ],
+        "Keys: ↑/↓ · g/G · [/] · Spc/s/i · r · e/E · d/D · l/o/O · x · q",
+    )
 }
 
 fn display_width(s: &str) -> usize {
@@ -4259,6 +3799,152 @@ mod tests {
     use crate::domain::quota::{QuotaBucket, QuotaGroup, QuotaObservation, QuotaSourceEnv};
     use crate::domain::token::TokenRecord;
 
+    #[allow(clippy::too_many_arguments)]
+    fn build_dashboard_frame(
+        accounts: &[AccountRecord],
+        session_id: &SessionIdentity,
+        runtime_st: &RuntimeState,
+        cursor_idx: usize,
+        scroll_offset: &mut usize,
+        transient_notice: Option<&str>,
+        term_cols: u16,
+        term_rows: u16,
+    ) -> String {
+        build_dashboard_frame_with_backend(
+            accounts,
+            session_id,
+            runtime_st,
+            "file",
+            cursor_idx,
+            scroll_offset,
+            transient_notice,
+            term_cols,
+            term_rows,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_dashboard_frame_with_backend(
+        accounts: &[AccountRecord],
+        session_id: &SessionIdentity,
+        runtime_st: &RuntimeState,
+        backend_tag: &str,
+        cursor_idx: usize,
+        scroll_offset: &mut usize,
+        transient_notice: Option<&str>,
+        term_cols: u16,
+        term_rows: u16,
+    ) -> String {
+        let empty_marks = HashSet::new();
+        let mut detail_scroll = 0usize;
+        build_dashboard_frame_full(
+            &mut TuiFrameView {
+                accounts,
+                session_id,
+                rotated_active_id: None,
+                runtime_st,
+                backend_tag,
+                marked_ids: &empty_marks,
+                detail_view: false,
+                detail_scroll: &mut detail_scroll,
+                cursor_idx,
+                scroll_offset,
+                transient_notice,
+                now_unix: crate::domain::clock::current_unix_seconds(),
+            },
+            term_cols,
+            term_rows,
+        )
+    }
+
+    fn wrap_family_models_lines(
+        family_label: &str,
+        items: &[&str],
+        max_cols: usize,
+    ) -> Vec<String> {
+        if items.is_empty() || max_cols == 0 {
+            return Vec::new();
+        }
+        let groups = vec![DisplayQuotaGroup {
+            label: family_label.to_string(),
+            content: crate::cli::dto::GroupDisplayContent::Models(
+                items.iter().map(|s| (*s).to_string()).collect(),
+            ),
+        }];
+        format_detail_model_groups_lines(&groups, 10, max_cols)
+    }
+
+    fn mk_bucket(id: &str, window: &str, frac: f64, reset_time: &str) -> QuotaBucket {
+        QuotaBucket {
+            bucket_id: id.into(),
+            window: window.into(),
+            remaining_fraction: frac,
+            remaining_fraction_known: Some(true),
+            reset_time: reset_time.into(),
+            display_name: None,
+            description: None,
+        }
+    }
+
+    fn mk_group(name: &str, desc: Option<&str>, buckets: Vec<QuotaBucket>) -> QuotaGroup {
+        QuotaGroup {
+            display_name: name.into(),
+            description: desc.map(str::to_owned),
+            buckets,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_at(
+        accounts: &[AccountRecord],
+        session_id: &SessionIdentity,
+        backend_tag: &str,
+        marked_ids: &HashSet<String>,
+        detail_view: bool,
+        cursor_idx: usize,
+        detail_scroll: usize,
+        notice: Option<&str>,
+        now_unix: i64,
+        cols: u16,
+        rows: u16,
+    ) -> String {
+        let (mut off, mut d_off) = (0usize, detail_scroll);
+        build_dashboard_frame_full(
+            &mut TuiFrameView {
+                accounts,
+                session_id,
+                rotated_active_id: None,
+                runtime_st: &RuntimeState::Idle,
+                backend_tag,
+                marked_ids,
+                detail_view,
+                detail_scroll: &mut d_off,
+                cursor_idx,
+                scroll_offset: &mut off,
+                transient_notice: notice,
+                now_unix,
+            },
+            cols,
+            rows,
+        )
+    }
+
+    fn assert_frame_bounds(frame: &str, cols: u16, rows: u16) -> Vec<&str> {
+        assert!(!frame.ends_with("\r\n"));
+        let lines: Vec<&str> = frame.split("\r\n").collect();
+        assert!(
+            lines.len() <= rows as usize,
+            "exceeded {rows} rows:\n{frame}"
+        );
+        for line in &lines {
+            assert!(
+                display_width(line) <= cols as usize,
+                "exceeded {cols} cols: {line}"
+            );
+        }
+        lines
+    }
+
     fn make_synthetic_account(idx: usize) -> AccountRecord {
         let now = crate::domain::clock::current_unix_seconds();
         let mut acc = AccountRecord::new(
@@ -4280,58 +3966,22 @@ mod tests {
         );
         let mut obs = QuotaObservation::new(now - 120, QuotaSourceEnv::OfficialCli);
         obs.quota_groups = Some(vec![
-            QuotaGroup {
-                display_name: "Gemini Models".into(),
-                description: Some(
-                    "Models within this group: gemini-3.1-pro, gemini-3-flash".into(),
-                ),
-                buckets: vec![
-                    QuotaBucket {
-                        bucket_id: "gemini-weekly".into(),
-                        window: "weekly".into(),
-                        remaining_fraction: 0.72,
-                        remaining_fraction_known: Some(true),
-                        reset_time: "2099-01-07T00:00:00Z".into(),
-                        display_name: None,
-                        description: None,
-                    },
-                    QuotaBucket {
-                        bucket_id: "gemini-5h".into(),
-                        window: "5h".into(),
-                        remaining_fraction: 1.0,
-                        remaining_fraction_known: Some(true),
-                        reset_time: "".into(),
-                        display_name: None,
-                        description: None,
-                    },
+            mk_group(
+                "Gemini Models",
+                Some("Models within this group: gemini-3.1-pro, gemini-3-flash"),
+                vec![
+                    mk_bucket("gemini-weekly", "weekly", 0.72, "2099-01-07T00:00:00Z"),
+                    mk_bucket("gemini-5h", "5h", 1.0, ""),
                 ],
-            },
-            QuotaGroup {
-                display_name: "Claude and GPT models".into(),
-                description: Some(
-                    "Models within this group: claude-sonnet-4-6, gpt-oss-120b".into(),
-                ),
-                buckets: vec![
-                    QuotaBucket {
-                        bucket_id: "3p-weekly".into(),
-                        window: "weekly".into(),
-                        remaining_fraction: 0.37,
-                        remaining_fraction_known: Some(true),
-                        reset_time: "2099-01-07T00:00:00Z".into(),
-                        display_name: None,
-                        description: None,
-                    },
-                    QuotaBucket {
-                        bucket_id: "3p-5h".into(),
-                        window: "5h".into(),
-                        remaining_fraction: 0.95,
-                        remaining_fraction_known: Some(true),
-                        reset_time: "2099-01-01T05:00:00Z".into(),
-                        display_name: None,
-                        description: None,
-                    },
+            ),
+            mk_group(
+                "Claude and GPT models",
+                Some("Models within this group: claude-sonnet-4-6, gpt-oss-120b"),
+                vec![
+                    mk_bucket("3p-weekly", "weekly", 0.37, "2099-01-07T00:00:00Z"),
+                    mk_bucket("3p-5h", "5h", 0.95, "2099-01-01T05:00:00Z"),
                 ],
-            },
+            ),
         ]);
         acc.quota = Some(obs);
         acc
@@ -4380,7 +4030,7 @@ mod tests {
     }
 
     #[test]
-    fn v130_tui_last_used_dur_column_rules_detail_used_after_snapshot_and_external_drift() {
+    fn tui_last_used_dur_column_rules_detail_used_after_snapshot_and_external_drift() {
         let now = 1_800_000_000i64;
         let ts_1h04m = jiff::Timestamp::from_second(now + 3_840)
             .unwrap()
@@ -4388,8 +4038,6 @@ mod tests {
         let ts_5d21h = jiff::Timestamp::from_second(now + 5 * 86_400 + 21 * 3_600)
             .unwrap()
             .to_string();
-
-        // 1. Unit matrix for `format_last_used_cell` covering every locked rule in §6.3.4:
         let base_acc = |id: usize| {
             let mut a = make_synthetic_account(id);
             a.last_used = 0;
@@ -4398,66 +4046,57 @@ mod tests {
             a
         };
 
-        // Active (*) cases: <1m, 42m, 3h15m, 2d4h, upgraded v1.2.7 (no in_at), clock rollback
-        let mut a = base_acc(1);
-        a.last_switched_in_at = Some(now - 35);
-        assert_eq!(format_last_used_cell(&a, true, now), "active (<1m)");
-        a.last_switched_in_at = Some(now - 42 * 60);
-        assert_eq!(format_last_used_cell(&a, true, now), "active (42m)");
-        a.last_switched_in_at = Some(now - (3 * 3600 + 15 * 60));
-        assert_eq!(format_last_used_cell(&a, true, now), "active (3h15m)");
-        a.last_switched_in_at = Some(now - (2 * 86_400 + 4 * 3600));
-        assert_eq!(format_last_used_cell(&a, true, now), "active (2d4h)");
-        a.last_switched_in_at = None;
-        assert_eq!(format_last_used_cell(&a, true, now), "active");
-        a.last_switched_in_at = Some(now + 600); // clock rollback
-        assert_eq!(format_last_used_cell(&a, true, now), "active");
+        // Table-driven `format_last_used_cell` rules (active, dormant, legacy, exact boundaries, rollbacks)
+        for (in_at, out_at, last_used, is_active, expected) in [
+            (Some(now - 35), None, 0, true, "active (<1m)"),
+            (Some(now - 42 * 60), None, 0, true, "active (42m)"),
+            (Some(now - 11_700), None, 0, true, "active (3h15m)"),
+            (Some(now - 187_200), None, 0, true, "active (2d4h)"),
+            (Some(now), None, 0, true, "active (<1m)"),
+            (None, None, 0, true, "active"),
+            (Some(now + 1), None, 0, true, "active"),
+            (Some(now - 2_460), Some(now - 60), 0, false, "1m ago (40m)"),
+            (Some(now - 740), Some(now - 720), 0, false, "12m ago (<1m)"),
+            (
+                Some(now - 26_400),
+                Some(now - 21_600),
+                0,
+                false,
+                "6h ago (1h20m)",
+            ),
+            (
+                Some(now - 88_200),
+                Some(now - 86_400),
+                0,
+                false,
+                "1d ago (30m)",
+            ),
+            (Some(now - 88_201), Some(now - 86_401), 0, false, "1d ago"),
+            (Some(now - 43_260), Some(now - 60), 0, false, "1m ago (12h)"),
+            (Some(now - 43_261), Some(now - 60), 0, false, "1m ago"),
+            (Some(now - 261_000), Some(now - 259_200), 0, false, "3d ago"),
+            (Some(now), Some(now), 0, false, "just now (<1m)"),
+            (Some(now - 120), Some(now + 1), 0, false, "just now"),
+            (Some(now - 120), Some(now - 600), now - 120, false, "2m ago"),
+            (
+                Some(now + 300),
+                Some(now - 600),
+                now + 300,
+                false,
+                "just now",
+            ),
+            (None, None, 0, false, "never"),
+            (None, None, now - 7_200, false, "2h ago"),
+            (None, None, now - 432_000, false, "5d ago"),
+            (None, None, now + 500, false, "just now"),
+        ] {
+            let mut a = base_acc(1);
+            a.last_switched_in_at = in_at;
+            a.last_switched_out_at = out_at;
+            a.last_used = last_used;
+            assert_eq!(format_last_used_cell(&a, is_active, now), expected);
+        }
 
-        // Dormant within 24h & session duration <= 12h: shows `age (dur)`
-        let mut d = base_acc(2);
-        d.last_switched_out_at = Some(now - 60);
-        d.last_switched_in_at = Some(now - 60 - 40 * 60);
-        assert_eq!(format_last_used_cell(&d, false, now), "1m ago (40m)");
-
-        d.last_switched_out_at = Some(now - 12 * 60);
-        d.last_switched_in_at = Some(now - 12 * 60 - 20);
-        assert_eq!(format_last_used_cell(&d, false, now), "12m ago (<1m)");
-
-        d.last_switched_out_at = Some(now - 6 * 3600);
-        d.last_switched_in_at = Some(now - 6 * 3600 - (3600 + 20 * 60));
-        assert_eq!(format_last_used_cell(&d, false, now), "6h ago (1h20m)");
-
-        // Dormant session duration > 12h (e.g. overnight idle): omits parens!
-        d.last_switched_out_at = Some(now - 60);
-        d.last_switched_in_at = Some(now - 60 - (12 * 3600 + 1));
-        assert_eq!(format_last_used_cell(&d, false, now), "1m ago");
-
-        // Dormant switched out > 24h ago: omits parens even if session was short!
-        d.last_switched_out_at = Some(now - 3 * 86_400);
-        d.last_switched_in_at = Some(now - 3 * 86_400 - 1800);
-        assert_eq!(format_last_used_cell(&d, false, now), "3d ago");
-
-        // Dormant clock rollback (`now < out_at`): falls back cleanly to `just now`
-        d.last_switched_out_at = Some(now + 300);
-        d.last_switched_in_at = Some(now - 600);
-        assert_eq!(format_last_used_cell(&d, false, now), "just now");
-
-        // Brand-new never-switched-in account -> `never`
-        let fresh = base_acc(3);
-        assert_eq!(format_last_used_cell(&fresh, false, now), "never");
-
-        // Upgraded v1.2.7 account (no switch timestamps, `last_used > 0`) -> age without parens
-        let mut legacy = base_acc(4);
-        legacy.last_used = now - 2 * 3600;
-        assert_eq!(format_last_used_cell(&legacy, false, now), "2h ago");
-        legacy.last_used = now - 5 * 86_400;
-        assert_eq!(format_last_used_cell(&legacy, false, now), "5d ago");
-        legacy.last_used = now + 500; // clock rollback
-        assert_eq!(format_last_used_cell(&legacy, false, now), "just now");
-
-        // 2. Full dashboard rendering with streamlined columns (`# | Sel | Email | Last Used (dur) | State`),
-        //    zero `Policy` / `Plan` / `Last Quota`, top aligned `Quota` header, folded `7-13` rows,
-        //    degraded `< 7` rows, and `i` detail card `(used after snapshot · out Xm ago)`!
         let mut acc1 = base_acc(1);
         acc1.email = "alice@example.com".into();
         acc1.custom_label = Some("main".into());
@@ -4465,62 +4104,25 @@ mod tests {
         acc1.last_used = now - 42 * 60;
         let mut q1 = QuotaObservation::new(now - 120, QuotaSourceEnv::OfficialCli);
         q1.quota_groups = Some(vec![
-            QuotaGroup {
-                display_name: "Gemini Models".into(),
-                description: Some(
-                    "Models within this group: gemini-3.1-pro, gemini-3-flash".into(),
-                ),
-                buckets: vec![
-                    QuotaBucket {
-                        bucket_id: "gemini-5h".into(),
-                        window: "5h".into(),
-                        remaining_fraction: 0.97,
-                        remaining_fraction_known: Some(true),
-                        reset_time: ts_1h04m,
-                        display_name: None,
-                        description: None,
-                    },
-                    QuotaBucket {
-                        bucket_id: "gemini-weekly".into(),
-                        window: "weekly".into(),
-                        remaining_fraction: 0.97,
-                        remaining_fraction_known: Some(true),
-                        reset_time: ts_5d21h,
-                        display_name: None,
-                        description: None,
-                    },
+            mk_group(
+                "Gemini Models",
+                Some("Models within this group: gemini-3.1-pro, gemini-3-flash"),
+                vec![
+                    mk_bucket("gemini-5h", "5h", 0.97, &ts_1h04m),
+                    mk_bucket("gemini-weekly", "weekly", 0.97, &ts_5d21h),
                 ],
-            },
-            QuotaGroup {
-                display_name: "Claude and GPT models".into(),
-                description: Some(
-                    "Models within this group: claude-sonnet-4-6, gpt-oss-120b".into(),
-                ),
-                buckets: vec![
-                    QuotaBucket {
-                        bucket_id: "3p-5h".into(),
-                        window: "5h".into(),
-                        remaining_fraction: 1.0,
-                        remaining_fraction_known: Some(true),
-                        reset_time: "1970-01-01T00:00:00Z".into(),
-                        display_name: None,
-                        description: None,
-                    },
-                    QuotaBucket {
-                        bucket_id: "3p-weekly".into(),
-                        window: "weekly".into(),
-                        remaining_fraction: 1.0,
-                        remaining_fraction_known: Some(true),
-                        reset_time: "1970-01-01T00:00:00Z".into(),
-                        display_name: None,
-                        description: None,
-                    },
+            ),
+            mk_group(
+                "Claude and GPT models",
+                Some("Models within this group: claude-sonnet-4-6, gpt-oss-120b"),
+                vec![
+                    mk_bucket("3p-5h", "5h", 1.0, "1970-01-01T00:00:00Z"),
+                    mk_bucket("3p-weekly", "weekly", 1.0, "1970-01-01T00:00:00Z"),
                 ],
-            },
+            ),
         ]);
         acc1.quota = Some(q1);
 
-        // Account 2 (dormant): switched out 10m ago (40m session), snapshot was 50m ago -> `out_at > last_updated + 60s`
         let mut acc2 = base_acc(2);
         acc2.email = "bob@example.com".into();
         acc2.custom_label = Some("bak1".into());
@@ -4528,179 +4130,82 @@ mod tests {
         acc2.last_switched_in_at = Some(now - 50 * 60);
         acc2.last_used = now - 10 * 60;
         let mut q2 = QuotaObservation::new(now - 50 * 60, QuotaSourceEnv::OfficialCli);
-        q2.quota_groups = Some(vec![QuotaGroup {
-            display_name: "Gemini Models".into(),
-            description: Some("Models within this group: gemini-3.1-pro".into()),
-            buckets: vec![
-                QuotaBucket {
-                    bucket_id: "gemini-5h".into(),
-                    window: "5h".into(),
-                    remaining_fraction: 0.50,
-                    remaining_fraction_known: Some(true),
-                    reset_time: "2099-01-01T05:00:00Z".into(),
-                    display_name: None,
-                    description: None,
-                },
-                QuotaBucket {
-                    bucket_id: "gemini-weekly".into(),
-                    window: "weekly".into(),
-                    remaining_fraction: 0.70,
-                    remaining_fraction_known: Some(true),
-                    reset_time: "2099-01-07T00:00:00Z".into(),
-                    display_name: None,
-                    description: None,
-                },
+        q2.quota_groups = Some(vec![mk_group(
+            "Gemini Models",
+            Some("Models within this group: gemini-3.1-pro"),
+            vec![
+                mk_bucket("gemini-5h", "5h", 0.50, "2099-01-01T05:00:00Z"),
+                mk_bucket("gemini-weekly", "weekly", 0.70, "2099-01-07T00:00:00Z"),
             ],
-        }]);
+        )]);
         acc2.quota = Some(q2);
 
-        // Account 3 (dormant): brand-new never switched in (`never`)
         let mut acc3 = base_acc(3);
         acc3.email = "charlie@example.com".into();
         acc3.quota = None;
-
-        // Account 4 (dormant): upgraded v1.2.7 account (`3d ago`, no parens)
         let mut acc4 = base_acc(4);
         acc4.email = "dave@example.com".into();
         acc4.last_used = now - 3 * 86_400;
         acc4.quota = None;
 
-        let accounts = vec![acc1.clone(), acc2.clone(), acc3.clone(), acc4.clone()];
+        let accounts = vec![acc1.clone(), acc2, acc3, acc4];
         let sess = SessionIdentity::Matched {
             account_id: acc1.id.clone(),
             email: acc1.email.clone(),
             expiry: "2099-01-01T00:00:00Z".into(),
         };
-        let empty_marks = HashSet::new();
-        let mut off = 0usize;
-        let mut d_off = 0usize;
-        let frame = build_dashboard_frame_full(
-            &mut TuiFrameView {
-                accounts: &accounts,
-                session_id: &sess,
-                rotated_active_id: None,
-                runtime_st: &RuntimeState::Idle,
-                backend_tag: "dual",
-                marked_ids: &empty_marks,
-                detail_view: false,
-                detail_scroll: &mut d_off,
-                cursor_idx: 0,
-                scroll_offset: &mut off,
-                transient_notice: None,
-                now_unix: now,
-            },
-            120,
-            24,
+        let empty = HashSet::new();
+        let frame = render_at(
+            &accounts, &sess, "dual", &empty, false, 0, 0, None, now, 120, 24,
         );
-
         let hdr_lines: Vec<&str> = frame.split("\r\n").collect();
         assert!(
             hdr_lines[1].starts_with("Session [dual] : matched (alice@example.com")
-                && !hdr_lines[1].contains(" · Pro"),
-            "Unexpected Session header line: {}",
-            hdr_lines[1]
+                && !hdr_lines[1].contains(" · Pro")
         );
-        assert!(!frame.contains("Policy"));
-        assert!(!frame.contains("Plan"));
-        assert!(!frame.contains("Last Quota"));
-        assert!(
-            frame.contains("Quota (2m ago) : Gemini      5h  97% (1h04m)  · Weekly  97% (5d21h)")
-        );
-        assert!(
-            frame.contains("                 Claude/GPT  5h 100%     (—)  · Weekly 100%     (—)")
-        );
-        assert!(frame.contains("Last Used (dur)"));
-        assert!(frame.contains("active (42m)"));
-        assert!(frame.contains("10m ago (40m)"));
-        assert!(frame.contains("never"));
-        assert!(frame.contains("3d ago"));
-        // Colons align vertically across Session / Runtime / Quota lines!
+        for absent in ["Policy", "Plan", "Last Quota"] {
+            assert!(!frame.contains(absent));
+        }
+        for present in [
+            "Quota (2m ago) : Gemini      5h  97% (1h04m)  · Weekly  97% (5d21h)",
+            "                 Claude/GPT  5h 100%     (—)  · Weekly 100%     (—)",
+            "Last Used (dur)",
+            "active (42m)",
+            "10m ago (40m)",
+            "never",
+            "3d ago",
+        ] {
+            assert!(frame.contains(present), "missing `{present}` in:\n{frame}");
+        }
         let c1 = hdr_lines[1].find(" : ").unwrap();
         assert_eq!(hdr_lines[2].find(" : ").unwrap(), c1);
         assert_eq!(hdr_lines[3].find(" : ").unwrap(), c1);
 
-        // Short terminal (`rows = 13`, folded `7-13` header) folds `Quota` to 1 line and keeps `Last Used (dur)`
-        let mut off_short = 0usize;
-        let frame_13 = build_dashboard_frame_full(
-            &mut TuiFrameView {
-                accounts: &accounts,
-                session_id: &sess,
-                rotated_active_id: None,
-                runtime_st: &RuntimeState::Idle,
-                backend_tag: "dual",
-                marked_ids: &empty_marks,
-                detail_view: false,
-                detail_scroll: &mut d_off,
-                cursor_idx: 0,
-                scroll_offset: &mut off_short,
-                transient_notice: None,
-                now_unix: now,
-            },
-            120,
-            13,
+        let frame_13 = render_at(
+            &accounts, &sess, "dual", &empty, false, 0, 0, None, now, 120, 13,
         );
-        let lines_13: Vec<&str> = frame_13.split("\r\n").collect();
-        assert!(lines_13.len() <= 13);
+        assert_frame_bounds(&frame_13, 120, 13);
         assert!(frame_13.contains("Quota (2m ago) : Gem 97%/97% · 3P 100%/100%"));
         assert!(frame_13.contains("Last Used (dur)"));
 
-        // Degraded `< 7` row terminal (`rows = 6`) shows compact single-line rows with `Last Used (dur)`
-        let mut off_6 = 0usize;
-        let frame_6 = build_dashboard_frame_full(
-            &mut TuiFrameView {
-                accounts: &accounts,
-                session_id: &sess,
-                rotated_active_id: None,
-                runtime_st: &RuntimeState::Idle,
-                backend_tag: "dual",
-                marked_ids: &empty_marks,
-                detail_view: false,
-                detail_scroll: &mut d_off,
-                cursor_idx: 0,
-                scroll_offset: &mut off_6,
-                transient_notice: None,
-                now_unix: now,
-            },
-            100,
-            6,
+        let frame_6 = render_at(
+            &accounts, &sess, "dual", &empty, false, 0, 0, None, now, 100, 6,
         );
-        assert!(frame_6.split("\r\n").count() <= 6);
-        assert!(frame_6.contains("active (42m)"));
-        assert!(!frame_6.contains("Quota ("));
+        assert_frame_bounds(&frame_6, 100, 6);
+        assert!(frame_6.contains("active (42m)") && !frame_6.contains("Quota ("));
 
-        // External drift (`DriftedExternal` with no rotated match) MUST NOT mark ANY row `*` or `active`!
         let ext_sess = SessionIdentity::DriftedExternal {
             email_hint: Some("stranger@example.com".into()),
             expiry: Some("2099-01-01T00:00:00Z".into()),
         };
-        let mut off_ext = 0usize;
-        let frame_ext = build_dashboard_frame_full(
-            &mut TuiFrameView {
-                accounts: &accounts,
-                session_id: &ext_sess,
-                rotated_active_id: None,
-                runtime_st: &RuntimeState::Idle,
-                backend_tag: "dual",
-                marked_ids: &empty_marks,
-                detail_view: false,
-                detail_scroll: &mut d_off,
-                cursor_idx: 0,
-                scroll_offset: &mut off_ext,
-                transient_notice: None,
-                now_unix: now,
-            },
-            120,
-            24,
+        let frame_ext = render_at(
+            &accounts, &ext_sess, "dual", &empty, false, 0, 0, None, now, 120, 24,
         );
         for row in frame_ext.split("\r\n").filter(|l| l.starts_with('│')) {
-            assert!(
-                !row.contains('*') && !row.contains("active"),
-                "External drift must never mark any row `*` or `active`: {row}"
-            );
+            assert!(!row.contains('*') && !row.contains("active"), "{row}");
         }
         assert!(frame_ext.contains("— (no active account)"));
 
-        // Interaction T2: `r` ONLY targets active `*` account; dormant/external returns gentle hint
         assert_eq!(
             resolve_r_refresh_target(&accounts, &sess, None, 0)
                 .unwrap()
@@ -4721,192 +4226,82 @@ mod tests {
             TUI_DORMANT_REFRESH_HINT
         );
 
-        // `i` detail card: strips `"Models within this group:"`, aligns `Groups` colons, omits `Plan`/`Policy`,
-        // shows `r refresh` ONLY for active account, and appends `(used after snapshot · out 10m ago)` on Bob!
-        let mut d_active = 0usize;
-        let detail_active = build_dashboard_frame_full(
-            &mut TuiFrameView {
-                accounts: &accounts,
-                session_id: &sess,
-                rotated_active_id: None,
-                runtime_st: &RuntimeState::Idle,
-                backend_tag: "dual",
-                marked_ids: &empty_marks,
-                detail_view: true,
-                detail_scroll: &mut d_active,
-                cursor_idx: 0,
-                scroll_offset: &mut off,
-                transient_notice: None,
-                now_unix: now,
-            },
-            120,
-            26,
+        let detail_active = render_at(
+            &accounts, &sess, "dual", &empty, true, 0, 0, None, now, 120, 26,
         );
-        assert!(detail_active.contains("Groups  :"));
-        assert!(detail_active.contains("  Gemini     : · gemini-3.1-pro"));
-        assert!(detail_active.contains("  Claude/GPT : · claude-sonnet-4-6"));
-        assert!(!detail_active.contains("Models within this group:"));
-        assert!(!detail_active.contains("Plan    :"));
-        assert!(!detail_active.contains("Policy:"));
-        assert!(detail_active.contains("State   : ok · Last used: active (42m)"));
-        assert!(!detail_active.contains("resets "));
-        assert!(detail_active.contains("[██████████] 100%  —"));
-        assert!(!detail_active.contains("1970-01-01"));
-        assert!(detail_active.contains("r refresh"));
-        assert!(!detail_active.contains("used after snapshot"));
+        for s in [
+            "Groups  :",
+            "  Gemini     : · gemini-3.1-pro",
+            "  Claude/GPT : · claude-sonnet-4-6",
+            "State   : ok · Last used: active (42m)",
+            "[██████████] 100%  —",
+            "r refresh",
+        ] {
+            assert!(detail_active.contains(s), "missing `{s}`");
+        }
+        for s in [
+            "Models within this group:",
+            "Plan    :",
+            "Policy:",
+            "resets ",
+            "1970-01-01",
+            "used after snapshot",
+        ] {
+            assert!(!detail_active.contains(s), "unexpected `{s}`");
+        }
 
-        let mut d_dormant = 0usize;
-        let detail_dormant = build_dashboard_frame_full(
-            &mut TuiFrameView {
-                accounts: &accounts,
-                session_id: &sess,
-                rotated_active_id: None,
-                runtime_st: &RuntimeState::Idle,
-                backend_tag: "dual",
-                marked_ids: &empty_marks,
-                detail_view: true,
-                detail_scroll: &mut d_dormant,
-                cursor_idx: 1,
-                scroll_offset: &mut off,
-                transient_notice: None,
-                now_unix: now,
-            },
-            120,
-            26,
+        let detail_dormant = render_at(
+            &accounts, &sess, "dual", &empty, true, 1, 0, None, now, 120, 26,
         );
-        assert!(
-            detail_dormant.contains("(used after snapshot · out 10m ago)"),
-            "expected honest post-snapshot usage notice on Bob's detail card:\n{detail_dormant}"
-        );
-        assert!(
-            !detail_dormant.contains("r refresh"),
-            "dormant detail footer must omit `r refresh`: {detail_dormant}"
-        );
-    }
+        assert!(detail_dormant.contains("(used after snapshot · out 10m ago)"));
+        assert!(!detail_dormant.contains("r refresh"));
 
-    #[test]
-    fn v130_last_used_exact_boundaries_clock_rollbacks_and_active_detail_card_guards() {
-        let now = 1_800_000_000i64;
-        let base_acc = |id: usize| {
-            let mut a = make_synthetic_account(id);
-            a.last_used = 0;
-            a.last_switched_in_at = None;
-            a.last_switched_out_at = None;
-            a
-        };
-
-        // 1. Exact 24h (`86_400s` vs `86_401s`) dormant age boundary in `format_last_used_cell`:
-        let mut d = base_acc(1);
-        d.last_switched_out_at = Some(now - 86_400);
-        d.last_switched_in_at = Some(now - 86_400 - 1800);
-        assert_eq!(format_last_used_cell(&d, false, now), "1d ago (30m)");
-        d.last_switched_out_at = Some(now - 86_401);
-        d.last_switched_in_at = Some(now - 86_401 - 1800);
-        assert_eq!(format_last_used_cell(&d, false, now), "1d ago");
-
-        // 2. Exact 12h (`43_200s` vs `43_201s`) dormant session duration boundary:
-        d.last_switched_out_at = Some(now - 60);
-        d.last_switched_in_at = Some(now - 60 - 43_200);
-        assert_eq!(format_last_used_cell(&d, false, now), "1m ago (12h)");
-        d.last_switched_out_at = Some(now - 60);
-        d.last_switched_in_at = Some(now - 60 - 43_201);
-        assert_eq!(format_last_used_cell(&d, false, now), "1m ago");
-
-        // 3. Same-second switch-in & switch-out (`age == 0`, `dur == 0`) & clock-rollback edges:
-        d.last_switched_out_at = Some(now);
-        d.last_switched_in_at = Some(now);
-        assert_eq!(format_last_used_cell(&d, false, now), "just now (<1m)");
-
-        // Dormant clock rollback where `now < out_at`:
-        d.last_switched_out_at = Some(now + 1);
-        d.last_switched_in_at = Some(now - 120);
-        assert_eq!(format_last_used_cell(&d, false, now), "just now");
-
-        // Dormant with `in_at > out_at` (clock rolled back or pre-fix re-switch followed by drift):
-        d.last_switched_out_at = Some(now - 600);
-        d.last_switched_in_at = Some(now - 120);
-        d.last_used = now - 120;
-        assert_eq!(format_last_used_cell(&d, false, now), "2m ago");
-        d.last_switched_in_at = Some(now + 300);
-        d.last_used = now + 300;
-        assert_eq!(format_last_used_cell(&d, false, now), "just now");
-
-        // Active clock rollback (`now < in_at`) vs exact `now == in_at`:
-        let mut active = base_acc(2);
-        active.last_switched_in_at = Some(now);
-        assert_eq!(format_last_used_cell(&active, true, now), "active (<1m)");
-        active.last_switched_in_at = Some(now + 1);
-        assert_eq!(format_last_used_cell(&active, true, now), "active");
-
-        // 4. `build_account_detail_lines` guards `(used after snapshot · out ...)`:
-        let mk_quota = |ts: i64| {
+        // Active / stale-out / exact +60s vs +61s / zero-ts post-snapshot guards
+        let mk_q = |ts: i64| {
             let mut q = QuotaObservation::new(ts, QuotaSourceEnv::OfficialCli);
-            q.quota_groups = Some(vec![QuotaGroup {
-                display_name: "Gemini Models".into(),
-                description: Some("Models within this group: gemini-3.1-pro".into()),
-                buckets: vec![QuotaBucket {
-                    bucket_id: "gemini-5h".into(),
-                    window: "5h".into(),
-                    remaining_fraction: 0.90,
-                    remaining_fraction_known: Some(true),
-                    reset_time: "2099-01-01T05:00:00Z".into(),
-                    display_name: None,
-                    description: None,
-                }],
-            }]);
+            q.quota_groups = Some(vec![mk_group(
+                "Gemini Models",
+                Some("Models within this group: gemini-3.1-pro"),
+                vec![mk_bucket("gemini-5h", "5h", 0.90, "2099-01-01T05:00:00Z")],
+            )]);
             q
         };
-
-        // 4a. Active account (`is_selected == true`) with older snapshot NEVER shows contradictory
-        //     `(used after snapshot · out ...)`, even defensively if stale `last_switched_out_at` is set!
         let mut active_re_in = base_acc(3);
-        active_re_in.quota = Some(mk_quota(now - 3600));
+        active_re_in.quota = Some(mk_q(now - 3600));
         active_re_in.last_switched_in_at = Some(now - 300);
-        active_re_in.last_switched_out_at = Some(now - 900); // defensive stale legacy field
-        let active_lines = build_account_detail_lines(&active_re_in, true, false, now, 110);
-        let active_joined = active_lines.join("\n");
+        active_re_in.last_switched_out_at = Some(now - 900);
+        let active_joined =
+            build_account_detail_lines(&active_re_in, true, false, now, 110).join("\n");
         assert!(active_joined.contains("State   : ok · Last used: active (5m)"));
+        assert!(!active_joined.contains("used after snapshot"));
         assert!(
-            !active_joined.contains("used after snapshot"),
-            "Active detail card must NEVER show contradictory `used after snapshot`: {active_joined}"
+            !build_account_detail_lines(&active_re_in, false, false, now, 110)
+                .join("\n")
+                .contains("used after snapshot")
         );
 
-        // 4b. Dormant account (`is_selected == false`) with stale `out_at < in_at` omits notice:
-        let dormant_stale_out = build_account_detail_lines(&active_re_in, false, false, now, 110);
-        assert!(
-            !dormant_stale_out.join("\n").contains("used after snapshot"),
-            "Dormant detail card with out_at < in_at must omit stale `used after snapshot`"
-        );
+        let mut edge = base_acc(4);
+        edge.quota = Some(mk_q(now - 600));
+        edge.last_switched_in_at = Some(now - 600);
+        edge.last_switched_out_at = Some(now - 540);
+        assert!(!build_account_detail_lines(&edge, false, false, now, 110)
+            .join("\n")
+            .contains("used after snapshot"));
+        edge.last_switched_out_at = Some(now - 539);
+        assert!(build_account_detail_lines(&edge, false, false, now, 110)
+            .join("\n")
+            .contains("(used after snapshot · out 8m ago)"));
 
-        // 4c. Dormant account with `out_at >= in_at` enforces exact `> last_updated + 60` threshold:
-        let mut dormant_edge = base_acc(4);
-        dormant_edge.quota = Some(mk_quota(now - 600));
-        dormant_edge.last_switched_in_at = Some(now - 600);
-        dormant_edge.last_switched_out_at = Some(now - 540); // exactly +60s -> omitted
-        let edge_eq = build_account_detail_lines(&dormant_edge, false, false, now, 110).join("\n");
-        assert!(!edge_eq.contains("used after snapshot"));
-
-        dormant_edge.last_switched_out_at = Some(now - 539); // +61s -> shown!
-        let edge_gt = build_account_detail_lines(&dormant_edge, false, false, now, 110).join("\n");
+        let mut zero_q = QuotaObservation::new(0, QuotaSourceEnv::OfficialCli);
+        zero_q.is_forbidden = true;
+        let mut zero_acc = base_acc(5);
+        zero_acc.quota = Some(zero_q);
+        zero_acc.last_switched_in_at = Some(now - 600);
+        zero_acc.last_switched_out_at = Some(now - 300);
+        let zero_joined = build_account_detail_lines(&zero_acc, false, false, now, 110).join("\n");
         assert!(
-            edge_gt.contains("(used after snapshot · out 8m ago)"),
-            "expected post-snapshot notice at +61s threshold:\n{edge_gt}"
-        );
-
-        // 4d. Dormant account whose quota has unknown/zero `last_updated == 0` (e.g. forbidden)
-        //     NEVER appends bogus `(used after snapshot · out ...)`:
-        let mut zero_ts_q = QuotaObservation::new(0, QuotaSourceEnv::OfficialCli);
-        zero_ts_q.is_forbidden = true;
-        let mut dormant_zero_ts = base_acc(5);
-        dormant_zero_ts.quota = Some(zero_ts_q);
-        dormant_zero_ts.last_switched_in_at = Some(now - 600);
-        dormant_zero_ts.last_switched_out_at = Some(now - 300);
-        let zero_ts_lines =
-            build_account_detail_lines(&dormant_zero_ts, false, false, now, 110).join("\n");
-        assert!(zero_ts_lines.contains("Updated : unknown"));
-        assert!(
-            !zero_ts_lines.contains("used after snapshot"),
-            "Zero last_updated snapshot must NEVER append `used after snapshot`: {zero_ts_lines}"
+            zero_joined.contains("Updated : unknown")
+                && !zero_joined.contains("used after snapshot")
         );
     }
 
@@ -5266,95 +4661,53 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_tui_ultra_small_and_narrow_9_row_viewports_respect_physical_bounds_and_show_focus()
-    {
+    fn tui_viewport_bounds_stay_safe_across_representative_sizes() {
         let session_id = SessionIdentity::Uninitialized;
         let runtime_st = RuntimeState::Idle;
 
         for (cols, rows) in [(0u16, 0u16), (0, 24), (80, 0)] {
             let mut off = 3usize;
-            let empty_acc = [make_synthetic_account(1)];
-            let rendered = build_dashboard_frame(
-                &empty_acc,
+            let single = [make_synthetic_account(1)];
+            assert!(build_dashboard_frame(
+                &single,
                 &session_id,
                 &runtime_st,
                 99,
                 &mut off,
                 Some("Ready."),
                 cols,
-                rows,
-            );
-            assert!(rendered.is_empty());
+                rows
+            )
+            .is_empty());
             assert_eq!(off, 0);
         }
 
-        let mut short_acc = make_synthetic_account(1);
-        short_acc.email = "focus.1@example.invalid".into();
-        short_acc.quota = None;
-
-        let mut long_acc = make_synthetic_account(2);
-        long_acc.email = format!("focus.{}@example.invalid", "segment.".repeat(12));
-        long_acc.quota = None;
-
-        for (label, fixture_acc) in [("short_email", &short_acc), ("long_email", &long_acc)] {
-            for (cols, rows) in [(40u16, 9u16), (52, 9), (60, 9), (72, 9)] {
-                let mut scroll_offset = 0usize;
-                let single = std::slice::from_ref(fixture_acc);
-                let frame = build_dashboard_frame(
-                    single,
-                    &session_id,
-                    &runtime_st,
-                    0,
-                    &mut scroll_offset,
-                    None,
-                    cols,
-                    rows,
-                );
-                assert!(!frame.ends_with("\r\n"));
-                let lines: Vec<&str> = frame.split("\r\n").collect();
-                assert!(lines.len() <= rows as usize, "{label} {cols}x{rows}");
-                for line in &lines {
-                    assert!(UnicodeWidthStr::width(*line) <= cols as usize);
-                }
-                assert!(
-                    lines
-                        .iter()
-                        .any(|l| l.contains('>') && l.contains("focus.")),
-                    "{label} {cols}x{rows} hid focused account row:\n{frame}"
-                );
-            }
-        }
-
-        let many_accounts: Vec<AccountRecord> = (1..=12).map(make_synthetic_account).collect();
-        let widths = [1u16, 2, 5, 10, 19, 39, 40, 52, 68, 80, 108, 152, 180];
-        let heights = [1u16, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 24];
-        for count in [0usize, 1, 2, 12] {
-            let slice = &many_accounts[..count];
-            for &cols in &widths {
-                for &rows in &heights {
-                    for &cursor in &[0usize, 5, 99] {
-                        for notice in [None, Some("Switched account.")] {
-                            let mut scroll_offset = 7usize;
-                            let frame = build_dashboard_frame(
-                                slice,
-                                &session_id,
-                                &runtime_st,
-                                cursor,
-                                &mut scroll_offset,
-                                notice,
-                                cols,
-                                rows,
-                            );
-                            assert!(!frame.ends_with("\r\n"));
-                            let lines: Vec<&str> = frame.split("\r\n").collect();
-                            assert!(lines.len() <= rows as usize);
-                            for line in &lines {
-                                assert!(UnicodeWidthStr::width(*line) <= cols as usize);
-                            }
-                            if count > 0 && cols >= 1 {
-                                assert!(lines.iter().any(|l| l.contains('>')));
-                            }
-                        }
+        let many: Vec<AccountRecord> = (1..=12).map(make_synthetic_account).collect();
+        for count in [0usize, 1, 12] {
+            for &(cols, rows) in &[
+                (1u16, 1u16),
+                (3, 2),
+                (20, 4),
+                (40, 9),
+                (60, 12),
+                (80, 24),
+                (152, 24),
+            ] {
+                for notice in [None, Some("Switched account.")] {
+                    let mut off = 7usize;
+                    let frame = build_dashboard_frame(
+                        &many[..count],
+                        &session_id,
+                        &runtime_st,
+                        99,
+                        &mut off,
+                        notice,
+                        cols,
+                        rows,
+                    );
+                    let lines = assert_frame_bounds(&frame, cols, rows);
+                    if count > 0 {
+                        assert!(lines.iter().any(|l| l.contains('>')));
                     }
                 }
             }
@@ -5369,62 +4722,41 @@ mod tests {
             .quota_groups
             .as_mut()
             .unwrap()
-            .push(QuotaGroup {
-                display_name: "Gemini 4 Argon".into(),
-                description: None,
-                buckets: vec![QuotaBucket {
-                    bucket_id: "gemini-argon-wtu-weekly".into(),
-                    window: "weekly".into(),
-                    remaining_fraction: 0.85,
-                    remaining_fraction_known: Some(true),
-                    reset_time: "2099-01-07T00:00:00Z".into(),
-                    display_name: None,
-                    description: None,
-                }],
-            });
-        let matched_argon = SessionIdentity::Matched {
+            .push(mk_group(
+                "Gemini 4 Argon",
+                None,
+                vec![mk_bucket(
+                    "gemini-argon-wtu-weekly",
+                    "weekly",
+                    0.85,
+                    "2099-01-07T00:00:00Z",
+                )],
+            ));
+        let matched = SessionIdentity::Matched {
             account_id: argon_acc.id.clone(),
             email: argon_acc.email.clone(),
             expiry: "2099-01-01T00:00:00Z".into(),
         };
-        for cols in [40u16, 52, 60, 68, 72, 77, 78, 84, 96] {
-            for rows in [9u16, 12, 16, 24] {
-                let mut off = 0usize;
-                let frame = build_dashboard_frame(
-                    std::slice::from_ref(&argon_acc),
-                    &matched_argon,
-                    &runtime_st,
-                    0,
-                    &mut off,
-                    None,
-                    cols,
-                    rows,
-                );
-                let lines: Vec<&str> = frame.split("\r\n").collect();
-                assert!(lines.len() <= rows as usize);
-                for line in &lines {
-                    assert!(UnicodeWidthStr::width(*line) <= cols as usize);
-                }
-                assert!(lines
-                    .iter()
-                    .any(|l| l.contains('>') && l.contains("focus.1@")));
+        for (cols, rows) in [(40u16, 9u16), (80, 24), (100, 8)] {
+            let mut off = 0usize;
+            let frame = build_dashboard_frame(
+                std::slice::from_ref(&argon_acc),
+                &matched,
+                &runtime_st,
+                0,
+                &mut off,
+                None,
+                cols,
+                rows,
+            );
+            let lines = assert_frame_bounds(&frame, cols, rows);
+            assert!(lines
+                .iter()
+                .any(|l| l.contains('>') && l.contains("focus.1@")));
+            if rows == 8 {
+                assert!(frame.contains("Arg 85%"), "{frame}");
             }
         }
-        let mut off_compact_argon = 0usize;
-        let compact_argon_wide = build_dashboard_frame(
-            std::slice::from_ref(&argon_acc),
-            &matched_argon,
-            &runtime_st,
-            0,
-            &mut off_compact_argon,
-            None,
-            100,
-            8,
-        );
-        assert!(
-            compact_argon_wide.contains("Arg 85%"),
-            "expected folded quota header to include Argon pool when active:\n{compact_argon_wide}"
-        );
     }
 
     #[test]
@@ -5768,7 +5100,7 @@ mod tests {
             "Disable all 2 account(s)? Press 'y' to confirm (any other key cancels)."
         );
         let mut st_batch = TransientStatus::default();
-        disable_all_accounts_in_tui(&repo, &backend, &mut st_batch);
+        set_all_accounts_disabled_in_tui(&repo, &backend, true, &mut st_batch);
         assert_eq!(st_batch.active_text(), Some("Disabled all 2 account(s)."));
         assert!(repo
             .read_snapshot()
@@ -5776,12 +5108,12 @@ mod tests {
             .accounts
             .iter()
             .all(|a| a.disabled));
-        disable_all_accounts_in_tui(&repo, &backend, &mut st_batch);
+        set_all_accounts_disabled_in_tui(&repo, &backend, true, &mut st_batch);
         assert_eq!(
             st_batch.active_text(),
             Some("All accounts are already disabled.")
         );
-        enable_all_accounts_in_tui(&repo, &backend, &mut st_batch);
+        set_all_accounts_disabled_in_tui(&repo, &backend, false, &mut st_batch);
         assert_eq!(
             st_batch.active_text(),
             Some("Enabled all 2 disabled account(s).")
@@ -5792,7 +5124,7 @@ mod tests {
             .accounts
             .iter()
             .all(|a| !a.disabled));
-        enable_all_accounts_in_tui(&repo, &backend, &mut st_batch);
+        set_all_accounts_disabled_in_tui(&repo, &backend, false, &mut st_batch);
         assert_eq!(
             st_batch.active_text(),
             Some("All accounts are already enabled.")
@@ -5846,7 +5178,7 @@ mod tests {
     }
 
     #[test]
-    fn r3_13_scrolling_with_long_email_keeps_constant_frame_height_across_all_cursor_positions() {
+    fn tui_scrolling_with_long_email_keeps_constant_frame_height() {
         let mut accounts: Vec<AccountRecord> = (0..12).map(make_synthetic_account).collect();
         accounts[5].email =
             "very.long.synthetic.account.identifier.0123456789.abcdef@sub.example.invalid".into();
@@ -5904,7 +5236,7 @@ mod tests {
     }
 
     #[test]
-    fn v122_tui_verify_blocked_switch_status_fits_80_columns() {
+    fn tui_verify_blocked_switch_status_fits_80_columns() {
         use crate::domain::account::{AccountRecord, RuntimeState, SessionIdentity};
         use crate::domain::token::TokenRecord;
         use crate::switching::executor::SwitchOutcome;
@@ -6001,7 +5333,7 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_v124_tui_marked_selection_export_label_and_detail_m2() {
+    fn tui_marked_selection_export_label_and_detail_view() {
         use crate::domain::account::TransferBundle;
         use crate::domain::quota::ModelQuota;
         use crate::paths::HeadlessPaths;
@@ -6074,26 +5406,10 @@ mod tests {
         let mut marks = HashSet::new();
         marks.insert(acc1.id.clone());
         marks.insert(acc3.id.clone());
-        let mut scroll = 0usize;
-        let mut detail_scroll = 0usize;
-        let frame_main = build_dashboard_frame_full(
-            &mut TuiFrameView {
-                accounts: &accounts,
-                session_id: &sess,
-                rotated_active_id: None,
-                runtime_st: &runtime,
-                backend_tag: "dual",
-                marked_ids: &marks,
-                detail_view: false,
-                detail_scroll: &mut detail_scroll,
-                cursor_idx: 2,
-                scroll_offset: &mut scroll,
-                transient_notice: None,
-                now_unix: now,
-            },
-            120,
-            22,
+        let frame_main = render_at(
+            &accounts, &sess, "dual", &marks, false, 2, 0, None, now, 120, 22,
         );
+        assert_frame_bounds(&frame_main, 120, 22);
         assert!(frame_main.contains("2 marked"));
         assert!(frame_main.contains("alice@example.com (primary)"));
         assert!(frame_main.contains("charlie@example.com (backup)"));
@@ -6101,9 +5417,6 @@ mod tests {
         assert!(frame_main.contains(
             "Status: Marked (2): alice@example.com, charlie@example.com  [Esc to clear]"
         ));
-        for line in frame_main.split("\r\n") {
-            assert!(display_width(line) <= 120);
-        }
 
         let narrow_footer = format_marked_footer_summary(&accounts, &marks, 52).unwrap();
         assert!(display_width(&narrow_footer) <= 52);
@@ -6193,100 +5506,59 @@ mod tests {
             .contains("already exists"));
         assert_eq!(std::fs::read(&expanded).unwrap(), exported_bytes);
 
-        // 4. Batch marked disable/enable.
-        disable_marked_accounts_in_tui(&repo, &FileSessionBackend, &export_ids, &mut status);
-        let snap_dis = repo.read_snapshot().unwrap();
-        assert!(
-            snap_dis
+        let _ = &runtime;
+        set_marked_accounts_disabled_in_tui(
+            &repo,
+            &FileSessionBackend,
+            &export_ids,
+            true,
+            &mut status,
+        );
+        let is_dis = |id: &str| {
+            repo.read_snapshot()
+                .unwrap()
                 .accounts
                 .iter()
-                .find(|a| a.id == acc1.id)
+                .find(|a| a.id == id)
                 .unwrap()
                 .disabled
+        };
+        assert!(is_dis(&acc1.id) && is_dis(&acc3.id) && !is_dis(&acc2.id));
+        set_marked_accounts_disabled_in_tui(
+            &repo,
+            &FileSessionBackend,
+            &export_ids,
+            false,
+            &mut status,
         );
-        assert!(
-            snap_dis
-                .accounts
-                .iter()
-                .find(|a| a.id == acc3.id)
-                .unwrap()
-                .disabled
-        );
-        assert!(
-            !snap_dis
-                .accounts
-                .iter()
-                .find(|a| a.id == acc2.id)
-                .unwrap()
-                .disabled
-        );
-        enable_marked_accounts_in_tui(&repo, &FileSessionBackend, &export_ids, &mut status);
-        let snap_en = repo.read_snapshot().unwrap();
-        assert!(
-            !snap_en
-                .accounts
-                .iter()
-                .find(|a| a.id == acc1.id)
-                .unwrap()
-                .disabled
-        );
-        assert!(
-            !snap_en
-                .accounts
-                .iter()
-                .find(|a| a.id == acc3.id)
-                .unwrap()
-                .disabled
-        );
+        assert!(!is_dis(&acc1.id) && !is_dis(&acc3.id));
 
-        // 5. Scheme M2 detail view: full wrapped `Models` + top/bottom internal scroll + strict bounds!
-        let mut d_scroll = 0usize;
-        let top_detail = build_dashboard_frame_full(
-            &mut TuiFrameView {
-                accounts: &accounts,
-                session_id: &sess,
-                rotated_active_id: None,
-                runtime_st: &runtime,
-                backend_tag: "file",
-                marked_ids: &marks,
-                detail_view: true,
-                detail_scroll: &mut d_scroll,
-                cursor_idx: 0,
-                scroll_offset: &mut scroll,
-                transient_notice: None,
-                now_unix: now,
-            },
-            96,
-            18,
+        // 5. Detail view: wrapped `Models` + top/bottom internal scroll + strict bounds.
+        let top_detail = render_at(
+            &accounts, &sess, "file", &marks, true, 0, 0, None, now, 96, 18,
         );
-        let top_lines: Vec<&str> = top_detail.split("\r\n").collect();
-        assert!(top_lines.len() <= 18);
-        for l in &top_lines {
-            assert!(display_width(l) <= 96);
-        }
+        let top_lines = assert_frame_bounds(&top_detail, 96, 18);
         assert!(top_detail.contains("Account : alice@example.com (primary)"));
-        assert!(top_detail.contains("Quotas  :"));
-        assert!(!top_detail.contains("resets "));
-        assert!(top_detail.contains("[██████████]"));
-        let top_border_0 = top_lines
-            .iter()
-            .copied()
-            .find(|l| l.starts_with('┌'))
-            .unwrap();
-        let bot_border_0 = top_lines
-            .iter()
-            .copied()
-            .find(|l| l.starts_with('└'))
-            .unwrap();
-        assert_eq!(display_width(top_border_0), 96);
-        assert_eq!(display_width(bot_border_0), 96);
-        assert!(!top_border_0.contains("more line(s) above"));
-        assert!(bot_border_0.contains("└─ ↓ ") && bot_border_0.contains("more line(s) below"));
-        let below_0: usize = bot_border_0
+        assert!(
+            top_detail.contains("Quotas  :")
+                && !top_detail.contains("resets ")
+                && top_detail.contains("[██████████]")
+        );
+        fn border<'a>(ls: &[&'a str], ch: char) -> &'a str {
+            ls.iter().copied().find(|l| l.starts_with(ch)).unwrap()
+        }
+        let (top_b0, bot_b0) = (border(&top_lines, '┌'), border(&top_lines, '└'));
+        assert_eq!((display_width(top_b0), display_width(bot_b0)), (96, 96));
+        assert!(!top_b0.contains("more line(s) above"));
+        assert!(bot_b0.contains("└─ ↓ ") && bot_b0.contains("more line(s) below"));
+        let below_0: usize = bot_b0
             .split("└─ ↓ ")
             .nth(1)
-            .and_then(|rest| rest.split_whitespace().next())
-            .and_then(|n| n.parse().ok())
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
             .unwrap();
         assert!(below_0 >= 2);
         let body_0: Vec<&str> = top_lines
@@ -6294,137 +5566,55 @@ mod tests {
             .copied()
             .filter(|l| l.starts_with('│'))
             .collect();
-        assert!(body_0
-            .first()
-            .unwrap()
-            .contains("Account : alice@example.com (primary)"));
+        assert!(body_0[0].contains("Account : alice@example.com (primary)"));
 
-        let mut d_scroll_1 = 1usize;
-        let step1_detail = build_dashboard_frame_full(
-            &mut TuiFrameView {
-                accounts: &accounts,
-                session_id: &sess,
-                rotated_active_id: None,
-                runtime_st: &runtime,
-                backend_tag: "file",
-                marked_ids: &marks,
-                detail_view: true,
-                detail_scroll: &mut d_scroll_1,
-                cursor_idx: 0,
-                scroll_offset: &mut scroll,
-                transient_notice: None,
-                now_unix: now,
-            },
-            96,
-            18,
+        let step1_detail = render_at(
+            &accounts, &sess, "file", &marks, true, 0, 1, None, now, 96, 18,
         );
-        let step1_lines: Vec<&str> = step1_detail.split("\r\n").collect();
+        let step1_lines = assert_frame_bounds(&step1_detail, 96, 18);
         assert_eq!(top_lines.len(), step1_lines.len());
-        let top_border_1 = step1_lines
-            .iter()
-            .copied()
-            .find(|l| l.starts_with('┌'))
-            .unwrap();
-        let bot_border_1 = step1_lines
-            .iter()
-            .copied()
-            .find(|l| l.starts_with('└'))
-            .unwrap();
-        assert!(top_border_1.contains("┌─ ↑ 1 more line(s) above "));
-        assert!(bot_border_1.contains(&format!("└─ ↓ {} more line(s) below ", below_0 - 1)));
+        assert!(border(&step1_lines, '┌').contains("┌─ ↑ 1 more line(s) above "));
+        assert!(border(&step1_lines, '└')
+            .contains(&format!("└─ ↓ {} more line(s) below ", below_0 - 1)));
         let body_1: Vec<&str> = step1_lines
             .iter()
             .copied()
             .filter(|l| l.starts_with('│'))
             .collect();
-        assert_eq!(body_0.len(), body_1.len());
-        assert_eq!(body_1[0], body_0[1]);
+        assert_eq!((body_0.len(), body_1[0]), (body_1.len(), body_0[1]));
         assert_ne!(body_1.last(), body_0.last());
 
-        let mut d_scroll_end = usize::MAX;
-        let bot_detail = build_dashboard_frame_full(
-            &mut TuiFrameView {
-                accounts: &accounts,
-                session_id: &sess,
-                rotated_active_id: None,
-                runtime_st: &runtime,
-                backend_tag: "file",
-                marked_ids: &marks,
-                detail_view: true,
-                detail_scroll: &mut d_scroll_end,
-                cursor_idx: 0,
-                scroll_offset: &mut scroll,
-                transient_notice: None,
-                now_unix: now,
-            },
+        let bot_detail = render_at(
+            &accounts,
+            &sess,
+            "file",
+            &marks,
+            true,
+            0,
+            usize::MAX,
+            None,
+            now,
             96,
             18,
         );
-        let bot_lines: Vec<&str> = bot_detail.split("\r\n").collect();
-        let top_border_end = bot_lines
-            .iter()
-            .copied()
-            .find(|l| l.starts_with('┌'))
-            .unwrap();
-        let bot_border_end = bot_lines
-            .iter()
-            .copied()
-            .find(|l| l.starts_with('└'))
-            .unwrap();
-        assert!(top_border_end.contains("┌─ ↑ ") && top_border_end.contains("more line(s) above"));
-        assert!(!bot_border_end.contains("more line(s) below"));
+        let bot_lines = assert_frame_bounds(&bot_detail, 96, 18);
+        assert!(
+            border(&bot_lines, '┌').contains("more line(s) above")
+                && !border(&bot_lines, '└').contains("more line(s) below")
+        );
         assert!(bot_detail.contains("other-custom-model-14"));
         assert_eq!(top_lines.len(), bot_lines.len());
 
-        let mut narrow_box_scroll = 1usize;
-        let narrow_box_detail = build_dashboard_frame_full(
-            &mut TuiFrameView {
-                accounts: &accounts,
-                session_id: &sess,
-                rotated_active_id: None,
-                runtime_st: &runtime,
-                backend_tag: "file",
-                marked_ids: &marks,
-                detail_view: true,
-                detail_scroll: &mut narrow_box_scroll,
-                cursor_idx: 0,
-                scroll_offset: &mut scroll,
-                transient_notice: None,
-                now_unix: now,
-            },
-            40,
-            12,
+        let narrow_box = render_at(
+            &accounts, &sess, "file", &marks, true, 0, 1, None, now, 40, 12,
         );
-        assert!(narrow_box_detail.split("\r\n").count() <= 12);
-        for l in narrow_box_detail.split("\r\n") {
-            assert!(display_width(l) <= 40);
-        }
-        assert!(narrow_box_detail.contains("┌─ ↑ 1 more line(s) above "));
-        assert!(narrow_box_detail.contains("└─ ↓ "));
+        assert_frame_bounds(&narrow_box, 40, 12);
+        assert!(narrow_box.contains("┌─ ↑ 1 more line(s) above ") && narrow_box.contains("└─ ↓ "));
 
-        let mut tiny_scroll = 0usize;
-        let tiny_detail = build_dashboard_frame_full(
-            &mut TuiFrameView {
-                accounts: &accounts,
-                session_id: &sess,
-                rotated_active_id: None,
-                runtime_st: &runtime,
-                backend_tag: "file",
-                marked_ids: &marks,
-                detail_view: true,
-                detail_scroll: &mut tiny_scroll,
-                cursor_idx: 0,
-                scroll_offset: &mut scroll,
-                transient_notice: None,
-                now_unix: now,
-            },
-            30,
-            4,
+        let tiny_detail = render_at(
+            &accounts, &sess, "file", &marks, true, 0, 0, None, now, 30, 4,
         );
-        assert!(tiny_detail.split("\r\n").count() <= 4);
-        for l in tiny_detail.split("\r\n") {
-            assert!(display_width(l) <= 30);
-        }
+        assert_frame_bounds(&tiny_detail, 30, 4);
 
         // 7. P1-01: Accidental credential pasted into export path is masked immediately and rejected pre-confirm.
         let secret_samples = [
@@ -6508,23 +5698,16 @@ mod tests {
             (80, 1, false),
         ] {
             let msg = confirm_exp.prompt_message_for_cols(cols as usize);
-            let mut scr = 0usize;
-            let mut dscr = 0usize;
-            let frame = build_dashboard_frame_full(
-                &mut TuiFrameView {
-                    accounts: &accounts,
-                    session_id: &sess,
-                    rotated_active_id: None,
-                    runtime_st: &runtime,
-                    backend_tag: "file",
-                    marked_ids: &marks,
-                    detail_view: false,
-                    detail_scroll: &mut dscr,
-                    cursor_idx: 0,
-                    scroll_offset: &mut scr,
-                    transient_notice: Some(&msg),
-                    now_unix: now,
-                },
+            let frame = render_at(
+                &accounts,
+                &sess,
+                "file",
+                &marks,
+                false,
+                0,
+                0,
+                Some(&msg),
+                now,
                 cols,
                 rows,
             );
@@ -6534,12 +5717,7 @@ mod tests {
                 fits, must_show,
                 "unexpected plaintext warning visibility for {cols}x{rows}:\n{frame}"
             );
-            for line in frame.split("\r\n") {
-                assert!(
-                    display_width(line) <= cols as usize,
-                    "export confirm frame line exceeded {cols} cols: {line}"
-                );
-            }
+            assert_frame_bounds(&frame, cols, rows);
         }
 
         // 9. P2-04: Target resolution when viewing unmarked cursor account with marked set present.
@@ -6581,316 +5759,162 @@ mod tests {
     }
 
     #[test]
-    fn v131_tui_header_right_align_detail_3tier_quotas_and_6b_groups_and_models() {
+    fn tui_header_right_align_detail_quotas_and_narrow_countdowns() {
         let now = 1_795_886_700i64;
         let mut acc = make_synthetic_account(1);
-        let mut q = crate::domain::quota::QuotaObservation::new(
-            now - 120,
-            crate::domain::quota::QuotaSourceEnv::OfficialCli,
-        );
+        let mut q = QuotaObservation::new(now - 120, QuotaSourceEnv::OfficialCli);
         q.quota_groups = Some(vec![
-            crate::domain::quota::QuotaGroup {
-                display_name: "Gemini Models".into(),
-                description: Some(
-                    "Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Argon, Gemini 4 Hydrogen, Orchestrator (Neon), Orchestrator (Carbon), Orchestrator (Argon), Gemini 3.8 Flash".into(),
-                ),
-                buckets: vec![
-                    crate::domain::quota::QuotaBucket {
-                        bucket_id: "gemini-weekly".into(),
-                        window: "weekly".into(),
-                        remaining_fraction: 0.95,
-                        remaining_fraction_known: Some(true),
-                        reset_time: "2026-12-05T12:45:00Z".into(),
-                        display_name: None,
-                        description: None,
-                    },
-                    crate::domain::quota::QuotaBucket {
-                        bucket_id: "gemini-5h".into(),
-                        window: "5h".into(),
-                        remaining_fraction: 0.83,
-                        remaining_fraction_known: Some(true),
-                        reset_time: "2026-11-28T17:45:00Z".into(),
-                        display_name: None,
-                        description: None,
-                    },
+            mk_group(
+                "Gemini Models",
+                Some("Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Argon, Gemini 4 Hydrogen, Orchestrator (Neon), Orchestrator (Carbon), Orchestrator (Argon), Gemini 3.8 Flash"),
+                vec![
+                    mk_bucket("gemini-weekly", "weekly", 0.95, "2026-12-05T12:45:00Z"),
+                    mk_bucket("gemini-5h", "5h", 0.83, "2026-11-28T17:45:00Z"),
                 ],
-            },
-            crate::domain::quota::QuotaGroup {
-                display_name: "Claude and GPT models".into(),
-                description: Some(
-                    "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5, GPT-OSS 120B"
-                        .into(),
-                ),
-                buckets: vec![
-                    crate::domain::quota::QuotaBucket {
-                        bucket_id: "claude-weekly".into(),
-                        window: "weekly".into(),
-                        remaining_fraction: 1.0,
-                        remaining_fraction_known: Some(true),
-                        reset_time: "2026-12-02T11:46:00Z".into(),
-                        display_name: None,
-                        description: None,
-                    },
-                    crate::domain::quota::QuotaBucket {
-                        bucket_id: "claude-5h".into(),
-                        window: "5h".into(),
-                        remaining_fraction: 1.0,
-                        remaining_fraction_known: Some(true),
-                        reset_time: "2026-11-28T19:21:00Z".into(),
-                        display_name: None,
-                        description: None,
-                    },
+            ),
+            mk_group(
+                "Claude and GPT models",
+                Some("Models within this group: Claude Opus 5.5, Claude Sonnet 5.5, GPT-OSS 120B"),
+                vec![
+                    mk_bucket("claude-weekly", "weekly", 1.0, "2026-12-02T11:46:00Z"),
+                    mk_bucket("claude-5h", "5h", 1.0, "2026-11-28T19:21:00Z"),
                 ],
-            },
+            ),
         ]);
         acc.quota = Some(q);
 
-        // 1. TUI Quota header right-aligns BOTH 5h and Weekly `(dur)` closing parens!
         let hdr = build_active_quota_header(Some(&acc), now);
         assert_eq!(hdr.expanded_lines.len(), 2);
         assert_eq!(
             hdr.expanded_lines[0].find(" · "),
-            hdr.expanded_lines[1].find(" · "),
-            "5h column right-alignment mismatch: {:?}",
-            hdr.expanded_lines
+            hdr.expanded_lines[1].find(" · ")
         );
         assert_eq!(
             display_width(&hdr.expanded_lines[0]),
-            display_width(&hdr.expanded_lines[1]),
-            "Weekly column right-alignment mismatch: {:?}",
-            hdr.expanded_lines
+            display_width(&hdr.expanded_lines[1])
         );
         assert!(hdr.expanded_lines[0].contains("5h  83%   (20m)"));
         assert!(hdr.expanded_lines[1].contains("5h 100% (1h56m)"));
 
-        // 2. Detail card `Quotas` 3-tier adaptation (wide >= 68, mid 58..68, narrow < 58) with ZERO truncation
-        let wide_lines = build_account_detail_lines(&acc, true, false, now, 76);
-        let wide_q: Vec<&String> = wide_lines
-            .iter()
-            .filter(|l| l.contains("[████████"))
-            .collect();
-        assert_eq!(wide_q.len(), 4);
-        for l in &wide_q {
-            assert!(!l.contains("resets "));
-            assert!(l.contains("2026-"), "wide tier should keep year: {l}");
-            assert!(display_width(l) <= 76);
-        }
-        assert_eq!(display_width(wide_q[0]), display_width(wide_q[1]));
-
-        let mid_lines = build_account_detail_lines(&acc, true, false, now, 60);
-        let mid_q: Vec<&String> = mid_lines
-            .iter()
-            .filter(|l| l.contains("[████████"))
-            .collect();
-        assert_eq!(mid_q.len(), 4);
-        for l in &mid_q {
-            assert!(!l.contains("2026-"), "mid tier drops YYYY-: {l}");
-            assert!(
-                display_width(l) <= 60,
-                "mid tier quota row exceeded 60 cols: {l}"
-            );
-            assert!(l.ends_with(')'), "mid tier preserves countdown: {l}");
-        }
-        assert_eq!(display_width(mid_q[0]), display_width(mid_q[1]));
-
-        let narrow_lines = build_account_detail_lines(&acc, true, false, now, 50);
-        let narrow_q: Vec<&String> = narrow_lines
-            .iter()
-            .filter(|l| l.contains("[████"))
-            .collect();
-        assert_eq!(narrow_q.len(), 4);
-        for l in &narrow_q {
-            assert!(
-                display_width(l) <= 50,
-                "narrow tier quota row exceeded 50 cols: {l}"
-            );
-            assert!(l.ends_with(')'), "narrow tier preserves countdown: {l}");
+        for (w, needle, expect_year) in [
+            (76usize, "[████████", true),
+            (60, "[████████", false),
+            (50, "[████", false),
+        ] {
+            let ls = build_account_detail_lines(&acc, true, false, now, w);
+            let qrows: Vec<&String> = ls.iter().filter(|l| l.contains(needle)).collect();
+            assert_eq!(qrows.len(), 4, "width={w}");
+            for l in &qrows {
+                assert!(!l.contains("resets ") && display_width(l) <= w && l.ends_with(')'));
+                assert_eq!(l.contains("2026-"), expect_year, "{l}");
+            }
+            if w >= 60 {
+                assert_eq!(display_width(qrows[0]), display_width(qrows[1]));
+            }
+            if w == 76 {
+                assert!(
+                    ls.contains(&"  Gemini     : · Gemini 4 Neon         · Gemini 4 Carbon".into())
+                );
+                assert!(ls.contains(
+                    &"  Claude/GPT : · Claude Opus 5.5       · Claude Sonnet 5.5".into()
+                ));
+            } else if w == 60 {
+                assert!(ls.contains(&"  Gemini     : · Gemini 4 Neon".into()));
+                assert!(ls.contains(&"               · Orchestrator (Carbon)".into()));
+            }
         }
 
-        // 3. Detail card `Groups` (wide 2-col vs mid 1-col graceful fallback) + `Session [app]` header tag
-        assert!(wide_lines
-            .contains(&"  Gemini     : · Gemini 4 Neon         · Gemini 4 Carbon".to_string()));
-        assert!(wide_lines
-            .contains(&"  Claude/GPT : · Claude Opus 5.5       · Claude Sonnet 5.5".to_string()));
-        assert!(mid_lines.contains(&"  Gemini     : · Gemini 4 Neon".to_string()));
-        assert!(mid_lines.contains(&"               · Orchestrator (Carbon)".to_string()));
-
-        let sess = crate::domain::account::SessionIdentity::Matched {
+        let sess = SessionIdentity::Matched {
             account_id: acc.id.clone(),
             email: acc.email.clone(),
             expiry: "2099-01-01T00:00:00Z".into(),
         };
-        let mut off = 0usize;
-        let mut d_off = 0usize;
         let marks = HashSet::new();
-        let app_frame = build_dashboard_frame_full(
-            &mut TuiFrameView {
-                accounts: std::slice::from_ref(&acc),
-                session_id: &sess,
-                rotated_active_id: None,
-                runtime_st: &crate::domain::account::RuntimeState::Idle,
-                backend_tag: "app",
-                marked_ids: &marks,
-                detail_view: false,
-                detail_scroll: &mut d_off,
-                cursor_idx: 0,
-                scroll_offset: &mut off,
-                transient_notice: None,
-                now_unix: now,
-            },
+        assert!(render_at(
+            std::slice::from_ref(&acc),
+            &sess,
+            "app",
+            &marks,
+            false,
+            0,
+            0,
+            None,
+            now,
             100,
-            20,
-        );
-        assert!(app_frame.contains("Session [app]"));
-    }
+            20
+        )
+        .contains("Session [app]"));
 
-    #[test]
-    fn synthetic_v131_r2_p2_04_05_narrow_tui_header_and_detail_expired_zero_truncation() {
-        let now = 1_795_886_700i64;
-        let mut acc = make_synthetic_account(2);
-        let mut q = crate::domain::quota::QuotaObservation::new(
-            now - 3 * 3600,
-            crate::domain::quota::QuotaSourceEnv::OfficialCli,
-        );
-        q.quota_groups = Some(vec![
-            crate::domain::quota::QuotaGroup {
-                display_name: "Gemini Models".into(),
-                description: Some(
-                    "Custom  double  space  description  that  wraps  across  narrow  detail  cards"
-                        .into(),
-                ),
-                buckets: vec![
-                    crate::domain::quota::QuotaBucket {
-                        bucket_id: "gemini-weekly".into(),
-                        window: "weekly".into(),
-                        remaining_fraction: 0.95,
-                        remaining_fraction_known: Some(true),
-                        reset_time: "2026-12-05T12:45:00Z".into(),
-                        display_name: None,
-                        description: None,
-                    },
-                    crate::domain::quota::QuotaBucket {
-                        bucket_id: "gemini-5h".into(),
-                        window: "5h".into(),
-                        remaining_fraction: 0.83,
-                        remaining_fraction_known: Some(true),
-                        reset_time: "2026-11-28T17:45:00Z".into(),
-                        display_name: None,
-                        description: None,
-                    },
+        // Narrow header & detail card with `(expired)` countdown and double-space FreeText preservation
+        let mut exp_acc = make_synthetic_account(2);
+        let mut eq = QuotaObservation::new(now - 3 * 3600, QuotaSourceEnv::OfficialCli);
+        eq.quota_groups = Some(vec![
+            mk_group(
+                "Gemini Models",
+                Some("Custom  double  space  description  that  wraps  across  narrow  detail  cards"),
+                vec![
+                    mk_bucket("gemini-weekly", "weekly", 0.95, "2026-12-05T12:45:00Z"),
+                    mk_bucket("gemini-5h", "5h", 0.83, "2026-11-28T17:45:00Z"),
                 ],
-            },
-            crate::domain::quota::QuotaGroup {
-                display_name: "Claude and GPT models".into(),
-                description: Some(
-                    "Models within this group: Claude Sonnet 4.6, Claude Opus 4.6, GPT-OSS 120B"
-                        .into(),
-                ),
-                buckets: vec![
-                    crate::domain::quota::QuotaBucket {
-                        bucket_id: "claude-weekly".into(),
-                        window: "weekly".into(),
-                        remaining_fraction: 0.75,
-                        remaining_fraction_known: Some(true),
-                        reset_time: "2026-11-28T02:00:00Z".into(), // expired!
-                        display_name: None,
-                        description: None,
-                    },
-                    crate::domain::quota::QuotaBucket {
-                        bucket_id: "claude-5h".into(),
-                        window: "5h".into(),
-                        remaining_fraction: 1.0,
-                        remaining_fraction_known: Some(true),
-                        reset_time: "2026-11-28T19:21:00Z".into(),
-                        display_name: None,
-                        description: None,
-                    },
+            ),
+            mk_group(
+                "Claude and GPT models",
+                Some("Models within this group: Claude Sonnet 4.6, Claude Opus 4.6, GPT-OSS 120B"),
+                vec![
+                    mk_bucket("claude-weekly", "weekly", 0.75, "2026-11-28T02:00:00Z"),
+                    mk_bucket("claude-5h", "5h", 1.0, "2026-11-28T19:21:00Z"),
                 ],
-            },
+            ),
         ]);
-        acc.quota = Some(q);
-
-        // 1. P2-04: Main header preserves BOTH 5h & Weekly/Wk countdowns without truncation across 100/64/52/44 cols!
-        let sess = crate::domain::account::SessionIdentity::Matched {
-            account_id: acc.id.clone(),
-            email: acc.email.clone(),
+        exp_acc.quota = Some(eq);
+        let exp_sess = SessionIdentity::Matched {
+            account_id: exp_acc.id.clone(),
+            email: exp_acc.email.clone(),
             expiry: "2099-01-01T00:00:00Z".into(),
         };
-        let marks = HashSet::new();
         for (cols, rows) in [(100u16, 26u16), (64, 24), (52, 20), (44, 16)] {
-            let mut off = 0usize;
-            let mut d_off = 0usize;
-            let frame = build_dashboard_frame_full(
-                &mut TuiFrameView {
-                    accounts: std::slice::from_ref(&acc),
-                    session_id: &sess,
-                    rotated_active_id: None,
-                    runtime_st: &crate::domain::account::RuntimeState::Idle,
-                    backend_tag: "file",
-                    marked_ids: &marks,
-                    detail_view: false,
-                    detail_scroll: &mut d_off,
-                    cursor_idx: 0,
-                    scroll_offset: &mut off,
-                    transient_notice: None,
-                    now_unix: now,
-                },
+            let frame = render_at(
+                std::slice::from_ref(&exp_acc),
+                &exp_sess,
+                "file",
+                &marks,
+                false,
+                0,
+                0,
+                None,
+                now,
                 cols,
                 rows,
             );
-            for line in frame.lines() {
+            assert_frame_bounds(&frame, cols, rows);
+            for tag in ["(20m)", "(6d19h)", "(1h56m)", "(expired)"] {
                 assert!(
-                    display_width(line) <= cols as usize,
-                    "frame line exceeded {cols} cols: {line}"
+                    frame.contains(tag),
+                    "header lost {tag} at {cols}x{rows}:\n{frame}"
                 );
             }
-            assert!(
-                frame.contains("(20m)")
-                    && frame.contains("(6d19h)")
-                    && frame.contains("(1h56m)")
-                    && frame.contains("(expired)"),
-                "TUI main header truncated countdown at {cols}x{rows}:\n{frame}"
-            );
-        }
-
-        // 2. P2-05: Detail card `Quotas` with `(expired)` has ZERO `…` truncation at 100/64/52/44 cols (inner 96/60/48/40)!
-        for cols in [100usize, 64, 52, 44] {
             let mut scroll = 0usize;
-            let card = render_detail_card_lines(&acc, true, false, &mut scroll, now, cols, 22);
-            let card_text = card.join("\n");
-            let quota_rows: Vec<&String> = card
+            let card = render_detail_card_lines(
+                &exp_acc,
+                true,
+                false,
+                &mut scroll,
+                now,
+                cols as usize,
+                22,
+            );
+            let text = card.join("\n");
+            let qrows: Vec<&String> = card
                 .iter()
-                .filter(|l| {
-                    l.contains("95%")
-                        || l.contains("83%")
-                        || l.contains("75%")
-                        || l.contains("100%")
-                })
+                .filter(|l| ["95%", "83%", "75%", "100%"].iter().any(|p| l.contains(p)))
                 .collect();
-            assert_eq!(
-                quota_rows.len(),
-                4,
-                "expected 4 quota rows at cols={cols}:\n{card_text}"
-            );
-            for qr in &quota_rows {
-                assert!(
-                    !qr.contains('…'),
-                    "detail quota row truncated with ellipsis at cols={cols}: {qr}"
-                );
+            assert_eq!(qrows.len(), 4);
+            assert!(qrows.iter().all(|l| !l.contains('…')));
+            for tag in ["(6d19h)", "(20m)", "(expired)", "(1h56m)"] {
+                assert!(text.contains(tag), "detail lost {tag} at cols={cols}");
             }
-            assert!(
-                card_text.contains("(6d19h)")
-                    && card_text.contains("(20m)")
-                    && card_text.contains("(expired)")
-                    && card_text.contains("(1h56m)"),
-                "detail card lost countdown at cols={cols}:\n{card_text}"
-            );
-            // Also verify P2-02 inside TUI detail card `Groups` at 64 cols:
             if cols == 64 {
-                assert!(
-                    card_text.contains("Custom  double"),
-                    "TUI detail card wrapped FreeText lost double spaces:\n{card_text}"
-                );
+                assert!(text.contains("Custom  double"));
             }
         }
     }

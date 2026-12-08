@@ -6,6 +6,7 @@ use crate::domain::quota::{
     QuotaBucket, QuotaEval, QuotaGroup, QuotaObservation, QuotaPool, QuotaSourceEnv,
 };
 use serde::Serialize;
+use std::io::{self, IsTerminal};
 
 /// Strip terminal control characters (including ANSI ESC `\x1b`) from dynamic human-readable strings.
 pub fn terminal_text(value: &str) -> String {
@@ -431,19 +432,23 @@ pub(crate) fn pad_right_display_width(s: &str, width: usize) -> String {
     }
 }
 
+pub(crate) fn query_stdout_winsize() -> Option<(u16, u16)> {
+    unsafe {
+        let mut ws: libc::winsize = std::mem::zeroed();
+        (libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) == 0)
+            .then_some((ws.ws_col, ws.ws_row))
+    }
+}
+
 /// Detect the interactive stdout terminal width in columns (pure `TIOCGWINSZ` ioctl; returns `None`
 /// when stdout is piped/redirected or width is unavailable).
 pub fn detect_stdout_terminal_cols() -> Option<usize> {
-    if unsafe { libc::isatty(libc::STDOUT_FILENO) } != 1 {
+    if !io::stdout().is_terminal() {
         return None;
     }
-    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-    if unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0
-    {
-        Some(ws.ws_col as usize)
-    } else {
-        None
-    }
+    query_stdout_winsize()
+        .filter(|&(cols, _)| cols > 0)
+        .map(|(cols, _)| usize::from(cols))
 }
 
 fn window_sort_rank(window: &str, bucket_id: &str) -> u8 {
@@ -1465,8 +1470,20 @@ mod tests {
         );
     }
 
+    fn mk_bucket(id: &str, window: &str, frac: f64, reset: &str) -> QuotaBucket {
+        QuotaBucket {
+            bucket_id: id.into(),
+            window: window.into(),
+            remaining_fraction: frac,
+            remaining_fraction_known: Some(true),
+            reset_time: reset.into(),
+            display_name: None,
+            description: None,
+        }
+    }
+
     #[test]
-    fn v131_ui_option_6b_method_1_normalization_two_col_and_narrow_fallback() {
+    fn quota_table_and_model_group_bullets_align_wide_and_narrow_widths() {
         assert_eq!(normalize_group_display_name("Gemini Models"), "Gemini");
         assert_eq!(
             normalize_group_display_name("Claude and GPT models"),
@@ -1487,24 +1504,8 @@ mod tests {
                     "Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Argon, Gemini 4 Hydrogen, Orchestrator (Neon), Orchestrator (Carbon), Orchestrator (Argon), Gemini 3.8 Flash".into(),
                 ),
                 buckets: vec![
-                    QuotaBucket {
-                        bucket_id: "gemini-weekly".into(),
-                        window: "weekly".into(),
-                        remaining_fraction: 0.95,
-                        remaining_fraction_known: Some(true),
-                        reset_time: "2026-12-05T12:45:00Z".into(),
-                        display_name: None,
-                        description: None,
-                    },
-                    QuotaBucket {
-                        bucket_id: "gemini-5h".into(),
-                        window: "5h".into(),
-                        remaining_fraction: 0.83,
-                        remaining_fraction_known: Some(true),
-                        reset_time: "2026-11-28T17:45:00Z".into(),
-                        display_name: None,
-                        description: None,
-                    },
+                    mk_bucket("gemini-weekly", "weekly", 0.95, "2026-12-05T12:45:00Z"),
+                    mk_bucket("gemini-5h", "5h", 0.83, "2026-11-28T17:45:00Z"),
                 ],
             },
             QuotaGroup {
@@ -1514,24 +1515,8 @@ mod tests {
                         .into(),
                 ),
                 buckets: vec![
-                    QuotaBucket {
-                        bucket_id: "claude-weekly".into(),
-                        window: "weekly".into(),
-                        remaining_fraction: 1.0,
-                        remaining_fraction_known: Some(true),
-                        reset_time: "2026-12-02T11:46:00Z".into(),
-                        display_name: None,
-                        description: None,
-                    },
-                    QuotaBucket {
-                        bucket_id: "claude-5h".into(),
-                        window: "5h".into(),
-                        remaining_fraction: 1.0,
-                        remaining_fraction_known: Some(true),
-                        reset_time: "2026-11-28T19:21:00Z".into(),
-                        display_name: None,
-                        description: None,
-                    },
+                    mk_bucket("claude-weekly", "weekly", 1.0, "2026-12-02T11:46:00Z"),
+                    mk_bucket("claude-5h", "5h", 1.0, "2026-11-28T19:21:00Z"),
                 ],
             },
         ]);
@@ -1597,7 +1582,7 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_v131_r2_p2_02_03_06_free_text_double_space_expired_quota_65_cols_and_long_model() {
+    fn quota_free_text_preserves_double_spaces_expired_width_and_long_model() {
         // 1. P2-02: Wrapped custom FreeText preserves internal double spaces verbatim.
         let free_groups = vec![DisplayQuotaGroup {
             label: "Custom".into(),
@@ -1625,48 +1610,16 @@ mod tests {
                 display_name: "Gemini Models".into(),
                 description: None,
                 buckets: vec![
-                    QuotaBucket {
-                        bucket_id: "gemini-weekly".into(),
-                        window: "weekly".into(),
-                        remaining_fraction: 0.95,
-                        remaining_fraction_known: Some(true),
-                        reset_time: "2026-12-05T12:45:00Z".into(),
-                        display_name: None,
-                        description: None,
-                    },
-                    QuotaBucket {
-                        bucket_id: "gemini-5h".into(),
-                        window: "5h".into(),
-                        remaining_fraction: 1.0,
-                        remaining_fraction_known: Some(true),
-                        reset_time: "1970-01-01T00:00:00Z".into(),
-                        display_name: None,
-                        description: None,
-                    },
+                    mk_bucket("gemini-weekly", "weekly", 0.95, "2026-12-05T12:45:00Z"),
+                    mk_bucket("gemini-5h", "5h", 1.0, "1970-01-01T00:00:00Z"),
                 ],
             },
             QuotaGroup {
                 display_name: "Claude and GPT models".into(),
                 description: None,
                 buckets: vec![
-                    QuotaBucket {
-                        bucket_id: "claude-weekly".into(),
-                        window: "weekly".into(),
-                        remaining_fraction: 0.75,
-                        remaining_fraction_known: Some(true),
-                        reset_time: "2026-11-28T02:00:00Z".into(),
-                        display_name: None,
-                        description: None,
-                    },
-                    QuotaBucket {
-                        bucket_id: "claude-5h".into(),
-                        window: "5h".into(),
-                        remaining_fraction: 0.83,
-                        remaining_fraction_known: Some(true),
-                        reset_time: "2026-11-28T17:45:00Z".into(),
-                        display_name: None,
-                        description: None,
-                    },
+                    mk_bucket("claude-weekly", "weekly", 0.75, "2026-11-28T02:00:00Z"),
+                    mk_bucket("claude-5h", "5h", 0.83, "2026-11-28T17:45:00Z"),
                 ],
             },
         ]);

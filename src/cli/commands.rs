@@ -2183,7 +2183,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn synthetic_a01_readonly_diagnostics_probe_replicas_once_and_preserve_precedence() {
+    async fn readonly_diagnostics_probe_replicas_once_and_preserve_precedence() {
         use crate::session::backend::BackendReplicaInspection;
         use crate::session::payload::{parse_session_payload_bytes, serialize_session_payload};
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2535,7 +2535,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn synthetic_v130_offline_from_local_import_sets_switched_in_and_guards_lineage() {
+    async fn offline_from_local_import_sets_switched_in_and_guards_lineage() {
         use crate::domain::quota::{QuotaBucket, QuotaGroup, QuotaObservation, QuotaSourceEnv};
         use crate::session::payload::extract_session_token_from_bytes;
 

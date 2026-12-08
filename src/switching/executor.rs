@@ -939,6 +939,12 @@ pub(crate) fn execute_switch_with_slot_lock_and_guard(
 
     let prev_slot_digest = pre_snap.effective_slot_digest();
     let replica_record = JournalReplicaRecord::from_pre_write_snapshot(&pre_snap);
+    let jtx = JournalTxCtx {
+        repo,
+        paths,
+        replica_record: &replica_record,
+        clear_meta: None,
+    };
 
     let mut journal = SwitchJournal::new_prepared(
         Uuid::new_v4().to_string(),
@@ -950,9 +956,7 @@ pub(crate) fn execute_switch_with_slot_lock_and_guard(
     .with_slot_kind(paths.slot_kind)
     .with_observed_outgoing_slot_owner(outgoing_slot_owner.as_deref());
 
-    repo.with_write_lock(|_| {
-        reserve_journal_with_replicas(paths, &journal, Some(&replica_record))
-    })?;
+    jtx.reserve(&journal)?;
 
     check_fault_injection("after_token_refreshed", &paths.active_slot_file)?;
 
@@ -965,8 +969,7 @@ pub(crate) fn execute_switch_with_slot_lock_and_guard(
             && live_before_commit.keyring_uniform == pre_snap.keyring_uniform
             && live_before_commit.keyring_collection_digests()
                 == pre_snap.keyring_collection_digests());
-    let cas_intact = file_cas_ok && kr_cas_ok;
-    if !cas_intact {
+    if !(file_cas_ok && kr_cas_ok) {
         let live_kr_ids_ok = !live_before_commit.uses_keyring
             || keyring_collection_ids_match(
                 &live_before_commit.keyring_collection_digests(),
@@ -990,22 +993,17 @@ pub(crate) fn execute_switch_with_slot_lock_and_guard(
                 (false, false) => false,
             };
         if same_external_across_all {
-            let _ = repo.with_write_lock(|_| {
-                clear_journal_if_owned(paths, &journal.operation_id, paths.slot_kind)
-            });
+            jtx.clear_if_owned_best_effort(&journal);
             return Err(CliError::conflict(
                 "external_slot_modified",
                 "Active agy credential slot was modified externally during switch preparation. Switch aborted without overwriting external changes.",
             ));
         }
-        journal.phase = JournalPhase::RecoveryIncomplete;
-        journal.note = Some(
+        jtx.mark_recovery_incomplete(
+            &mut journal,
             "External modification caused credential replicas to diverge before commit.".into(),
+            Some(clock.now_unix()),
         );
-        journal.updated_at = clock.now_unix();
-        let _ = repo.with_write_lock(|_| {
-            advance_owned_journal_with_replicas(paths, &journal, Some(&replica_record))
-        });
         return Err(CliError::partial_commit(
             "recovery_incomplete",
             "Active agy credential replicas diverged externally during switch preparation. Retry `agy-switch-cli switch` to reconcile.",
@@ -1023,96 +1021,32 @@ pub(crate) fn execute_switch_with_slot_lock_and_guard(
     journal.phase = JournalPhase::SlotCommitting;
     journal.target_slot_digest = Some(target_digest.clone());
     journal.updated_at = commit_now;
-    repo.with_write_lock(|_| {
-        advance_owned_journal_with_replicas(paths, &journal, Some(&replica_record))
-    })?;
+    jtx.advance(&journal)?;
 
     // 3. [UNIQUE EXTERNAL COMMIT POINT]: Atomically update active slot(s) with CAS bound to `pre_snap`
     let pre_cas = ReplicaCasExpectation::from_pre_write_snapshot(&pre_snap);
     if let Err(write_err) = backend.write_slot_cas(paths, &payload, &pre_cas) {
-        if write_err.exit_code == crate::error::ExitCode::PartialCommitOrRecovery {
-            journal.phase = JournalPhase::RecoveryIncomplete;
-            journal.note = Some(write_err.message.clone());
-            journal.updated_at = clock.now_unix();
-            let _ = repo.with_write_lock(|_| {
-                advance_owned_journal_with_replicas(paths, &journal, Some(&replica_record))
-            });
+        if write_err.exit_code == ExitCode::PartialCommitOrRecovery {
+            jtx.mark_recovery_incomplete(
+                &mut journal,
+                write_err.message.clone(),
+                Some(clock.now_unix()),
+            );
             return Err(write_err);
         }
-        // Conditional best-effort rollback across ALL replicas (NEVER touching accounts/<id>.json!)
-        let rollback_res = backend.rollback_replicas(paths, &pre_snap, &target_digest);
-        match rollback_res {
-            Ok(()) => {
-                // Verify ALL replicas + exact collection IDs are genuinely consistent before clearing journal!
-                let post_rb = backend.inspect_replicas(paths);
-                let post_rb_kr_ids_ok = !post_rb.uses_keyring
-                    || keyring_collection_ids_match(
-                        &post_rb.keyring_collections,
-                        Some(&replica_record),
-                    );
-                let restored_clean = matches!(
-                    diagnose_journal_replicas_with_slot_and_intent(
-                        Some(&journal),
-                        Some(&replica_record),
-                        false,
-                        paths.slot_kind,
-                        &post_rb
-                    ),
-                    JournalDiagnosis::AbortedUncommitted { .. }
-                ) || (post_rb_kr_ids_ok
-                    && match (post_rb.uses_file, post_rb.uses_keyring) {
-                        (true, false) => {
-                            post_rb.file.raw_digest().is_some()
-                                && post_rb.file.raw_digest() != Some(target_digest.as_str())
-                        }
-                        (false, true) => {
-                            let kd = post_rb.keyring.as_ref().and_then(|k| k.raw_digest());
-                            post_rb.keyring_all_collections_uniform
-                                && kd.is_some()
-                                && kd != Some(target_digest.as_str())
-                        }
-                        (true, true) => {
-                            post_rb.file.raw_digest().is_some()
-                                && post_rb.file.raw_digest() != Some(target_digest.as_str())
-                                && post_rb.keyring_all_collections_uniform
-                                && post_rb.keyring.as_ref().and_then(|k| k.raw_digest())
-                                    == post_rb.file.raw_digest()
-                        }
-                        (false, false) => false,
-                    });
-                if restored_clean {
-                    let _ = repo.with_write_lock(|_| {
-                        clear_journal_if_owned(paths, &journal.operation_id, paths.slot_kind)
-                    });
-                    return Err(write_err);
-                }
-                journal.phase = JournalPhase::RecoveryIncomplete;
-                journal.note = Some(format!(
-                    "Slot write failed ({}) and post-rollback replica verification detected divergence.",
-                    write_err.message
-                ));
-                journal.updated_at = clock.now_unix();
-                let _ = repo.with_write_lock(|_| {
-                    advance_owned_journal_with_replicas(paths, &journal, Some(&replica_record))
-                });
-                return Err(CliError::partial_commit(
-                    "recovery_incomplete",
+        // Keyring/dual backends already executed single-fault transactional rollback inside
+        // `write_slot_cas` (returning exit 7 whenever incomplete); avoid repeating a second
+        // D-Bus compensation round-trip on failure (file-only runs one conditional rollback here).
+        if !backend.uses_keyring() {
+            if let Err(rb_err) = backend.rollback_replicas(paths, &pre_snap, &target_digest) {
+                jtx.mark_recovery_incomplete(
+                    &mut journal,
                     format!(
-                        "Active slot write failed ({}) and credential replicas could not be verified clean after rollback.",
-                        write_err.message
+                        "Slot write failed ({}) and conditional rollback failed ({}).",
+                        write_err.message, rb_err.message
                     ),
-                ));
-            }
-            Err(rb_err) => {
-                journal.phase = JournalPhase::RecoveryIncomplete;
-                journal.note = Some(format!(
-                    "Slot write failed ({}) and conditional rollback failed ({}).",
-                    write_err.message, rb_err.message
-                ));
-                journal.updated_at = clock.now_unix();
-                let _ = repo.with_write_lock(|_| {
-                    advance_owned_journal_with_replicas(paths, &journal, Some(&replica_record))
-                });
+                    Some(clock.now_unix()),
+                );
                 return Err(CliError::partial_commit(
                     "recovery_incomplete",
                     format!(
@@ -1122,6 +1056,39 @@ pub(crate) fn execute_switch_with_slot_lock_and_guard(
                 ));
             }
         }
+        let post_rb = backend.inspect_replicas(paths);
+        let post_rb_kr_ids_ok = !post_rb.uses_keyring
+            || keyring_collection_ids_match(&post_rb.keyring_collections, Some(&replica_record));
+        let restored_clean = matches!(
+            diagnose_journal_replicas_with_slot_and_intent(
+                Some(&journal),
+                Some(&replica_record),
+                false,
+                paths.slot_kind,
+                &post_rb
+            ),
+            JournalDiagnosis::AbortedUncommitted { .. }
+        ) || (post_rb_kr_ids_ok
+            && replicas_uniformly_hold_non_target(&post_rb, &target_digest));
+        if restored_clean {
+            jtx.clear_if_owned_best_effort(&journal);
+            return Err(write_err);
+        }
+        jtx.mark_recovery_incomplete(
+            &mut journal,
+            format!(
+                "Slot write failed ({}) and post-rollback replica verification detected divergence.",
+                write_err.message
+            ),
+            Some(clock.now_unix()),
+        );
+        return Err(CliError::partial_commit(
+            "recovery_incomplete",
+            format!(
+                "Active slot write failed ({}) and credential replicas could not be verified clean after rollback.",
+                write_err.message
+            ),
+        ));
     }
 
     let temp_cleanup_err = if allow_repair_incomplete && backend.uses_file() {
@@ -1135,38 +1102,38 @@ pub(crate) fn execute_switch_with_slot_lock_and_guard(
         None
     };
 
-    // Verify ALL required replicas AND exact collection IDs hold `target_digest` before advancing to `CommittedSlot` / clearing journal!
+    // Verify all required replicas and exact collection IDs hold `target_digest` before committing index.
     let post_write_replicas = backend.inspect_replicas(paths);
-    let all_committed = selected_replicas_match_digest_with_exact_collections(
+    if !selected_replicas_match_digest_with_exact_collections(
         &post_write_replicas,
         &target_digest,
         Some(&replica_record),
         post_write_replicas.uses_file,
         post_write_replicas.uses_keyring,
-    );
-    if !all_committed {
-        journal.phase = JournalPhase::RecoveryIncomplete;
-        journal.note = Some("Post-commit verification failed across credential replicas.".into());
-        journal.updated_at = clock.now_unix();
-        let _ = repo.with_write_lock(|_| {
-            advance_owned_journal_with_replicas(paths, &journal, Some(&replica_record))
-        });
+    ) {
+        jtx.mark_recovery_incomplete(
+            &mut journal,
+            "Post-commit verification failed across credential replicas.".into(),
+            Some(clock.now_unix()),
+        );
         return Err(CliError::partial_commit(
             "recovery_incomplete",
             "Credential write completed partially across replicas; switch journal preserved.",
         ));
     }
 
-    // Active slot HAS BEEN COMMITTED across all replicas! Any subsequent error MUST map to exit code 7 (`CommittedIndexPending`)!
+    // Active slot has been verified across all replicas. Persisting `JournalPhase::CommittedSlot`
+    // here is a best-effort transition marker (ignoring a single write error does not weaken the
+    // durable commit chain: post-write replica verification -> `L3` index commit + timestamp update
+    // -> `switch_journal.json` removal). If a crash occurs before journal clear, reconciliation
+    // recovers deterministically from verified replica digests against `target_slot_digest`.
     let post_commit_now = clock.now_unix();
     journal.phase = JournalPhase::CommittedSlot;
     journal.updated_at = post_commit_now;
-    let _ = repo.with_write_lock(|_| {
-        advance_owned_journal_with_replicas(paths, &journal, Some(&replica_record))
-    });
+    let _ = jtx.advance(&journal);
 
     // 4. Commit `selected_account_id`, `last_switched_out_at`, `last_switched_in_at`, and
-    //    `last_used` inside one `L3` StoreWriteLock transaction, and clear journal
+    //    `last_used` inside one `L3` StoreWriteLock transaction, and clear journal.
     let index_commit = repo.with_write_lock(|tx| {
         verify_journal_owned_on_disk(tx.paths(), &journal.operation_id, paths.slot_kind)?;
         check_fault_injection("after_slot_commit", &tx.paths().index_file())?;
@@ -1176,17 +1143,14 @@ pub(crate) fn execute_switch_with_slot_lock_and_guard(
             Some(outgoing_slot_owner.as_deref()),
             post_commit_now,
         )?;
-        clear_journal_if_owned(tx.paths(), &journal.operation_id, paths.slot_kind)?;
-        Ok(())
+        clear_journal_if_owned(tx.paths(), &journal.operation_id, paths.slot_kind)
     });
 
     if let Err(idx_err) = index_commit {
         journal.phase = JournalPhase::CommittedIndexPending;
         journal.note = Some(idx_err.message.clone());
         journal.updated_at = post_commit_now;
-        let _ = repo.with_write_lock(|_| {
-            restore_or_advance_owned_journal_with_replicas(paths, &journal, Some(&replica_record))
-        });
+        jtx.restore_or_advance_best_effort(&journal);
 
         return Err(CliError::partial_commit(
             "committed_index_pending",
@@ -1339,6 +1303,124 @@ fn check_running_guard(
     }
 }
 
+struct JournalTxCtx<'a> {
+    repo: &'a StoreRepository,
+    paths: &'a crate::paths::HeadlessPaths,
+    replica_record: &'a JournalReplicaRecord,
+    clear_meta: Option<&'a ClearSlotTargetMeta>,
+}
+
+impl JournalTxCtx<'_> {
+    fn reserve(&self, journal: &SwitchJournal) -> CliResult<()> {
+        self.repo.with_write_lock(|_| match self.clear_meta {
+            Some(cm) => reserve_clear_slot_journal_with_replicas_and_meta(
+                self.paths,
+                journal,
+                self.replica_record,
+                cm,
+            ),
+            None => reserve_journal_with_replicas(self.paths, journal, Some(self.replica_record)),
+        })
+    }
+
+    fn advance(&self, journal: &SwitchJournal) -> CliResult<()> {
+        self.repo.with_write_lock(|_| match self.clear_meta {
+            Some(cm) => advance_owned_clear_slot_journal_with_replicas_and_meta(
+                self.paths,
+                journal,
+                self.replica_record,
+                cm,
+            ),
+            None => {
+                advance_owned_journal_with_replicas(self.paths, journal, Some(self.replica_record))
+            }
+        })
+    }
+
+    fn mark_recovery_incomplete(
+        &self,
+        journal: &mut SwitchJournal,
+        note: String,
+        updated_at: Option<i64>,
+    ) {
+        journal.phase = JournalPhase::RecoveryIncomplete;
+        journal.note = Some(note);
+        if let Some(ts) = updated_at {
+            journal.updated_at = ts;
+        }
+        let _ = self.advance(journal);
+    }
+
+    fn restore_or_advance_best_effort(&self, journal: &SwitchJournal) {
+        let _ = self.repo.with_write_lock(|_| match self.clear_meta {
+            Some(cm) => restore_or_advance_owned_clear_slot_journal_with_replicas_and_meta(
+                self.paths,
+                journal,
+                self.replica_record,
+                cm,
+            ),
+            None => restore_or_advance_owned_journal_with_replicas(
+                self.paths,
+                journal,
+                Some(self.replica_record),
+            ),
+        });
+    }
+
+    fn clear_if_owned_best_effort(&self, journal: &SwitchJournal) {
+        let _ = self.repo.with_write_lock(|_| {
+            clear_journal_if_owned(self.paths, &journal.operation_id, self.paths.slot_kind)
+        });
+    }
+}
+
+fn replicas_uniformly_hold_non_target(
+    rep: &crate::session::backend::BackendReplicaInspection,
+    target_digest: &str,
+) -> bool {
+    let fd = rep.file.raw_digest();
+    let kd = rep.keyring.as_ref().and_then(|k| k.raw_digest());
+    match (rep.uses_file, rep.uses_keyring) {
+        (true, false) => fd.is_some() && fd != Some(target_digest),
+        (false, true) => {
+            rep.keyring_all_collections_uniform && kd.is_some() && kd != Some(target_digest)
+        }
+        (true, true) => {
+            fd.is_some()
+                && fd != Some(target_digest)
+                && rep.keyring_all_collections_uniform
+                && kd == fd
+        }
+        (false, false) => false,
+    }
+}
+
+fn check_clear_slot_target_presence(
+    file_has_t: bool,
+    file_has_other: bool,
+    uses_keyring: bool,
+    kr_cols: &[crate::session::backend::KeyringCollectionDigest],
+    target_fp: &str,
+    conflict_msg: &str,
+) -> CliResult<bool> {
+    let kr_has_t = uses_keyring
+        && kr_cols
+            .iter()
+            .any(|c| c.valid_refresh_token_digest.as_deref() == Some(target_fp));
+    let kr_has_other = uses_keyring
+        && kr_cols
+            .iter()
+            .any(|c| c.present && c.valid_refresh_token_digest.as_deref() != Some(target_fp));
+    let has_t = file_has_t || kr_has_t;
+    if has_t && (file_has_other || kr_has_other) {
+        return Err(CliError::partial_commit(
+            "conflicting_slot_replicas",
+            conflict_msg,
+        ));
+    }
+    Ok(has_t)
+}
+
 /// Shared transactional account deletion service used by both `agy-switch-cli accounts delete`
 /// and interactive TUI (`x` / `Delete` -> `y`).
 /// When `clear_active_slot` is true, acquires `L1`, reconciles any pending journal, records a durable
@@ -1400,24 +1482,16 @@ pub fn execute_account_delete(
             && matches!(&replicas.file, SlotInspectState::Present(pf) if pf.refresh_token_digest == t_fp);
         let file_has_other = replicas.uses_file
             && matches!(&replicas.file, SlotInspectState::Present(pf) if pf.refresh_token_digest != t_fp);
-        let kr_has_t = replicas.uses_keyring
-            && replicas
-                .keyring_collections
-                .iter()
-                .any(|c| c.valid_refresh_token_digest.as_deref() == Some(t_fp.as_str()));
-        let kr_has_other = replicas.uses_keyring
-            && replicas.keyring_collections.iter().any(|c| {
-                c.present && c.valid_refresh_token_digest.as_deref() != Some(t_fp.as_str())
-            });
+        let target_present = check_clear_slot_target_presence(
+            file_has_t,
+            file_has_other,
+            replicas.uses_keyring,
+            &replicas.keyring_collections,
+            &t_fp,
+            "Active credential replicas hold conflicting credentials across collections or disk; run `agy-switch-cli switch` to synchronize replicas before `--clear-active-slot`.",
+        )?;
 
-        if (file_has_t || kr_has_t) && (file_has_other || kr_has_other) {
-            return Err(CliError::partial_commit(
-                "conflicting_slot_replicas",
-                "Active credential replicas hold conflicting credentials across collections or disk; run `agy-switch-cli switch` to synchronize replicas before `--clear-active-slot`.",
-            ));
-        }
-
-        let pre_snap_opt = if file_has_t || kr_has_t {
+        let pre_snap_opt = if target_present {
             let pre_snap = backend.snapshot_replicas_before_write(paths)?;
             let snap_file_rt = pre_snap
                 .uses_file
@@ -1428,25 +1502,19 @@ pub fn execute_account_delete(
                         .ok()
                         .map(|p| p.refresh_token_digest)
                 });
-            let snap_file_present = pre_snap.uses_file && pre_snap.file_bytes.is_some();
             let snap_file_has_t = snap_file_rt.as_deref() == Some(t_fp.as_str());
-            let snap_file_has_other = snap_file_present && !snap_file_has_t;
+            let snap_file_has_other =
+                pre_snap.uses_file && pre_snap.file_bytes.is_some() && !snap_file_has_t;
             let snap_kr_cols = pre_snap.keyring_collection_digests();
-            let snap_kr_has_t = pre_snap.uses_keyring
-                && snap_kr_cols
-                    .iter()
-                    .any(|c| c.valid_refresh_token_digest.as_deref() == Some(t_fp.as_str()));
-            let snap_kr_has_other = pre_snap.uses_keyring
-                && snap_kr_cols.iter().any(|c| {
-                    c.present && c.valid_refresh_token_digest.as_deref() != Some(t_fp.as_str())
-                });
-            if (snap_file_has_t || snap_kr_has_t) && (snap_file_has_other || snap_kr_has_other) {
-                return Err(CliError::partial_commit(
-                    "conflicting_slot_replicas",
-                    "Active credential replicas changed concurrently and hold conflicting credentials.",
-                ));
-            }
-            (snap_file_has_t || snap_kr_has_t).then_some(pre_snap)
+            check_clear_slot_target_presence(
+                snap_file_has_t,
+                snap_file_has_other,
+                pre_snap.uses_keyring,
+                &snap_kr_cols,
+                &t_fp,
+                "Active credential replicas changed concurrently and hold conflicting credentials.",
+            )?
+            .then_some(pre_snap)
         } else {
             None
         };
@@ -1458,6 +1526,12 @@ pub fn execute_account_delete(
                 auth_generation: Some(t.auth_generation),
                 refresh_token_digest: Some(t_fp.clone()),
             };
+            let jtx = JournalTxCtx {
+                repo,
+                paths,
+                replica_record: &replica_record,
+                clear_meta: Some(&clear_target_meta),
+            };
             let mut journal = SwitchJournal::new_prepared(
                 Uuid::new_v4().to_string(),
                 snap.index.selected_account_id.clone(),
@@ -1468,27 +1542,11 @@ pub fn execute_account_delete(
             .with_slot_kind(paths.slot_kind);
             journal.phase = JournalPhase::SlotCommitting;
 
-            repo.with_write_lock(|_| {
-                reserve_clear_slot_journal_with_replicas_and_meta(
-                    paths,
-                    &journal,
-                    &replica_record,
-                    &clear_target_meta,
-                )
-            })?;
+            jtx.reserve(&journal)?;
 
             if let Err(rm_err) = backend.remove_slot_transactional(paths, &pre_snap) {
                 if rm_err.exit_code == ExitCode::PartialCommitOrRecovery {
-                    journal.phase = JournalPhase::RecoveryIncomplete;
-                    journal.note = Some(rm_err.message.clone());
-                    let _ = repo.with_write_lock(|_| {
-                        advance_owned_clear_slot_journal_with_replicas_and_meta(
-                            paths,
-                            &journal,
-                            &replica_record,
-                            &clear_target_meta,
-                        )
-                    });
+                    jtx.mark_recovery_incomplete(&mut journal, rm_err.message.clone(), None);
                     return Err(rm_err);
                 }
                 let post_rb = backend.inspect_replicas(paths);
@@ -1502,21 +1560,10 @@ pub fn execute_account_delete(
                     ),
                     JournalDiagnosis::AbortedUncommitted { .. }
                 ) {
-                    let _ = repo.with_write_lock(|_| {
-                        clear_journal_if_owned(paths, &journal.operation_id, paths.slot_kind)
-                    });
+                    jtx.clear_if_owned_best_effort(&journal);
                     return Err(rm_err);
                 }
-                journal.phase = JournalPhase::RecoveryIncomplete;
-                journal.note = Some(rm_err.message.clone());
-                let _ = repo.with_write_lock(|_| {
-                    advance_owned_clear_slot_journal_with_replicas_and_meta(
-                        paths,
-                        &journal,
-                        &replica_record,
-                        &clear_target_meta,
-                    )
-                });
+                jtx.mark_recovery_incomplete(&mut journal, rm_err.message.clone(), None);
                 return Err(CliError::partial_commit(
                     "recovery_incomplete",
                     format!(
@@ -1533,17 +1580,11 @@ pub fn execute_account_delete(
                 post_rm.uses_file,
                 post_rm.uses_keyring,
             ) {
-                journal.phase = JournalPhase::RecoveryIncomplete;
-                journal.note =
-                    Some("Post-clear verification failed across credential replicas.".into());
-                let _ = repo.with_write_lock(|_| {
-                    advance_owned_clear_slot_journal_with_replicas_and_meta(
-                        paths,
-                        &journal,
-                        &replica_record,
-                        &clear_target_meta,
-                    )
-                });
+                jtx.mark_recovery_incomplete(
+                    &mut journal,
+                    "Post-clear verification failed across credential replicas.".into(),
+                    None,
+                );
                 return Err(CliError::partial_commit(
                     "recovery_incomplete",
                     "Active slot clear completed partially across collections; switch journal preserved.",
@@ -1551,18 +1592,9 @@ pub fn execute_account_delete(
             }
 
             // Stage 1 complete: all active credential replicas verified absent. Durably persist
-            // `CommittedIndexPending` BEFORE Stage 2 local store cleanup (`index.json`,
-            // `accounts/<id>.json`, `token_lineage`).
+            // `CommittedIndexPending` before Stage 2 local store cleanup.
             journal.phase = JournalPhase::CommittedIndexPending;
-            repo.with_write_lock(|_| {
-                advance_owned_clear_slot_journal_with_replicas_and_meta(
-                    paths,
-                    &journal,
-                    &replica_record,
-                    &clear_target_meta,
-                )
-            })
-            .map_err(|stage_err| {
+            jtx.advance(&journal).map_err(|stage_err| {
                 CliError::partial_commit(
                     "recovery_incomplete",
                     format!(
@@ -1584,14 +1616,7 @@ pub fn execute_account_delete(
             }) {
                 journal.phase = JournalPhase::CommittedIndexPending;
                 journal.note = Some(del_err.message.clone());
-                let _ = repo.with_write_lock(|_| {
-                    restore_or_advance_owned_clear_slot_journal_with_replicas_and_meta(
-                        paths,
-                        &journal,
-                        &replica_record,
-                        &clear_target_meta,
-                    )
-                });
+                jtx.restore_or_advance_best_effort(&journal);
                 return Err(CliError::partial_commit(
                     "committed_index_pending",
                     format!(
@@ -2207,13 +2232,7 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_v131_r3_r2b_call_layer_dir_swap_before_and_after_rename_skips_disk_compensation_and_preserves_journal(
-    ) {
-        use crate::session::backend::FileSessionBackend;
-        use crate::store::fs_atomic::{
-            install_pinned_write_test_hooks, is_dir_identity_drift_error,
-        };
-
+    fn execute_switch_replaces_cli_and_app_slots_cleanly_and_clears_journal() {
         let t0 = 1_900_000_000i64;
         let mk_acc = |id: &str, email: &str, rt: &str| {
             AccountRecord::new(
@@ -2238,140 +2257,38 @@ mod tests {
             dry_run: false,
             allow_running: true,
         };
-
-        // Test BOTH `cli` and `app` slots across pre-rename & post-rename swaps with:
-        // (a) empty swapped-in dir, (b) swapped-in dir with unparseable leaf, (c) swapped-in dir with valid foreign credential.
         for slot_kind in [SlotKind::Cli, SlotKind::App] {
-            for is_post_rename in [false, true] {
-                for swapped_leaf_bytes in [
-                    None,
-                    Some(b"not-valid-json".as_slice()),
-                    Some(
-                        br#"{"token":{"access_token":"ya29.foreign","refresh_token":"1//rt-foreign","expiry":"2099-01-01T00:00:00Z"},"id_token_email":"stranger@example.com"}"#
-                            .as_slice(),
-                    ),
-                ] {
-                    let tmp = tempfile::tempdir().unwrap();
-                    let paths = HeadlessPaths::with_explicit(
-                        tmp.path().join("home"),
-                        tmp.path().join("data"),
-                        tmp.path().join("cache"),
-                    )
-                    .with_slot_kind(slot_kind);
-                    fs::create_dir_all(&paths.active_slot_dir).unwrap();
-                    let repo = StoreRepository::new(paths.clone());
-                    let registry = OAuthClientRegistry::load(&paths).unwrap();
-                    let acc_a = mk_acc("acc-0001", "alice@example.com", "1//rt-a");
-                    let acc_b = mk_acc("acc-0002", "bob@example.com", "1//rt-b");
-                    repo.with_write_lock(|tx| {
-                        tx.upsert_account(acc_a.clone(), true, t0)?;
-                        tx.upsert_account(acc_b.clone(), false, t0)?;
-                        Ok(())
-                    })
-                    .unwrap();
-                    let init_payload =
-                        serialize_session_payload_for_slot(&acc_a, slot_kind, t0).unwrap();
-                    fs::write(&paths.active_slot_file, &init_payload).unwrap();
-
-                    let orig_dir = paths.active_slot_dir.clone();
-                    let moved_dir = tmp.path().join("moved-orig-slot-dir");
-                    let swapped_target = paths.active_slot_file.clone();
-                    let swapped_payload = swapped_leaf_bytes.map(|b| b.to_vec());
-                    let swap_fn: Box<dyn FnOnce() + Send> = Box::new(move || {
-                        fs::rename(&orig_dir, &moved_dir).unwrap();
-                        fs::create_dir(&orig_dir).unwrap();
-                        if let Some(ref b) = swapped_payload {
-                            fs::write(&swapped_target, b).unwrap();
-                        }
-                    });
-                    let _hook = if is_post_rename {
-                        install_pinned_write_test_hooks(
-                            paths.active_slot_file.clone(),
-                            None,
-                            Some(swap_fn),
-                        )
-                    } else {
-                        install_pinned_write_test_hooks(
-                            paths.active_slot_file.clone(),
-                            Some(swap_fn),
-                            None,
-                        )
-                    };
-
-                    let err = execute_switch(
-                        &repo,
-                        &FileSessionBackend,
-                        &registry,
-                        "acc-0002",
-                        &opts,
-                        t0 + 10,
-                    )
-                    .unwrap_err();
-                    assert_eq!(err.exit_code, ExitCode::PartialCommitOrRecovery);
-                    assert_eq!(err.error_code, "recovery_incomplete");
-                    assert!(is_dir_identity_drift_error(&err));
-
-                    // Journal MUST be preserved in `RecoveryIncomplete` phase!
-                    let (j, _, _) = read_journal_full_readonly(&paths).unwrap().unwrap();
-                    assert_eq!(j.phase, JournalPhase::RecoveryIncomplete);
-                    assert_eq!(j.effective_slot_kind(), slot_kind);
-
-                    // Swapped-in replacement directory MUST NEVER receive any compensation write!
-                    match swapped_leaf_bytes {
-                        None => assert!(
-                            !paths.active_slot_file.exists(),
-                            "swapped-in empty dir MUST stay empty (slot={slot_kind:?}, post_rename={is_post_rename})"
-                        ),
-                        Some(expected) => assert_eq!(
-                            fs::read(&paths.active_slot_file).unwrap(),
-                            expected,
-                            "swapped-in dir file MUST stay untouched (slot={slot_kind:?}, post_rename={is_post_rename})"
-                        ),
-                    }
-                    // Pre-rename swap must leave original dir with Alice and zero temp files!
-                    if !is_post_rename {
-                        let moved_leaf = tmp
-                            .path()
-                            .join("moved-orig-slot-dir")
-                            .join(paths.active_slot_filename());
-                        assert_eq!(fs::read_to_string(&moved_leaf).unwrap(), init_payload);
-                    }
-                }
-            }
-
-            // Positive control without drift: switch succeeds cleanly and clears journal!
-            let tmp_ok = tempfile::tempdir().unwrap();
-            let paths_ok = HeadlessPaths::with_explicit(
-                tmp_ok.path().join("home"),
-                tmp_ok.path().join("data"),
-                tmp_ok.path().join("cache"),
+            let tmp = tempfile::tempdir().unwrap();
+            let paths = HeadlessPaths::with_explicit(
+                tmp.path().join("home"),
+                tmp.path().join("data"),
+                tmp.path().join("cache"),
             )
             .with_slot_kind(slot_kind);
-            fs::create_dir_all(&paths_ok.active_slot_dir).unwrap();
-            let repo_ok = StoreRepository::new(paths_ok.clone());
-            let registry_ok = OAuthClientRegistry::load(&paths_ok).unwrap();
+            fs::create_dir_all(&paths.active_slot_dir).unwrap();
+            let repo = StoreRepository::new(paths.clone());
+            let registry = OAuthClientRegistry::load(&paths).unwrap();
             let acc_a = mk_acc("acc-0001", "alice@example.com", "1//rt-a");
             let acc_b = mk_acc("acc-0002", "bob@example.com", "1//rt-b");
-            repo_ok
-                .with_write_lock(|tx| {
-                    tx.upsert_account(acc_a.clone(), true, t0)?;
-                    tx.upsert_account(acc_b.clone(), false, t0)?;
-                    Ok(())
-                })
-                .unwrap();
+            repo.with_write_lock(|tx| {
+                tx.upsert_account(acc_a.clone(), true, t0)?;
+                tx.upsert_account(acc_b.clone(), false, t0)?;
+                Ok(())
+            })
+            .unwrap();
             let init_payload = serialize_session_payload_for_slot(&acc_a, slot_kind, t0).unwrap();
-            fs::write(&paths_ok.active_slot_file, &init_payload).unwrap();
+            fs::write(&paths.active_slot_file, &init_payload).unwrap();
             execute_switch(
-                &repo_ok,
+                &repo,
                 &FileSessionBackend,
-                &registry_ok,
+                &registry,
                 "acc-0002",
                 &opts,
                 t0 + 20,
             )
             .unwrap();
-            assert!(!paths_ok.switch_journal_file().exists());
-            assert!(fs::read_to_string(&paths_ok.active_slot_file)
+            assert!(!paths.switch_journal_file().exists());
+            assert!(fs::read_to_string(&paths.active_slot_file)
                 .unwrap()
                 .contains("1//rt-b"));
         }

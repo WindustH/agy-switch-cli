@@ -40,8 +40,8 @@
 
 | 预编译压缩包（按架构区分） | 适用硬件与系统环境 | 内置能力与体积说明 |
 | :--- | :--- | :--- |
-| **`agy-switch-cli-<版本>-x86_64-unknown-linux-musl.tar.gz`** | 常见 Intel / AMD 64 位云服务器、PC、WSL2 与 Docker 容器（`uname -m` 输出 `x86_64`） | **100% 纯静态单文件 ELF**（约 `12.5 MiB`，压缩包约 `5.7 MiB`，零外部 `.so` 动态库依赖），完整内置核心 CLI、`stats` 本地统计、`tui` 交互看板与纯 Rust D-Bus 系统钥匙串自适应后端 |
-| **`agy-switch-cli-<版本>-aarch64-unknown-linux-musl.tar.gz`** | ARM64 云服务器、树莓派与 ARM 容器（`uname -m` 输出 `aarch64`） | **100% 纯静态单文件 ELF**（约 `11.0 MiB`，压缩包约 `5.4 MiB`，零外部 `.so` 动态库依赖），内置与 `x86_64` 完全一致的全量功能 |
+| **`agy-switch-cli-<版本>-x86_64-unknown-linux-musl.tar.gz`** | 常见 Intel / AMD 64 位云服务器、PC、WSL2 与 Docker 容器（`uname -m` 输出 `x86_64`） | **纯静态单文件 ELF**（约 `12.5 MiB`，压缩包约 `5.7 MiB`，无外部 `.so` 动态库依赖），内置核心 CLI、`stats` 本地统计（内嵌 SQLite）、`tui` 交互看板与 D-Bus 系统钥匙串自适应后端 |
+| **`agy-switch-cli-<版本>-aarch64-unknown-linux-musl.tar.gz`** | ARM64 云服务器、树莓派与 ARM 容器（`uname -m` 输出 `aarch64`） | **纯静态单文件 ELF**（约 `11.0 MiB`，压缩包约 `5.4 MiB`，无外部 `.so` 动态库依赖），内置与 `x86_64` 一致的功能特性 |
 
 - **同一份二进制自动适配无头服务器与图形桌面**：
   - 在远程 SSH 服务器、Docker 容器、无桌面 WSL2 中运行时，默认的 `--backend auto` 会自动使用本地文件后端（`file`），零额外配置。
@@ -53,7 +53,7 @@
 
 ```bash
 # 第 1 步：在终端直接下载对应架构的压缩包与 SHA-256 校验文件（需要代理时可先 export https_proxy=... 或给 curl 加 -x）
-VER=v1.3.2
+VER=v1.3.3
 ARCH="$(uname -m)"   # x86_64 或 aarch64
 curl -fLO "https://github.com/MatrixC7/agy-switch-cli/releases/download/${VER}/agy-switch-cli-${VER}-${ARCH}-unknown-linux-musl.tar.gz"
 curl -fLO "https://github.com/MatrixC7/agy-switch-cli/releases/download/${VER}/agy-switch-cli-${VER}-${ARCH}-unknown-linux-musl.tar.gz.sha256"
@@ -114,7 +114,7 @@ cargo build --release --locked --target x86_64-unknown-linux-musl    # 纯静态
     - **输入内部账号 ID**（如 `acc-0001...`，可通过 `accounts list` 查看，用于区分极少数同邮箱重复记录）。
   - 如果你不想在命令行手动输入邮箱，可以直接运行 `agy-switch-cli tui` 打开可视化交互看板，通过上下方向键高亮选中账号后一键完成切号、调序、启停与导出。
 - **官方 `agy` 把当前登录账号保存在哪里？（桌面钥匙串 D-Bus 与本地文件的双层优先级机制）**
-  - 理解这一机制能彻底解开“为什么在图形桌面上改了文件却没切号”以及“`~/.gemini` 下好几个文件分别是什么”的疑惑。官方 `agy` CLI（以及新版桌面端 Antigravity App）内部采用同一套双层凭据存储逻辑（`composite_token_storage`），读取当前登录账号时按以下固定顺序查找：
+  - 理解这一机制有助于解释“为什么在图形桌面上改了文件却没切号”以及“`~/.gemini` 下多个文件分别是什么”。官方 `agy` CLI（以及新版桌面端 Antigravity App）内部采用同一套双层凭据存储逻辑（`composite_token_storage`），读取当前登录账号时按以下固定顺序查找：
   - **第一优先级：Linux 桌面系统钥匙串（D-Bus Secret Service，即 GNOME Keyring 或 KDE Wallet）**
     - 在带有图形界面的 Linux 桌面上，终端环境中存在活跃的本机 Unix D-Bus 会话套接字（`DBUS_SESSION_BUS_ADDRESS` 或 `$XDG_RUNTIME_DIR/bus`）。
     - 官方 `agy` 与桌面端 Antigravity App 都会优先通过 D-Bus 访问系统钥匙串（加密存储在 `~/.local/share/keyrings/` 或 `~/.local/share/kwalletd/` 中），读写标签为 `Password for 'antigravity' on 'gemini'`（属性 `service="gemini", username="antigravity"`）的同一条记录。
@@ -126,7 +126,7 @@ cargo build --release --locked --target x86_64-unknown-linux-musl    # 纯静态
     - `~/.gemini/jetski-standalone-oauth-token`：Antigravity App 2.x 独立/WSL 模式（及 VS Code 中的 Antigravity 扩展插件）在无系统钥匙串环境下的生效凭据文件（对应 `--slot app`）。
     - `~/.gemini/oauth_creds.json`：**并非**官方 Antigravity App 或 `agy` CLI 使用的凭据文件（在两者的官方二进制中均不存在该文件名）。它通常由 Google Gemini CLI（`gemini` 命令）或其他复用了同源 OAuth `client_id` 的第三方代理/脚本工具生成；保留或删除它均不影响官方 `agy` 当前登录身份。
     - **在有桌面钥匙串的系统上能否删除磁盘凭据文件？** 只要 GNOME Keyring / KDE Wallet 中已存有当前登录记录，手动删掉磁盘上残留的旧 `oauth_creds.json` 或 `antigravity-oauth-token` **文件**不会引起任何报错，官方 App 与 `agy` 会直接按第一优先级从钥匙串正常登录。
-  - **切号生效时机**：无论裸命令行 `agy` 还是通过 ACP 协议接入的客户端，均在进程启动或新建对话 Worker 时一次性加载凭据并常驻内存（不会按每轮提问重读磁盘或钥匙串）。因此，切换 `cli` 槽位均对**切换完成之后新启动的 `agy` 命令（或新开的对话）**立即生效；切换 WSL2 Antigravity App 的 `app` 槽位后，需关闭 Windows Antigravity App 并等待其 WSL2 后端进程退出后再重新打开生效。本工具绝不会中途篡改或强行打断正在运行中的进程。
+  - **切号生效时机**：裸命令行 `agy` 与通过 ACP 协议接入的客户端，均在进程启动或新建对话 Worker 时一次性加载凭据并常驻内存（不会按每轮提问重读磁盘或钥匙串）。因此，切换 `cli` 槽位对**切换完成之后新启动的 `agy` 命令（或新开的对话）**生效；切换 WSL2 Antigravity App 的 `app` 槽位后，需关闭 Windows Antigravity App 并等待其 WSL2 后端进程退出后再重新打开生效。本工具不会向正在运行中的官方进程注入信号或中途篡改其内存状态。
 - **配额池（`Gemini` vs `Claude / GPT`）与双窗口（`Weekly` 周额度 vs `5h` 五小时额度）**
   - Google Antigravity 的额度按**配额池**共享计算：
     - **`Gemini` 池**：常规 Gemini 系列模型共用。
@@ -134,13 +134,13 @@ cargo build --release --locked --target x86_64-unknown-linux-musl    # 纯静态
     - **`Argon` 池**：仅部分灰度测试账号才会被下发。普通商业订阅账号没有该池，`tui` 和 `quota` 会默认将其隐藏，属于正常现象。
   - 每个配额池按官方 `/usage` 实际返回的窗口桶展示与评估：存在 **`Weekly`（7 天滚动周总额度）** 与 **`5h`（5 小时短期防刷窗口）** 两个窗口时取短板 `min(Weekly, 5h)`，仅返回 `Weekly` 桶时直接按 `Weekly` 评估（不再展示不可靠的订阅 `Plan` 名称）。
 - **按需官方 CLI 委托查额与配额缓存保鲜期（`stale`）**
-  - 为彻底避免直连 Google 内部接口的风险，本工具的配额刷新（`quota --refresh`、`refresh` 与 `tui` 中的 `r`）仅在用户手动触发时委托本机已安装的官方 `agy -p "/usage" --output-format json < /dev/null`，**仅针对当前官方活跃槽位**查询最新配额（零对话落盘、零 token 消耗；尚未消耗的满额桶若返回 Unix Epoch 0 重置时间，工具自动归一化展示为 `—` 而不会误判过期）。
+  - 为规避直连 Google 内部接口的风险，本工具的配额刷新（`quota --refresh`、`refresh` 与 `tui` 中的 `r`）仅在用户手动触发时委托本机已安装的官方 `agy -p "/usage" --output-format json < /dev/null`，**仅针对当前官方活跃槽位**查询最新配额（按实测响应特征，返回空 `conversation_id` 且未观测到对话落盘与 token 消耗；尚未消耗的满额桶若返回 Unix Epoch 0 重置时间，工具自动归一化展示为 `—` 而不会误判过期）。
   - 本地配额缓存（`quota` 只读查看与休眠账号缓存）的默认保鲜期为 **`1 小时（3600 秒）`**：
     - 距离上次刷新 **1 小时以内**（且未跨过重置时间点），只读查看 `agy-switch-cli quota` 显示为 `known`（新鲜有效）。
     - 超过 **1 小时**后，缓存标为 `stale`。此时手动运行 `agy-switch-cli quota` **依然会正常展示上次缓存的进度表**，并在状态行温和提示可加 `--refresh`（`agy-switch-cli quota --refresh`）委托官方 `agy` 更新当前活跃槽位。
 - **合规边界与账号风控说明（`agy -p "/usage"`、ACP、多账号切换与降风险实践）**
   - **风险分层与已移除的高危路径**：
-    - 第三方客户端直连 Google 内部后端配额接口、伪造内部客户端请求头、借助后台无人值守守护进程定时轮询切号，或通过非官方代理/桥接层转发消费级 OAuth 令牌，明确违反 Google Antigravity 附加服务条款（第 6 节），属于自动化反滥用清扫（`403 PERMISSION_DENIED` / `TOS_VIOLATION`）的高风险来源。本工具已彻底移除全部内部接口直连、客户端标识伪造及后台自动切号守护进程。
+    - 第三方客户端直连 Google 内部后端配额接口、伪造内部客户端请求头、借助后台无人值守守护进程定时轮询切号，或通过非官方代理/桥接层转发消费级 OAuth 令牌，明确违反 Google Antigravity 附加服务条款（第 6 节），属于自动化反滥用清扫（`403 PERMISSION_DENIED` / `TOS_VIOLATION`）的高风险来源。本工具已移除内部接口直连、客户端标识伪造及后台自动切号守护进程。
   - **官方 CLI 委托查额（`agy -p "/usage"`）与 ACP 场景的残余风险**：
     - **技术实现口径**：本工具的实时查额统一委托本机已安装的官方 `agy -p "/usage" --output-format json < /dev/null`（打印模式内置斜杠命令，非 `agy acp`，当前 ACP 协议尚未暴露额度 RPC）。
     - **条款与风控灰区**：从 Google 消费级订阅条款（`oauth-personal`）的严格口径看，官方主要面向交互式 `agy` 与受支持 IDE 的薄客户端集成。无论是由第三方工具程序化调用 `agy -p "/usage"`，还是在外部编排框架中封装 `agy acp` 驱动自动化循环，都**不能保证零风控风险**，仍可能被判定为第三方工具包装或非交互式自动化访问。
@@ -173,10 +173,10 @@ cargo build --release --locked --target x86_64-unknown-linux-musl    # 纯静态
 
 - **`auto`（默认值，自动识别单一槽位并拒绝双槽盲猜）**：
   - 仅存在 `~/.gemini/antigravity-cli/antigravity-oauth-token`：自动选中 `cli` 槽位。
-  - 仅存在 `~/.gemini/jetski-standalone-oauth-token`（例如仅使用 Windows Antigravity App WSL 模式的 Ubuntu）：自动选中 `app` 槽位，且绝不凭空创建 `~/.gemini/antigravity-cli/` 目录。
+  - 仅存在 `~/.gemini/jetski-standalone-oauth-token`（例如仅使用 Windows Antigravity App WSL 模式的 Ubuntu）：自动选中 `app` 槽位，不创建 `~/.gemini/antigravity-cli/` 目录。
   - 两份槽位文件同时存在：拒绝猜测，返回退出码 `2`（`ambiguous_slot`）并列出两个文件路径，提示通过 `--slot cli` / `--slot app` 或在 `config.json` 中固定 `"slot"` 明确选择（仅读取本地账号库或统计库的纯库命令如 `accounts list`、`stats` 不受槽位歧义阻断）。
   - 两份槽位文件均不存在：若检测到 `~/.gemini/antigravity/` 或 `~/.antigravity-server/` 且本机未安装 `agy` 则自动落入 `app`，否则默认落入 `cli`。
-- **`cli`（显式官方 `agy` CLI 槽位）**：固定读写 `~/.gemini/antigravity-cli/antigravity-oauth-token`（并按 `--backend` 配合可选 Linux 系统钥匙串），100% 兼容原有全部 Linux 与 WSL2 `agy` CLI 工作流。
+- **`cli`（显式官方 `agy` CLI 槽位）**：固定读写 `~/.gemini/antigravity-cli/antigravity-oauth-token`（并按 `--backend` 配合可选 Linux 系统钥匙串），兼容受支持 Linux `x86_64`/`aarch64` 与 WSL2 下的 `agy` CLI 工作流。
 - **`app`（显式 Antigravity App 2.x 独立/WSL 槽位）**：
   - 固定以 `0600` 原子双 `fsync` 方式读写 `~/.gemini/jetski-standalone-oauth-token`（序列化自动补全 `token.expires_in` 与 43 位随机 Base64URL `writer_id`）。
   - `app` 槽位为纯文件槽位，不读写 `agy` 的 Linux 系统钥匙串条目，因此在 `app` 槽位下 `--backend auto` 与 `--backend file` 均走纯文件模式，显式传入 `--backend dual` 或 `--backend keyring` 会返回退出码 `2`。
@@ -185,14 +185,14 @@ cargo build --release --locked --target x86_64-unknown-linux-musl    # 纯静态
 #### `--backend` 四种凭据后端模式详解
 
 - **`auto`（默认值，日常无需手改）**：
-  - 在无桌面钥匙串的 SSH 服务器、Docker 容器或默认空壳 D-Bus 的 WSL2 中，先只读调用 D-Bus `ListNames` 核验 `org.freedesktop.secrets` 当前是否已在运行（绝不触发 D-Bus 按需激活唤醒休眠的 `gnome-keyring`），未检测到活跃钥匙串时自动使用 `file` 模式。
+  - 在无桌面钥匙串的 SSH 服务器、Docker 容器或默认空壳 D-Bus 的 WSL2 中，先只读调用 D-Bus `ListNames` 核验 `org.freedesktop.secrets` 当前是否已在运行（不触发 D-Bus 按需激活唤醒休眠的 `gnome-keyring`），未检测到活跃钥匙串时自动使用 `file` 模式。
   - 在存在本机已运行且持有持久化集合的 D-Bus 系统钥匙串（GNOME Keyring / KDE Wallet）的 Linux 图形桌面上，自动使用 `dual` 模式（当目标槽位为 `app` 时始终走纯 `file` 模式）。
 - **`dual`（显式双写同步）**：
   - 强制要求同时读写系统钥匙串与本地 `~/.gemini/antigravity-cli/antigravity-oauth-token` 文件，并在切号时执行双端原子事务与异常回滚（若当前环境没有可用钥匙串则明确报错退出）。
 - **`file`（纯本地文件模式）**：
   - 仅读写本地 `~/.gemini/antigravity-cli/antigravity-oauth-token` 文件，全程不访问或修改系统钥匙串。当通过 `--backend file`、`AGY_SWITCH_CLI_BACKEND=file` 或 `config.json` 中的 `"backend": "file"` **显式指定**为 `file` 模式且宿主环境中存在桌面 D-Bus 会话总线时，拉起官方 `agy` 子进程的入口（包括可选包装器 `run` 以及委托查额的 `quota --refresh` / `refresh` / `tui`）都会自动为 `agy` 子进程注入 `DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null`，从而确保 `agy` 严格读写本地文件槽位而与图形桌面 App 钥匙串登录态隔离（而无钥匙串服务器上的默认 `auto` 回退不会修改子进程 D-Bus 环境变量，不影响子进程内的 `systemctl --user` 等操作）。
 - **`keyring`（纯系统钥匙串模式，零本地文件读写）**：
-  - 仅读写系统 D-Bus Secret Service 钥匙串，绝不创建、修改、读取或要求本地 `~/.gemini/antigravity-cli/antigravity-oauth-token` 文件存在（适合已在图形桌面完全使用钥匙串管理登录态、希望保持磁盘上不留明文凭据文件的用户）。
+  - 仅读写系统 D-Bus Secret Service 钥匙串，不创建、修改、读取或要求本地 `~/.gemini/antigravity-cli/antigravity-oauth-token` 文件存在（适合已在图形桌面完全使用钥匙串管理登录态、希望保持磁盘上不留明文凭据文件的用户）。
 
 ---
 
@@ -209,7 +209,7 @@ agy-switch-cli status --json   # 输出结构化 JSON 巡检报告
 
 标准输出示例：
 ```text
-agy-switch-cli status (v1.3.2)
+agy-switch-cli status (v1.3.3)
   Backend:           dual
   Slot:              cli (/home/alice/.gemini/antigravity-cli/antigravity-oauth-token)
   Store status:      OK
@@ -243,7 +243,7 @@ agy-switch-cli status (v1.3.2)
   - 若找到了 `agy` 文件但无法执行、返回非零退出码或超过 3 秒卡死，则输出具体错误并返回退出码 `8`。
 - **`Antigravity App`（按需显示，已安装桌面端或 WSL2 后端 Antigravity App 版本只读探测）**：
   - 仅通过纯只读有界文件解析检测本机桌面端安装目录中的 `resources/app.asar`（读取内部 `package.json` / `product.json`）、解包目录中的 `resources/app/{product,package}.json`，或在 WSL2 中自动只读探测 `~/.antigravity-server/bin/<版本>/language_server`（优先取最高语义版本号），**全程不启动任何 Electron/GUI 子进程**。
-  - 在检测到桌面端 App 或 WSL2 后端时另起一行输出路径与版本号；在无头服务器、Docker 容器或未安装环境自动整行隐藏（`--json` 中通过 `antigravity_app_probe.found: false` 如实呈现），绝不因可选组件缺失或不可读而导致 `status` 报错退出。
+  - 在检测到桌面端 App 或 WSL2 后端时另起一行输出路径与版本号；在无头服务器、Docker 容器或未安装环境自动整行隐藏（`--json` 中通过 `antigravity_app_probe.found: false` 如实呈现），不会因可选组件缺失或不可读而导致 `status` 报错退出。
 - **按需出现的底部提示行**（平时环境无异常时不显示）：
   - `Config warning`：`config.json` 文件权限过宽（如 `0644`，建议改为 `chmod 600`）或包含被跳过的无效自定义客户端条目时的温和提示。
   - `Security warning`：`state/pending_auth/*.json` 或 `state/auth_sequence.json` 含有组或其他用户权限位时的安全收紧提示。
@@ -350,11 +350,11 @@ agy-switch-cli accounts add --from-local --label "local"
 # agy-switch-cli --slot app accounts add --from-local --label "wsl-app"
 ```
 - **按当前生效的 `--slot` 与 `--backend` 自动选择读取源**：
-  - 在 `cli` 槽位默认 **`auto`**（桌面有活跃钥匙串时）或 **`dual`** 模式下：程序优先读取系统钥匙串（`Password for 'antigravity' on 'gemini'`，若集合处于锁定状态会按标准接口请求解锁，而日常只读探测 `auto` / `current` / `status` 绝不触发解锁）；若钥匙串中尚无记录，则自动回退读取 `~/.gemini/antigravity-cli/antigravity-oauth-token`。
+  - 在 `cli` 槽位默认 **`auto`**（桌面有活跃钥匙串时）模式下：程序优先读取系统钥匙串（`Password for 'antigravity' on 'gemini'`），若集合处于锁定状态，只读探测（`status` / `current`）如实报告锁定态而不请求解锁，导入与切号等写路径按故障关闭返回退出码 `8`（`keyring_locked`）；在显式 **`dual`** 模式下，锁定集合按标准 D-Bus Secret Service 接口交互。若钥匙串中尚无记录，两者均回退读取 `~/.gemini/antigravity-cli/antigravity-oauth-token`。
   - 在 `cli` 槽位 **`file`** 模式（或无桌面服务器 / 容器环境）下：程序仅读取 `~/.gemini/antigravity-cli/antigravity-oauth-token`。
   - 在 `cli` 槽位 **`keyring`** 模式下：程序仅读取系统钥匙串，不会回退读取磁盘上的 `antigravity-oauth-token`。
   - 在 **`app`** 槽位（例如仅登录 Windows Antigravity App WSL 模式的默认 Ubuntu，经 `--slot auto` 自动选中或显式传 `--slot app`）下：程序直接读取 `~/.gemini/jetski-standalone-oauth-token`（`--json` 中 `local_source` 记为 `"app_session_file"`）。
-- **100% 纯本地离线入库（零网络请求）**：读取本地完整凭据载荷后，程序直接从 `id_token` JWT 或官方 `agy 1.5+` 写入的紧凑字段 `id_token_email` 中提取邮箱，并同步记录当前活跃槽位的切入时间戳（供 `tui` `Last Used (dur)` 列展示），全程不发起任何 OAuth 网络请求（若该邮箱已在库中则按令牌谱系防回退规则安全更新，不会重复建号；若极少数早期本地凭据文件缺失邮箱元数据，程序会给出清晰报错提示改用 `agy-switch-cli auth login` 或先启动一次官方 `agy`）。
+- **纯本地离线入库（零网络请求）**：读取本地完整凭据载荷后，程序直接从 `id_token` JWT 或官方 `agy 1.5+` 写入的紧凑字段 `id_token_email` 中提取邮箱，并同步记录当前活跃槽位的切入时间戳（供 `tui` `Last Used (dur)` 列展示），不发起 OAuth 网络请求（若该邮箱已在库中则按令牌谱系防回退规则安全更新，不会重复建号；若极少数早期本地凭据文件缺失邮箱元数据，程序会给出清晰报错提示改用 `agy-switch-cli auth login` 或先启动一次官方 `agy`）。
 
 **场景 B：手动安全粘贴单条 `refresh_token`**
 ```bash
@@ -493,7 +493,7 @@ agy-switch-cli switch bob@example.com --allow-running   # 在 /proc 不可读（
 - **不同环境与 `--backend` 模式下的切号行为**：
   - **纯无头环境（远程 SSH 服务器、Docker 容器、无桌面 WSL2）**：默认 `auto` 自动采用 `file` 模式，以 `0600` 权限原子替换 `~/.gemini/antigravity-cli/antigravity-oauth-token`，切完直接运行 `agy` 即刻生效。
   - **带有系统钥匙串的 Linux 图形桌面环境（如 KDE Plasma、GNOME）**：
-    - **默认用法（`auto` 自动启用 `dual` 事务性双写）**：直接运行 `agy-switch-cli switch bob@example.com`（无需手传额外参数），程序自动对系统钥匙串集合与本地 `antigravity-oauth-token` 执行前置快照、加密更新、双 `fsync` 落盘与双副本一致性回读校验（任一步失败自动双端回滚；若遇到传输中断等不确定状态则保留切换日志并返回退出码 `7`，后续交互式写命令会在安全 CAS 保护下尝试对账，并在安全核实状态与耐久性检查通过后清理日志，详见 [4.1 节 `status`](#41-环境状态只读巡检status) 的 `Journal status` 恢复指引）。切完后在任意终端直接输入 `agy` 立即使用新账号。
+    - **默认用法（`auto` 检测到活跃未锁定钥匙串时启用 `dual` 事务性双写）**：直接运行 `agy-switch-cli switch bob@example.com`（无需手传额外参数；若钥匙串已运行但锁定，则返回退出码 `8` 故障关闭），程序对系统钥匙串集合与本地 `antigravity-oauth-token` 执行前置快照、加密更新、双 `fsync` 落盘与双副本一致性回读校验（可确认安全的失败路径自动回滚；遇到传输中断等不确定状态时保留切换日志并返回退出码 `7`，后续交互式写命令仅在安全核实状态、CAS 校验与耐久性检查通过后完成对账并清理日志，无法安全判定时保留现场并继续返回退出码 `7`，详见 [4.1 节 `status`](#41-环境状态只读巡检status) 的 `Journal status` 恢复指引）。切完后新启动的 `agy` 进程即使用新账号。
     - **仅用钥匙串不留本地文件（`--backend keyring`）**：执行 `agy-switch-cli --backend keyring switch bob@example.com`（或在 `config.json` 中设 `"backend": "keyring"`），程序仅读写系统钥匙串，完全不创建或修改 `~/.gemini/antigravity-cli/antigravity-oauth-token`。
     - **桌面与 CLI 账号隔离（显式 `--backend file` + `run`）**：若希望桌面端 App 保持原钥匙串账号、仅让终端里的 `agy` 换用另一个账号，可执行 `agy-switch-cli --backend file switch bob@example.com` 只改本地文件，再通过可选方式 `agy-switch-cli --backend file run -- agy` 启动（显式选择 `file` 后端时，`run` 会自动为子进程屏蔽桌面钥匙串总线）。
 
@@ -501,7 +501,7 @@ agy-switch-cli switch bob@example.com --allow-running   # 在 /proc 不可读（
 
 ### 4.5 配额查询与官方 CLI 委托刷新：`quota` / `refresh`
 
-所有联网配额刷新均仅在用户按需触发时通过本机官方 `agy -p "/usage" --output-format json < /dev/null` 执行，且**严格仅支持刷新当前官方活跃槽位**（绝不在后台批量扫描休眠账号）；评估默认直接覆盖全部配额池（`all`）：
+所有联网配额刷新均仅在用户按需触发时通过本机官方 `agy -p "/usage" --output-format json < /dev/null` 执行，且**仅支持刷新当前官方活跃槽位**（不在后台批量扫描休眠账号）；评估默认直接覆盖全部配额池（`all`）：
 
 ```bash
 # 1. 纯只读查看当前选中账号的本地缓存配额表（零网络请求）：
@@ -560,7 +560,7 @@ agy-switch-cli run -- agy
 ```
 
 **`run` 的确定性工作机制**：
-- **纯本地离线凭据准备、零网络请求**：若传入 `--account <ID|EMAIL>`，纯本地离线将目标账号凭据同步至当前生效后端槽位（切出前自动回采原槽位最新令牌）；若省略 `--account`，则校验当前选中账号凭据与生效槽位一致（全程零 OAuth `/token` 网络调用，由官方 `agy` 启动时自行按需续期，绝不隐式拉取配额或自动切换账号）。
+- **纯本地离线凭据准备（零网络请求）**：若传入 `--account <ID|EMAIL>`，纯本地离线将目标账号凭据同步至当前生效后端槽位（切出前回采原槽位已确认归属的更新鲜令牌）；若省略 `--account`，则校验当前选中账号凭据与生效槽位一致（不发起 OAuth `/token` 网络调用，由官方 `agy` 启动时自行按需续期，不隐式拉取配额或自动切换账号）。
 - **显式 `file` 后端自动隔离桌面钥匙串总线**：
   - 当通过命令行 `--backend file`、环境变量 `AGY_SWITCH_CLI_BACKEND=file` 或 `config.json` 中的 `"backend": "file"` **显式选择 `file` 后端**，且宿主环境中存在桌面会话总线（`DBUS_SESSION_BUS_ADDRESS` 或 `$XDG_RUNTIME_DIR/bus`）时，`run` 自身使用本地 `FileSessionBackend`（全程不触碰桌面钥匙串），并自动将拉起的 `agy` 子进程的 `DBUS_SESSION_BUS_ADDRESS` 设为 `unix:path=/dev/null`，确保终端内的 `agy` 从本地文件槽位读取凭据，而不影响桌面端 App 原有的钥匙串账号。
   - 若保持默认的 `--backend auto`，在无 Secret Service 钥匙串的无头 SSH 服务器上自动回退至 `file` 时，程序**不会**覆盖子进程的 `DBUS_SESSION_BUS_ADDRESS`，从而保证 `agy` 会话内部执行 `systemctl --user` 等用户总线命令完全不受影响。
@@ -586,7 +586,7 @@ agy-switch-cli tui
     ```
     其中灰度池 `Argon` 仅在活跃账号存在该池数据时出现；满额未消耗桶的重置时间展示为 `(—)`；若发生外部漂移且当前槽位不匹配任何已存账号，顶部显示 `— (no active account)` 且不将任何行标为 `*`。
   - 当常规高度终端宽度偏窄、完整展开行超出列宽时，按实际内容宽度依次自动收紧：中窄窗（如 64 列）保持 2 行并将左侧前缀收紧为 `Quota (2m)`、`Weekly` 简写为 `Wk`；更窄窗口（如 52/44 列）将 `Quota (<age>):` 置于独立标题行、下方保留完整池名或切换短池名 `Gem`/`3P`；极端窄窗则将 `5h` 与 `Wk` 拆行展示，确保两组倒计时始终可见且右括号对齐。
-  - 在较矮终端（`7–13` 行）下，`Quota` 头部自动折叠为单行摘要（如 `Quota (2m ago) : Gem 97%/97% · 3P 100%/100%`）保住主表行；在 `< 11` 行分屏下顶部状态进一步折叠为紧凑单行；在 `< 7` 行极矮高度下隐藏独立头部，采用单行退化列表展示账号邮箱、`Last Used (dur)` 与状态，确保在任意尺寸下都不超出物理视口边界。
+  - 最小受支持终端尺寸为 **`80×24`**（达到该尺寸及以上时保持输出不越界且关键信息可见）。在较矮终端（`7–13` 行）下，`Quota` 头部当前会自动折叠为单行摘要（如 `Quota (2m ago) : Gem 97%/97% · 3P 100%/100%`）；在 `< 11` 行分屏下顶部状态折叠为紧凑单行；在 `< 7` 行高度下隐藏独立头部并退化为单行列表。低于 `80×24` 的终端排版不属受支持承诺范围，仅保证不崩溃、不泄密及退出时恢复终端状态。
   - 在宽度小于 `152` 列的窗口中自动隐藏冗长的 36 位 `ID` 列；当账号数量超出窗口高度时保持顶栏、表头与底栏固定并跟随光标平滑滚动（标题栏显示 `[Showing X-Y of N]`），同时在表格首行/末行内嵌定高的 **`... (<K> more above)`** 与 **`... (<K> more below)`** 折叠提示行，滚动全程总行数恒定不跳动。
 - **继承全局 `--slot` 与 `--backend` 并在顶栏明确标识（无看板内切换热键）**：
   - `tui` 严格继承全局生效槽位与后端（`cli` 槽位显示 `Session [file]` / `Session [dual]` / `Session [keyring]`，`app` 槽位显示 `Session [app]`），不在看板内部设置易误触的切换热键，保证全局行为一致。
@@ -646,15 +646,15 @@ agy-switch-cli tui
 - **`stats list`**：按时间倒序（最新在前）列出单次模型调用明细行，展示时间、模型、总输入、缓存命中、命中率、输出、首字耗时、总耗时、吐字速度与状态（不传窗口参数时默认为 `--recent 10`）。
 
 #### 核心设计边界
-- **100% 纯离线、源目录零写入与有界流式扫描**：
-  - 全程通过绑定已核验目录句柄的自定义零写入 SQLite VFS（`"agy_pinned_ro"`，叠加 `SQLITE_OPEN_READ_ONLY`、`PRAGMA query_only = true` 与内存临时表 `PRAGMA temp_store = MEMORY`，且仅凭真实 Linux OFD 锁才启用可靠共享内存读锁分支，无 OFD 支持时自动回退堆索引并执行全量元数据与文件头复验）读取本地数据库，每个数据库在单一读事务快照下完成扫描，无论面对普通库、关闭态 WAL 库还是活跃写入中的 WAL 库，均绝不在会话目录创建或修改任何 `-wal` / `-shm` / `-journal` 伴生文件，也不发起任何联网请求。
+- **纯离线、源目录零写入与有界流式扫描**：
+  - 通过绑定已核验目录句柄的只读 SQLite VFS（`"agy_pinned_ro"`，叠加 `SQLITE_OPEN_READ_ONLY`、`PRAGMA query_only = true` 与内存临时表 `PRAGMA temp_store = MEMORY`）读取本地数据库，不对官方会话目录创建或修改 `-wal` / `-shm` / `-journal` 伴生文件，也不发起联网请求。在支持 Linux OFD 锁的标准环境下对活库使用只读共享内存映射；遇到非标准文件系统或并发写入高负载交错时，允许读到稍旧快照、短暂退避重试或计入 `unreadable_databases` 降级。
   - 在标准带索引的官方会话库与归档库上，扫描期采用 `steps` / `gen_metadata` 锁步流式游标、索引归档点查（同时打开的数据库句柄恒定 `<= 2`，即 `O(1)` 描述符占用）与容量上限 `500` 的有界最小堆（`O(500)` 候选内存），避免将全量历史调用全部缓存在内存中；对于缺少索引的异常表结构，不将大 BLOB 投入 SQLite 内存排序器，并施加显式行数预算（默认 `50,000` 行，超限时明确降级计入 `unreadable_databases`）。
   - 在 VFS 实际打开主库与伴生文件时全程强制执行普通文件校验与非阻塞读取，安全跳过符号链接、命名管道以及超过 `64 MiB` 的异常超大记录，并将损坏、无读取权限、超预算无索引表或目录读取异常准确计入 `unreadable_databases`。
 - **不做联网 API 费用折算**：
   - Antigravity 订阅按周额度与 5 小时窗口计费，不同订阅套餐并无统一按量单价，因此工具直接展示真实的输入、缓存与输出 Token 数量，不做虚构的美元费用估算。
 - **不主动重启桌面端窗口**：
   - `--source app` 仅用于只读统计桌面端及 WSL2 `~/.gemini/antigravity/conversations/` 留存的会话数据库。
-  - 当通过 `--slot app` 操作 Antigravity App 2.x 独立/WSL 槽位时，本工具仅做纯本地凭据替换与 `.antigravity-server/.../language_server` 进程只读状态检测，绝不强杀或重启外部窗口。
+  - 当通过 `--slot app` 操作 Antigravity App 2.x 独立/WSL 槽位时，本工具仅做纯本地凭据替换与 `.antigravity-server/.../language_server` 进程只读状态检测，不会向外部窗口发送终止信号或主动重启。
 
 #### 共享参数详解（`stats summary` 与 `stats list` 通用）
 
@@ -817,7 +817,7 @@ Requests (newest first, showing 5)
 | `4` | `QuotaUnavailableOrStale` | 目标账号尚无配额缓存，或在 `--json` 严格模式下缓存已过期/未知（加 `--refresh` 刷新即可） |
 | `5` | `LockBusyOrConflict` | 并发锁繁忙，或安全拦截了使用已淘汰旧令牌覆盖新令牌的操作 |
 | `6` | `AuthOrClientError` | OAuth 授权失败、令牌已被撤销（运行 `auth reauthorize` 重新授权即可恢复） |
-| `7` | `PartialCommitOrRecovery` | 上次切号或清槽中途留下未完成日志，或远端已签发新令牌但本地落盘失败（修复磁盘条件后执行 `switch <ID\|EMAIL>` 等交互式写命令自动安全对账，或按提示重新授权恢复） |
+| `7` | `PartialCommitOrRecovery` | 上次切号或清槽中途留下未完成日志，或远端已签发新令牌但本地落盘失败（修复磁盘条件后执行 `switch <ID\|EMAIL>` 等交互式写命令会在安全核实状态与耐久性检查后尝试对账，无法安全判定时保留现场并继续返回退出码 `7`；或按提示重新授权恢复） |
 | `8` | `EnvironmentNotReady` | `/proc` 不可读、传了 `--require-idle`（或使用 `run`）时检测到正在运行的 `agy` 进程、钥匙串后端未就绪，或本机已安装的 `agy --version` 探测失败 |
 
 ---
@@ -951,7 +951,7 @@ Requests (newest first, showing 5)
   - 同目录下的 `~/.gemini/antigravity/antigravity_state.pbtxt` 仅记录新手引导、迁移号与界面皮肤等元数据，不含任何账号或令牌绑定，切号时无需修改。
   - 对话统计数据库位于 WSL2 内部的 `~/.gemini/antigravity/conversations/`，可直接运行 `agy-switch-cli stats summary --source app` 或 `stats list` 零写入统计用量。
 - **零配置自动识别与手动切号流程**：
-  1. 在仅使用 Windows Antigravity App WSL 模式（未安装 `agy`）的 Ubuntu 中，直接运行 `agy-switch-cli status` 即可通过默认 `--slot auto` 自动选中 `app` 槽位（绝不凭空创建 `~/.gemini/antigravity-cli/`），并自动探测 `~/.antigravity-server/bin/<版本>/language_server` 版本号。
+  1. 在仅使用 Windows Antigravity App WSL 模式（未安装 `agy`）的 Ubuntu 中，直接运行 `agy-switch-cli status` 即可通过默认 `--slot auto` 自动选中 `app` 槽位（不创建 `~/.gemini/antigravity-cli/`），并自动探测 `~/.antigravity-server/bin/<版本>/language_server` 版本号。
   2. 执行 `agy-switch-cli accounts add --from-local` 即可将当前已登录账号纯离线抓入账号库；需要新增其他账号时可使用 `agy-switch-cli auth login --ssh --open-browser`（WSL2 下会自动按白名单安全尝试 `wslview` 或 `rundll32.exe url.dll,FileProtocolHandler` 打开 Windows 浏览器）。
   3. 切号时建议先关闭 Windows Antigravity App（等待 `language_server` 后端进程因 `--exit_on_stdin_close` 自动退出），再执行 `agy-switch-cli switch <ID|EMAIL>`（或在 `tui` 按 `s`）写入新的 `jetski-standalone-oauth-token`（自动生成 `token.expires_in` 与 43 位随机 `writer_id`），最后重新打开 Windows Antigravity App 即可切换生效。若 App 尚未关闭，执行 `switch` 会给出温和提醒，加 `--require-idle` 会直接拦截并返回退出码 `8`。
 
@@ -968,7 +968,7 @@ Requests (newest first, showing 5)
   - Windows 挂载盘 `/mnt/c/` 在 POSIX `0600` 权限语义、原子重命名与 `flock` 文件锁行为上存在兼容性差异与明显 I/O 延迟，不适合作为凭据库目录。
 - **WSL2 D-Bus 半截态说明与处理**：
   - **默认空壳 D-Bus（常见于未安装桌面环境的 Ubuntu WSL2）**：虽然 `/run/user/1000/bus` 套接字存在，但总线上既无运行中也没有可激活的 `org.freedesktop.secrets`。默认 `--backend auto` 会自动回退为 `file`，且 `status` 不再误报 `D-Bus note`。
-  - **装过但未运行的休眠 `gnome-keyring`**：`--backend auto` 先通过只读 `ListNames` 检查，绝不会通过 D-Bus 按需激活强行唤醒休眠的锁定钥匙串。
+  - **装过但未运行的休眠 `gnome-keyring`**：`--backend auto` 先通过只读 `ListNames` 检查，不会通过 D-Bus 按需激活唤醒休眠的锁定钥匙串。
   - **后台已运行但处于锁定态的 `gnome-keyring`（`keyring_locked`）**：为避免本地文件与运行中钥匙串分裂，工具保持严格故障关闭（退出码 `8`），并在报错与 `status` 的 `Keyring note` 中明确提示两种处置方式：
     - 在 `config.json` 中固定 `"backend": "file"`（操作 `cli` 槽位启动 `agy` 时配合可选包装器 `agy-switch-cli --backend file run -- agy` 隔离 D-Bus）；
     - 或解锁/卸载 WSL2 中闲置的 `gnome-keyring-daemon`（若你仅使用 `app` 槽位，`--slot app` 本身纯走文件模式，不受 `gnome-keyring` 影响）。

@@ -1,12 +1,12 @@
 use crate::error::{CliError, CliResult};
 use crate::store::fs_atomic::map_io_error;
 use std::fs;
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::os::fd::RawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::{
-    atomic::{AtomicBool, AtomicI32, Ordering},
+    atomic::{AtomicI32, AtomicU8, Ordering},
     LazyLock, Mutex,
 };
 
@@ -14,10 +14,16 @@ pub const MAX_SECRET_BYTES: usize = 16 * 1024;
 pub const MAX_BATCH_SECRET_BYTES: usize = 64 * 1024;
 const GUARDED_SIGNALS: [libc::c_int; 4] =
     [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
+const SIGNAL_NONE: u8 = 0;
+const SIGNAL_NEWLINE_STDERR: u8 = 1;
+#[cfg(any(feature = "tui", feature = "stats"))]
+const SIGNAL_LEAVE_ALT_STDOUT: u8 = 2;
+#[cfg(any(feature = "tui", feature = "stats"))]
+pub(crate) const LEAVE_ALT_AND_SHOW_CURSOR: &[u8] = b"\x1b[?25h\x1b[?1049l";
 
 static TTY_PROMPT_MUTEX: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 static ACTIVE_TERMIOS_FD: AtomicI32 = AtomicI32::new(-1);
-static ACTIVE_PROMPT_JSON_MODE: AtomicBool = AtomicBool::new(false);
+static ACTIVE_SIGNAL_ACTION: AtomicU8 = AtomicU8::new(SIGNAL_NONE);
 static mut SAVED_SIGNAL_TERMIOS: libc::termios = unsafe { std::mem::zeroed() };
 
 /// Write human-only interactive prompt/authorization instructions without EVER polluting `stdout`
@@ -33,7 +39,7 @@ pub fn write_interactive_prompt(json_mode: bool, text: &str) {
         let _ = stderr.flush();
         return;
     }
-    if unsafe { libc::isatty(libc::STDIN_FILENO) } != 1 {
+    if !io::stdin().is_terminal() {
         return;
     }
     let tty_file = fs::OpenOptions::new()
@@ -52,19 +58,30 @@ pub fn write_interactive_prompt(json_mode: bool, text: &str) {
     }
 }
 
-/// Async-signal-safe POSIX handler restoring terminal `ECHO` if the process receives
-/// `SIGINT` / `SIGTERM` / `SIGHUP` / `SIGQUIT` while blocked reading a secret token.
-extern "C" fn restore_echo_signal_handler(sig: libc::c_int) {
+/// Async-signal-safe POSIX handler restoring saved `termios` (and emitting an optional stderr
+/// newline or leaving the alternate screen) before re-raising the signal with `SIG_DFL`.
+extern "C" fn restore_terminal_signal_handler(sig: libc::c_int) {
     let fd = ACTIVE_TERMIOS_FD.swap(-1, Ordering::SeqCst);
-    if fd >= 0 {
-        unsafe {
-            let _ = libc::tcsetattr(fd, libc::TCSANOW, &raw const SAVED_SIGNAL_TERMIOS);
-            if !ACTIVE_PROMPT_JSON_MODE.load(Ordering::SeqCst) {
-                let _ = libc::write(libc::STDERR_FILENO, b"\n".as_ptr().cast(), 1);
+    unsafe {
+        if fd >= 0 {
+            match ACTIVE_SIGNAL_ACTION.load(Ordering::SeqCst) {
+                #[cfg(any(feature = "tui", feature = "stats"))]
+                SIGNAL_LEAVE_ALT_STDOUT => {
+                    let _ = libc::write(
+                        libc::STDOUT_FILENO,
+                        LEAVE_ALT_AND_SHOW_CURSOR.as_ptr().cast(),
+                        LEAVE_ALT_AND_SHOW_CURSOR.len(),
+                    );
+                    let _ = libc::tcsetattr(fd, libc::TCSANOW, &raw const SAVED_SIGNAL_TERMIOS);
+                }
+                action => {
+                    let _ = libc::tcsetattr(fd, libc::TCSANOW, &raw const SAVED_SIGNAL_TERMIOS);
+                    if action == SIGNAL_NEWLINE_STDERR {
+                        let _ = libc::write(libc::STDERR_FILENO, b"\n".as_ptr().cast(), 1);
+                    }
+                }
             }
         }
-    }
-    unsafe {
         let mut dfl: libc::sigaction = std::mem::zeroed();
         dfl.sa_sigaction = libc::SIG_DFL;
         libc::sigemptyset(&mut dfl.sa_mask);
@@ -73,52 +90,127 @@ extern "C" fn restore_echo_signal_handler(sig: libc::c_int) {
     }
 }
 
-/// RAII + POSIX signal guard restoring original `libc::termios` settings on both normal `Drop`
-/// (returns, errors, panics) AND terminating signals (`SIGINT`/`SIGTERM`/`SIGHUP`/`SIGQUIT`).
-/// Zero dependency on optional `crossterm`/`tui` features so `--no-default-features` builds
-/// retain 100% of terminal echo-suppression and restoration protection!
-struct TermiosEchoGuard {
-    fd: RawFd,
-    orig: libc::termios,
-    prev_actions: [(libc::c_int, libc::sigaction); 4],
+pub(crate) fn tcgetattr(fd: RawFd) -> Option<libc::termios> {
+    unsafe {
+        let mut t: libc::termios = std::mem::zeroed();
+        (libc::tcgetattr(fd, &mut t) == 0).then_some(t)
+    }
 }
 
-impl TermiosEchoGuard {
-    fn install(fd: RawFd, orig: libc::termios) -> Self {
+/// RAII + POSIX signal guard restoring original `libc::termios` settings on both normal `Drop`
+/// (returns, errors, panics) and guarded terminating signals. Shared by TTY secret entry (even
+/// under `--no-default-features`) and the full-screen `tui` / `stats --watch` guards.
+pub(crate) struct TermiosSignalGuard {
+    fd: RawFd,
+    orig: libc::termios,
+    prev_actions: [Option<(libc::c_int, libc::sigaction)>; 4],
+}
+
+impl TermiosSignalGuard {
+    fn install(fd: RawFd, orig: libc::termios, signals: &[libc::c_int], action: u8) -> Self {
+        let mut prev_actions: [Option<(libc::c_int, libc::sigaction)>; 4] = [const { None }; 4];
         unsafe {
             SAVED_SIGNAL_TERMIOS = orig;
-        }
-        ACTIVE_TERMIOS_FD.store(fd, Ordering::SeqCst);
-
-        let mut prev_actions: [(libc::c_int, libc::sigaction); 4] = unsafe { std::mem::zeroed() };
-        for (slot, &sig) in prev_actions.iter_mut().zip(GUARDED_SIGNALS.iter()) {
-            let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
-            sa.sa_sigaction = restore_echo_signal_handler as *const () as libc::sighandler_t;
-            unsafe {
+            ACTIVE_SIGNAL_ACTION.store(action, Ordering::SeqCst);
+            ACTIVE_TERMIOS_FD.store(fd, Ordering::SeqCst);
+            for (slot, &sig) in prev_actions.iter_mut().zip(signals.iter()) {
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction =
+                    restore_terminal_signal_handler as *const () as libc::sighandler_t;
                 libc::sigemptyset(&mut sa.sa_mask);
                 sa.sa_flags = libc::SA_RESETHAND;
                 let mut old: libc::sigaction = std::mem::zeroed();
-                let _ = libc::sigaction(sig, &sa, &mut old);
-                *slot = (sig, old);
+                if libc::sigaction(sig, &sa, &mut old) == 0 {
+                    *slot = Some((sig, old));
+                }
             }
         }
-
         Self {
             fd,
             orig,
             prev_actions,
         }
     }
+
+    #[cfg(any(feature = "tui", feature = "stats"))]
+    pub(crate) fn try_install_sigquit_alt(fd: RawFd) -> Option<Self> {
+        let orig = tcgetattr(fd)?;
+        Some(Self::install(
+            fd,
+            orig,
+            &[libc::SIGQUIT],
+            SIGNAL_LEAVE_ALT_STDOUT,
+        ))
+    }
+
+    pub(crate) fn apply_modified(&self, modify: impl FnOnce(&mut libc::termios)) -> io::Result<()> {
+        let mut next = self.orig;
+        modify(&mut next);
+        if unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &next) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
 }
 
-impl Drop for TermiosEchoGuard {
+impl Drop for TermiosSignalGuard {
     fn drop(&mut self) {
-        ACTIVE_TERMIOS_FD.store(-1, Ordering::SeqCst);
+        // Restore termios while the idempotent signal handler is still armed, then disarm and
+        // restore previous signal dispositions.
         unsafe {
             let _ = libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig);
-            for (sig, prev) in &self.prev_actions {
+            ACTIVE_TERMIOS_FD.store(-1, Ordering::SeqCst);
+            for (sig, prev) in self.prev_actions.iter().flatten() {
                 let _ = libc::sigaction(*sig, prev, std::ptr::null_mut());
             }
+        }
+    }
+}
+
+#[cfg(any(feature = "tui", feature = "stats"))]
+pub(crate) fn ensure_interactive_tty(subcommand: &str) -> CliResult<()> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(CliError::usage(format!(
+            "`agy-switch-cli {subcommand}` requires an interactive terminal (TTY)."
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "tui", feature = "stats"))]
+pub(crate) async fn recv_opt_signal(sig: &mut Option<tokio::signal::unix::Signal>) {
+    match sig.as_mut() {
+        Some(s) => {
+            s.recv().await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+#[cfg(any(feature = "tui", feature = "stats"))]
+pub(crate) struct ExitSignals {
+    sigint: Option<tokio::signal::unix::Signal>,
+    sigterm: Option<tokio::signal::unix::Signal>,
+    sighup: Option<tokio::signal::unix::Signal>,
+}
+
+#[cfg(any(feature = "tui", feature = "stats"))]
+impl ExitSignals {
+    pub(crate) fn install() -> Self {
+        use tokio::signal::unix::{signal, SignalKind};
+        Self {
+            sigint: signal(SignalKind::interrupt()).ok(),
+            sigterm: signal(SignalKind::terminate()).ok(),
+            sighup: signal(SignalKind::hangup()).ok(),
+        }
+    }
+
+    pub(crate) async fn recv(&mut self) {
+        tokio::select! {
+            _ = recv_opt_signal(&mut self.sigint) => {}
+            _ = recv_opt_signal(&mut self.sigterm) => {}
+            _ = recv_opt_signal(&mut self.sighup) => {}
         }
     }
 }
@@ -154,37 +246,40 @@ pub fn read_secret_from_tty_with_mode(prompt: &str, json_mode: bool) -> CliResul
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let stdin_fd: RawFd = libc::STDIN_FILENO;
-    if unsafe { libc::isatty(stdin_fd) } != 1 {
+    if !io::stdin().is_terminal() {
         return Err(CliError::usage(
             "Interactive token entry requires a TTY with echo suppression. In non-interactive scripts/pipes, pass `--from-local`, `--from-stdin`, or `--from-file <PATH>` explicitly.",
         ));
     }
 
-    let mut orig: libc::termios = unsafe { std::mem::zeroed() };
-    if unsafe { libc::tcgetattr(stdin_fd, &mut orig) } != 0 {
-        return Err(CliError::io(
+    let orig = tcgetattr(stdin_fd).ok_or_else(|| {
+        CliError::io(
             "termios_unavailable",
             "Refusing to read secret: `tcgetattr` failed on terminal.",
-        ));
-    }
+        )
+    })?;
 
-    let mut no_echo = orig;
-    no_echo.c_lflag &= !libc::ECHO;
-    no_echo.c_lflag |= libc::ECHONL;
+    let action = if json_mode {
+        SIGNAL_NONE
+    } else {
+        SIGNAL_NEWLINE_STDERR
+    };
+    let restore_guard = TermiosSignalGuard::install(stdin_fd, orig, &GUARDED_SIGNALS, action);
 
-    ACTIVE_PROMPT_JSON_MODE.store(json_mode, Ordering::SeqCst);
-    let _restore_guard = TermiosEchoGuard::install(stdin_fd, orig);
-
-    if unsafe { libc::tcsetattr(stdin_fd, libc::TCSANOW, &no_echo) } != 0 {
-        return Err(CliError::io(
-            "termios_echo_disable_failed",
-            "Refusing to read secret: `tcsetattr` failed to disable terminal echo.",
-        ));
-    }
+    restore_guard
+        .apply_modified(|t| {
+            t.c_lflag &= !libc::ECHO;
+            t.c_lflag |= libc::ECHONL;
+        })
+        .map_err(|_| {
+            CliError::io(
+                "termios_echo_disable_failed",
+                "Refusing to read secret: `tcsetattr` failed to disable terminal echo.",
+            )
+        })?;
 
     // Double-check that ECHO bit is genuinely cleared
-    let mut check: libc::termios = unsafe { std::mem::zeroed() };
-    if unsafe { libc::tcgetattr(stdin_fd, &mut check) } != 0 || (check.c_lflag & libc::ECHO) != 0 {
+    if tcgetattr(stdin_fd).is_none_or(|check| (check.c_lflag & libc::ECHO) != 0) {
         return Err(CliError::io(
             "termios_echo_still_active",
             "Refusing to read secret: terminal refused to clear ECHO flag.",

@@ -18,6 +18,7 @@ use crate::store::fs_atomic::{
 use crate::store::locks::{
     try_acquire_pending_auth_lock_nonblocking, with_store_write_lock, StoreWriteGuard,
 };
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -161,39 +162,69 @@ impl StoreRepository {
         self.lock_timeout
     }
 
+    fn read_versioned_json_opt<T: DeserializeOwned>(
+        &self,
+        path: &Path,
+        label: &str,
+        schema_label: &str,
+        version_of: fn(&T) -> u32,
+    ) -> CliResult<Option<T>> {
+        ensure_no_symlink_components_under(&self.paths.data_dir, path)?;
+        let Some(bytes) = read_regular_file_opt_bounded(path, MAX_STORE_FILE_BYTES, label)? else {
+            return Ok(None);
+        };
+        let value: T = serde_json::from_slice(&bytes).map_err(|e| {
+            CliError::data(format_safe_json_error(
+                &format!("{label} '{}'", path.display()),
+                &e,
+            ))
+        })?;
+        let ver = version_of(&value);
+        if ver != STORE_SCHEMA_VERSION {
+            return Err(CliError::data(format!(
+                "Unsupported {schema_label} schema_version {ver} in '{}'.",
+                path.display()
+            )));
+        }
+        Ok(Some(value))
+    }
+
+    fn read_id_versioned_json_opt<T: DeserializeOwned>(
+        &self,
+        expected_id: &str,
+        path: &Path,
+        labels: (&str, &str),
+        version_of: fn(&T) -> u32,
+        id_of: fn(&T) -> &str,
+    ) -> CliResult<Option<T>> {
+        validate_account_id(expected_id).map_err(CliError::data)?;
+        let Some(value) = self.read_versioned_json_opt(path, labels.0, labels.1, version_of)?
+        else {
+            return Ok(None);
+        };
+        let found = id_of(&value);
+        if found != expected_id {
+            return Err(CliError::data(format!(
+                "{} ID mismatch: expected '{expected_id}', found '{found}'.",
+                labels.0
+            )));
+        }
+        Ok(Some(value))
+    }
+
     /// Pure read-only lookup of a single `TokenLineageArchive` (`<data_dir>/state/token_lineage/<account_id>.json`).
     pub fn read_token_lineage_readonly(
         &self,
         account_id: &str,
     ) -> CliResult<Option<TokenLineageArchive>> {
-        validate_account_id(account_id).map_err(CliError::data)?;
         let path = self.paths.token_lineage_file(account_id);
-        ensure_no_symlink_components_under(&self.paths.data_dir, &path)?;
-        let Some(bytes) =
-            read_regular_file_opt_bounded(&path, MAX_STORE_FILE_BYTES, "Token lineage file")?
-        else {
-            return Ok(None);
-        };
-        let archive: TokenLineageArchive = serde_json::from_slice(&bytes).map_err(|e| {
-            CliError::data(format_safe_json_error(
-                &format!("Token lineage file '{}'", path.display()),
-                &e,
-            ))
-        })?;
-        if archive.schema_version != STORE_SCHEMA_VERSION {
-            return Err(CliError::data(format!(
-                "Unsupported token lineage schema_version {} in '{}'.",
-                archive.schema_version,
-                path.display()
-            )));
-        }
-        if archive.account_id != account_id {
-            return Err(CliError::data(format!(
-                "Token lineage file ID mismatch: expected '{account_id}', found '{}'.",
-                archive.account_id
-            )));
-        }
-        Ok(Some(archive))
+        self.read_id_versioned_json_opt(
+            account_id,
+            &path,
+            ("Token lineage file", "token lineage"),
+            |a: &TokenLineageArchive| a.schema_version,
+            |a| a.account_id.as_str(),
+        )
     }
 
     /// Pure read-only lookup of a single `PendingAuthRecord` rotation lineage file (`<data_dir>/state/pending_lineage/<pending_id>.json`).
@@ -201,34 +232,14 @@ impl StoreRepository {
         &self,
         pending_id: &str,
     ) -> CliResult<Option<TokenLineageArchive>> {
-        validate_account_id(pending_id).map_err(CliError::data)?;
         let path = self.paths.pending_lineage_file(pending_id);
-        ensure_no_symlink_components_under(&self.paths.data_dir, &path)?;
-        let Some(bytes) =
-            read_regular_file_opt_bounded(&path, MAX_STORE_FILE_BYTES, "Pending lineage file")?
-        else {
-            return Ok(None);
-        };
-        let archive: TokenLineageArchive = serde_json::from_slice(&bytes).map_err(|e| {
-            CliError::data(format_safe_json_error(
-                &format!("Pending lineage file '{}'", path.display()),
-                &e,
-            ))
-        })?;
-        if archive.schema_version != STORE_SCHEMA_VERSION {
-            return Err(CliError::data(format!(
-                "Unsupported pending lineage schema_version {} in '{}'.",
-                archive.schema_version,
-                path.display()
-            )));
-        }
-        if archive.account_id != pending_id {
-            return Err(CliError::data(format!(
-                "Pending lineage file ID mismatch: expected '{pending_id}', found '{}'.",
-                archive.account_id
-            )));
-        }
-        Ok(Some(archive))
+        self.read_id_versioned_json_opt(
+            pending_id,
+            &path,
+            ("Pending lineage file", "pending lineage"),
+            |a: &TokenLineageArchive| a.schema_version,
+            |a| a.account_id.as_str(),
+        )
     }
 
     /// Pure read-only validation of all `<data_dir>/state/token_lineage/*.json` and `<data_dir>/state/pending_lineage/*.json` files (used by `status`).
@@ -311,34 +322,14 @@ impl StoreRepository {
         &self,
         pending_id: &str,
     ) -> CliResult<Option<PendingAuthRecord>> {
-        validate_account_id(pending_id).map_err(CliError::data)?;
         let path = self.paths.pending_auth_file(pending_id);
-        ensure_no_symlink_components_under(&self.paths.data_dir, &path)?;
-        let Some(bytes) =
-            read_regular_file_opt_bounded(&path, MAX_STORE_FILE_BYTES, "Pending auth file")?
-        else {
-            return Ok(None);
-        };
-        let rec: PendingAuthRecord = serde_json::from_slice(&bytes).map_err(|e| {
-            CliError::data(format_safe_json_error(
-                &format!("Pending auth file '{}'", path.display()),
-                &e,
-            ))
-        })?;
-        if rec.schema_version != STORE_SCHEMA_VERSION {
-            return Err(CliError::data(format!(
-                "Unsupported pending auth schema_version {} in '{}'.",
-                rec.schema_version,
-                path.display()
-            )));
-        }
-        if rec.id != pending_id {
-            return Err(CliError::data(format!(
-                "Pending auth file ID mismatch: expected '{pending_id}', found '{}'.",
-                rec.id
-            )));
-        }
-        Ok(Some(rec))
+        self.read_id_versioned_json_opt(
+            pending_id,
+            &path,
+            ("Pending auth file", "pending auth"),
+            |r: &PendingAuthRecord| r.schema_version,
+            |r| r.id.as_str(),
+        )
     }
 
     /// Pure read-only snapshot: ZERO file/dir creation, ZERO repairs, ZERO network.
@@ -405,47 +396,33 @@ impl StoreRepository {
         Ok(StoreSnapshot { index, accounts })
     }
 
-    pub fn read_account_unchecked(&self, id: &str) -> CliResult<AccountRecord> {
-        validate_account_id(id).map_err(CliError::data)?;
+    fn read_account_opt_readonly(&self, id: &str) -> CliResult<Option<AccountRecord>> {
         let path = self.paths.account_file(id);
-        ensure_no_symlink_components_under(&self.paths.data_dir, &path)?;
-        let Some(bytes) =
-            read_regular_file_opt_bounded(&path, MAX_STORE_FILE_BYTES, "Account file")?
-        else {
-            return Err(CliError::data(format!(
-                "Indexed account file '{}' is missing.",
-                path.display()
-            )));
-        };
-        let acc: AccountRecord = serde_json::from_slice(&bytes).map_err(|e| {
-            CliError::data(format_safe_json_error(
-                &format!("Account file '{}'", path.display()),
-                &e,
-            ))
-        })?;
-        if acc.schema_version != STORE_SCHEMA_VERSION {
-            return Err(CliError::data(format!(
-                "Unsupported account schema_version {} in '{}'.",
-                acc.schema_version,
-                path.display()
-            )));
-        }
-        if acc.id != id {
-            return Err(CliError::data(format!(
-                "Account file ID mismatch: expected '{id}', found '{}'.",
-                acc.id
-            )));
-        }
-        Ok(acc)
+        self.read_id_versioned_json_opt(
+            id,
+            &path,
+            ("Account file", "account"),
+            |a: &AccountRecord| a.schema_version,
+            |a| a.id.as_str(),
+        )
     }
 
-    /// Locate an existing account matching `refresh_token` (either current fingerprint OR superseded rotation history,
-    /// including overflow `token_lineage` archives) without mutating disk state, allowing callers (`accounts add`)
-    /// to acquire `L2` BEFORE `/token` network exchange!
-    pub fn find_account_by_refresh_token_readonly(
+    pub fn read_account_unchecked(&self, id: &str) -> CliResult<AccountRecord> {
+        self.read_account_opt_readonly(id)?.ok_or_else(|| {
+            CliError::data(format!(
+                "Indexed account file '{}' is missing.",
+                self.paths.account_file(id).display()
+            ))
+        })
+    }
+
+    /// Locate an existing account matching `refresh_token` and report whether it matched the
+    /// active token (`false`) or superseded rotation history (`true`, including overflow
+    /// `token_lineage` archives) so callers do not need to reopen the lineage file.
+    pub fn find_account_match_by_refresh_token_readonly(
         &self,
         refresh_token: &str,
-    ) -> CliResult<Option<AccountRecord>> {
+    ) -> CliResult<Option<(AccountRecord, bool)>> {
         let trimmed = refresh_token.trim();
         if trimmed.is_empty() {
             return Ok(None);
@@ -453,13 +430,26 @@ impl StoreRepository {
         let fp = token_digest(trimmed);
         let snap = self.read_snapshot()?;
         for acc in snap.accounts {
-            if acc.token.refresh_token_fingerprint() == fp
-                || self.account_has_superseded_rt(&acc, trimmed)?
-            {
-                return Ok(Some(acc));
+            if acc.token.refresh_token_fingerprint() == fp {
+                return Ok(Some((acc, false)));
+            }
+            if self.account_has_superseded_rt(&acc, trimmed)? {
+                return Ok(Some((acc, true)));
             }
         }
         Ok(None)
+    }
+
+    /// Locate an existing account matching `refresh_token` (either current fingerprint OR superseded rotation history,
+    /// including overflow `token_lineage` archives) without mutating disk state, allowing callers (`accounts add`)
+    /// to acquire `L2` BEFORE `/token` network exchange.
+    pub fn find_account_by_refresh_token_readonly(
+        &self,
+        refresh_token: &str,
+    ) -> CliResult<Option<AccountRecord>> {
+        Ok(self
+            .find_account_match_by_refresh_token_readonly(refresh_token)?
+            .map(|(acc, _)| acc))
     }
 
     /// Locate an existing account ID matching import identity (`id`, `refresh_token` current/history, or `email+client`)
@@ -486,26 +476,12 @@ impl StoreRepository {
     /// Pure read-only strict lookup of monotonic `AuthSequenceState` (`<data_dir>/state/auth_sequence.json`).
     pub fn read_auth_sequence_readonly(&self) -> CliResult<Option<AuthSequenceState>> {
         let path = self.paths.auth_sequence_file();
-        ensure_no_symlink_components_under(&self.paths.data_dir, &path)?;
-        let Some(bytes) =
-            read_regular_file_opt_bounded(&path, MAX_STORE_FILE_BYTES, "Auth sequence file")?
-        else {
-            return Ok(None);
-        };
-        let state: AuthSequenceState = serde_json::from_slice(&bytes).map_err(|e| {
-            CliError::data(format_safe_json_error(
-                &format!("Auth sequence file '{}'", path.display()),
-                &e,
-            ))
-        })?;
-        if state.schema_version != STORE_SCHEMA_VERSION {
-            return Err(CliError::data(format!(
-                "Unsupported auth sequence schema_version {} in '{}'.",
-                state.schema_version,
-                path.display()
-            )));
-        }
-        Ok(Some(state))
+        self.read_versioned_json_opt(
+            &path,
+            "Auth sequence file",
+            "auth sequence",
+            |s: &AuthSequenceState| s.schema_version,
+        )
     }
 
     /// Pure read-only strict listing of durable `PendingAuthRecord` files (`<data_dir>/state/pending_auth/*.json`).
@@ -765,6 +741,72 @@ impl<'a> StoreWriteTx<'a> {
         write_atomic_durable(&self.repo.paths.index_file(), &bytes)
     }
 
+    fn save_lineage_archive_merged(
+        &self,
+        id: &str,
+        is_pending: bool,
+        incoming: Vec<String>,
+        current_fp: &str,
+        force_truncated: bool,
+    ) -> CliResult<()> {
+        let (existing_opt, dir, target, kind_label) = if is_pending {
+            (
+                self.repo.read_pending_lineage_readonly(id)?,
+                self.repo.paths.pending_lineage_dir(),
+                self.repo.paths.pending_lineage_file(id),
+                "pending",
+            )
+        } else {
+            (
+                self.repo.read_token_lineage_readonly(id)?,
+                self.repo.paths.token_lineage_dir(),
+                self.repo.paths.token_lineage_file(id),
+                "token",
+            )
+        };
+        let mut archive = existing_opt.unwrap_or_else(|| TokenLineageArchive {
+            schema_version: STORE_SCHEMA_VERSION,
+            account_id: id.to_string(),
+            truncated: false,
+            digests: Vec::new(),
+        });
+        archive.schema_version = STORE_SCHEMA_VERSION;
+        archive.account_id = id.to_string();
+        if force_truncated {
+            archive.truncated = true;
+        }
+        // Single-pass O(N + M) order-preserving deduplication keeping each digest's newest position.
+        let cap = MAX_ARCHIVED_RT_DIGESTS;
+        let hint = (archive.digests.len() + incoming.len()).min(cap);
+        let mut seen = HashSet::with_capacity(hint);
+        let mut kept_rev = Vec::with_capacity(hint);
+        for d in incoming
+            .into_iter()
+            .rev()
+            .chain(archive.digests.drain(..).rev())
+        {
+            if d.is_empty() || d == current_fp || !seen.insert(d.clone()) {
+                continue;
+            }
+            if kept_rev.len() >= cap {
+                archive.truncated = true;
+                break;
+            }
+            kept_rev.push(d);
+        }
+        kept_rev.reverse();
+        archive.digests = kept_rev;
+
+        ensure_private_dir(&dir)?;
+        ensure_no_symlink_components_under(&self.repo.paths.data_dir, &target)?;
+        let archive_bytes = serde_json::to_vec_pretty(&archive).map_err(|_| {
+            CliError::data(format!(
+                "Failed to serialize {kind_label} lineage archive for '{id}'."
+            ))
+        })?;
+        write_atomic_durable(&target, &archive_bytes)
+    }
+
     pub fn save_account(&self, account: &AccountRecord) -> CliResult<()> {
         validate_account_id(&account.id).map_err(CliError::data)?;
         if account.token.expiry_timestamp <= 0 {
@@ -774,7 +816,8 @@ impl<'a> StoreWriteTx<'a> {
             )));
         }
 
-        if account.previous_refresh_token_digests.len() > MAX_PREVIOUS_RT_DIGESTS {
+        let compact_owned;
+        let to_write = if account.previous_refresh_token_digests.len() > MAX_PREVIOUS_RT_DIGESTS {
             let in_mem_hit_ceiling =
                 account.previous_refresh_token_digests.len() >= MAX_IN_MEMORY_RT_DIGESTS;
             let mut compact = account.clone();
@@ -784,56 +827,24 @@ impl<'a> StoreWriteTx<'a> {
                 .previous_refresh_token_digests
                 .drain(0..overflow_count)
                 .collect();
-
-            let mut archive = self
-                .repo
-                .read_token_lineage_readonly(&compact.id)?
-                .unwrap_or_else(|| TokenLineageArchive {
-                    schema_version: STORE_SCHEMA_VERSION,
-                    account_id: compact.id.clone(),
-                    truncated: false,
-                    digests: Vec::new(),
-                });
-            archive.schema_version = STORE_SCHEMA_VERSION;
-            archive.account_id = compact.id.clone();
-            if in_mem_hit_ceiling {
-                archive.truncated = true;
-            }
             let current_fp = compact.token.refresh_token_fingerprint();
-            for d in spilled {
-                if d != current_fp {
-                    archive.digests.retain(|existing| existing != &d);
-                    archive.digests.push(d);
-                }
-            }
-            archive.digests.retain(|existing| existing != &current_fp);
-            if archive.digests.len() > MAX_ARCHIVED_RT_DIGESTS {
-                let excess = archive.digests.len() - MAX_ARCHIVED_RT_DIGESTS;
-                archive.digests.drain(0..excess);
-                archive.truncated = true;
-            }
-            ensure_private_dir(&self.repo.paths.token_lineage_dir())?;
-            let archive_bytes = serde_json::to_vec_pretty(&archive).map_err(|_| {
-                CliError::data(format!(
-                    "Failed to serialize token lineage archive for '{}'.",
-                    compact.id
-                ))
-            })?;
-            write_atomic_durable(
-                &self.repo.paths.token_lineage_file(&compact.id),
-                &archive_bytes,
+            self.save_lineage_archive_merged(
+                &compact.id,
+                false,
+                spilled,
+                &current_fp,
+                in_mem_hit_ceiling,
             )?;
+            compact_owned = compact;
+            &compact_owned
+        } else {
+            account
+        };
 
-            let bytes = serde_json::to_vec_pretty(&compact).map_err(|_| {
-                CliError::data(format!("Failed to serialize account '{}'.", compact.id))
-            })?;
-            return write_atomic_durable(&self.repo.paths.account_file(&compact.id), &bytes);
-        }
-
-        let bytes = serde_json::to_vec_pretty(account).map_err(|_| {
-            CliError::data(format!("Failed to serialize account '{}'.", account.id))
+        let bytes = serde_json::to_vec_pretty(to_write).map_err(|_| {
+            CliError::data(format!("Failed to serialize account '{}'.", to_write.id))
         })?;
-        write_atomic_durable(&self.repo.paths.account_file(&account.id), &bytes)
+        write_atomic_durable(&self.repo.paths.account_file(&to_write.id), &bytes)
     }
 
     pub fn account_has_superseded_rt_in_tx(
@@ -846,34 +857,7 @@ impl<'a> StoreWriteTx<'a> {
     }
 
     pub fn load_account_opt(&self, id: &str) -> CliResult<Option<AccountRecord>> {
-        validate_account_id(id).map_err(CliError::data)?;
-        let path = self.repo.paths.account_file(id);
-        ensure_no_symlink_components_under(&self.repo.paths.data_dir, &path)?;
-        let Some(bytes) =
-            read_regular_file_opt_bounded(&path, MAX_STORE_FILE_BYTES, "Account file")?
-        else {
-            return Ok(None);
-        };
-        let acc: AccountRecord = serde_json::from_slice(&bytes).map_err(|e| {
-            CliError::data(format_safe_json_error(
-                &format!("Account file '{}'", path.display()),
-                &e,
-            ))
-        })?;
-        if acc.schema_version != STORE_SCHEMA_VERSION {
-            return Err(CliError::data(format!(
-                "Unsupported account schema_version {} in '{}'.",
-                acc.schema_version,
-                path.display()
-            )));
-        }
-        if acc.id != id {
-            return Err(CliError::data(format!(
-                "Account file ID mismatch in '{}': expected '{id}'.",
-                path.display()
-            )));
-        }
-        Ok(Some(acc))
+        self.repo.read_account_opt_readonly(id)
     }
 
     pub fn load_pending_auth_opt(&self, pending_id: &str) -> CliResult<Option<PendingAuthRecord>> {
@@ -1178,45 +1162,17 @@ impl<'a> StoreWriteTx<'a> {
         extra_digests: &[String],
         current_rt_fp: &str,
     ) -> CliResult<()> {
-        let filtered: Vec<&str> = extra_digests
+        let filtered: Vec<String> = extra_digests
             .iter()
             .map(|s| s.trim())
             .filter(|s| !s.is_empty() && *s != current_rt_fp)
+            .map(str::to_owned)
             .collect();
         if filtered.is_empty() {
             return Ok(());
         }
         validate_account_id(pending_id).map_err(CliError::data)?;
-        let mut archive = self
-            .repo
-            .read_pending_lineage_readonly(pending_id)?
-            .unwrap_or_else(|| TokenLineageArchive {
-                schema_version: STORE_SCHEMA_VERSION,
-                account_id: pending_id.to_string(),
-                truncated: false,
-                digests: Vec::new(),
-            });
-        archive.schema_version = STORE_SCHEMA_VERSION;
-        archive.account_id = pending_id.to_string();
-        for d in filtered {
-            archive.digests.retain(|existing| existing != d);
-            archive.digests.push(d.to_string());
-        }
-        archive.digests.retain(|existing| existing != current_rt_fp);
-        if archive.digests.len() > MAX_ARCHIVED_RT_DIGESTS {
-            let excess = archive.digests.len() - MAX_ARCHIVED_RT_DIGESTS;
-            archive.digests.drain(0..excess);
-            archive.truncated = true;
-        }
-        ensure_private_dir(&self.repo.paths.pending_lineage_dir())?;
-        let target = self.repo.paths.pending_lineage_file(pending_id);
-        ensure_no_symlink_components_under(&self.repo.paths.data_dir, &target)?;
-        let bytes = serde_json::to_vec_pretty(&archive).map_err(|_| {
-            CliError::data(format!(
-                "Failed to serialize pending lineage archive for '{pending_id}'."
-            ))
-        })?;
-        write_atomic_durable(&target, &bytes)
+        self.save_lineage_archive_merged(pending_id, true, filtered, current_rt_fp, false)
     }
 
     pub fn remove_pending_lineage(&self, pending_id: &str) -> CliResult<()> {
@@ -2378,7 +2334,7 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn synthetic_a02a_reauthorize_preflight_probes_each_dir_once_inside_l3() {
+    fn reauthorize_preflight_probes_each_shared_dir_once_inside_l3() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = HeadlessPaths::with_explicit(
             tmp.path().join("home"),

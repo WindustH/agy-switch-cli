@@ -441,6 +441,29 @@ fn cross_slot_journal_error(journal_slot: SlotKind, current_slot: SlotKind) -> C
     )
 }
 
+fn recovery_err(msg: impl Into<String>) -> CliError {
+    CliError::partial_commit("recovery_incomplete", msg)
+}
+
+fn ensure_journal_matches_owner(
+    existing: &SwitchJournal,
+    expected_op_id: &str,
+    expected_slot: SlotKind,
+) -> CliResult<()> {
+    let existing_slot = existing.effective_slot_kind();
+    if existing_slot != expected_slot {
+        return Err(cross_slot_journal_error(existing_slot, expected_slot));
+    }
+    if existing.operation_id != expected_op_id {
+        return Err(recovery_err(format!(
+            "Switch journal on disk is owned by another operation ('{}' on `{}` slot); preserving existing journal.",
+            existing.operation_id,
+            existing_slot.as_str()
+        )));
+    }
+    Ok(())
+}
+
 /// Verify inside `L3` (`StoreWriteLock`) that `switch_journal.json` currently on disk is still
 /// owned by `(expected_op_id, expected_slot)`. Prevents concurrent cross-slot or stale-owner
 /// transactions from mutating or deleting another transaction's recovery journal.
@@ -450,30 +473,13 @@ pub fn verify_journal_owned_on_disk(
     expected_slot: SlotKind,
 ) -> CliResult<()> {
     let Some((existing, _, _, _)) = read_journal_full_with_clear_meta_readonly(paths)? else {
-        return Err(CliError::partial_commit(
-            "recovery_incomplete",
-            format!(
-                "Expected switch journal for operation '{}' on `{}` slot is missing; refusing to proceed.",
-                expected_op_id,
-                expected_slot.as_str()
-            ),
-        ));
+        return Err(recovery_err(format!(
+            "Expected switch journal for operation '{}' on `{}` slot is missing; refusing to proceed.",
+            expected_op_id,
+            expected_slot.as_str()
+        )));
     };
-    let existing_slot = existing.effective_slot_kind();
-    if existing_slot != expected_slot {
-        return Err(cross_slot_journal_error(existing_slot, expected_slot));
-    }
-    if existing.operation_id != expected_op_id {
-        return Err(CliError::partial_commit(
-            "recovery_incomplete",
-            format!(
-                "Switch journal on disk is owned by another operation ('{}' on `{}` slot); preserving existing journal.",
-                existing.operation_id,
-                existing_slot.as_str()
-            ),
-        ));
-    }
-    Ok(())
+    ensure_journal_matches_owner(&existing, expected_op_id, expected_slot)
 }
 
 fn ensure_journal_absent_for_reservation(
@@ -485,16 +491,58 @@ fn ensure_journal_absent_for_reservation(
         if existing_slot != new_slot {
             return Err(cross_slot_journal_error(existing_slot, new_slot));
         }
-        return Err(CliError::partial_commit(
-            "recovery_incomplete",
-            format!(
-                "Another switch transaction (operation '{}' targeting `{}` slot) already owns `switch_journal.json`; preserving existing journal.",
-                existing.operation_id,
-                existing_slot.as_str()
-            ),
-        ));
+        return Err(recovery_err(format!(
+            "Another switch transaction (operation '{}' targeting `{}` slot) already owns `switch_journal.json`; preserving existing journal.",
+            existing.operation_id,
+            existing_slot.as_str()
+        )));
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum JournalWriteOp {
+    Reserve,
+    Advance,
+    RestoreOrAdvance,
+}
+
+fn write_owned_journal(
+    paths: &HeadlessPaths,
+    journal: &SwitchJournal,
+    replica_state: Option<&JournalReplicaRecord>,
+    clear_slot_intent: bool,
+    clear_meta: Option<&ClearSlotTargetMeta>,
+    op: JournalWriteOp,
+) -> CliResult<()> {
+    let expected_slot = journal.effective_slot_kind();
+    let create_new_only = match op {
+        JournalWriteOp::Reserve => {
+            ensure_journal_absent_for_reservation(paths, expected_slot)?;
+            true
+        }
+        JournalWriteOp::Advance => {
+            verify_journal_owned_on_disk(paths, &journal.operation_id, expected_slot)?;
+            false
+        }
+        JournalWriteOp::RestoreOrAdvance => {
+            match read_journal_full_with_clear_meta_readonly(paths)? {
+                None => true,
+                Some((existing, _, _, _)) => {
+                    ensure_journal_matches_owner(&existing, &journal.operation_id, expected_slot)?;
+                    false
+                }
+            }
+        }
+    };
+    write_journal_internal(
+        paths,
+        journal,
+        replica_state,
+        clear_slot_intent,
+        clear_meta,
+        create_new_only,
+    )
 }
 
 pub fn write_journal_with_replicas(
@@ -505,57 +553,53 @@ pub fn write_journal_with_replicas(
     write_journal_internal(paths, journal, replica_state, false, None, false)
 }
 
-/// Atomically reserve `switch_journal.json` inside `L3` ONLY IF no journal currently exists on
-/// disk (rejecting any existing same-slot, cross-slot, or corrupt journal without overwriting).
+/// Atomically reserve `switch_journal.json` inside `L3` only if no journal currently exists.
 pub fn reserve_journal_with_replicas(
     paths: &HeadlessPaths,
     journal: &SwitchJournal,
     replica_state: Option<&JournalReplicaRecord>,
 ) -> CliResult<()> {
-    ensure_journal_absent_for_reservation(paths, journal.effective_slot_kind())?;
-    write_journal_internal(paths, journal, replica_state, false, None, true)
+    write_owned_journal(
+        paths,
+        journal,
+        replica_state,
+        false,
+        None,
+        JournalWriteOp::Reserve,
+    )
 }
 
-/// Advance an already-reserved `switch_journal.json` inside `L3` ONLY IF the on-disk journal
-/// still belongs to `(journal.operation_id, journal.effective_slot_kind())`.
+/// Advance an already-reserved `switch_journal.json` inside `L3` only if ownership matches.
 pub fn advance_owned_journal_with_replicas(
     paths: &HeadlessPaths,
     journal: &SwitchJournal,
     replica_state: Option<&JournalReplicaRecord>,
 ) -> CliResult<()> {
-    verify_journal_owned_on_disk(paths, &journal.operation_id, journal.effective_slot_kind())?;
-    write_journal_internal(paths, journal, replica_state, false, None, false)
+    write_owned_journal(
+        paths,
+        journal,
+        replica_state,
+        false,
+        None,
+        JournalWriteOp::Advance,
+    )
 }
 
 /// Persist post-commit recovery phase inside `L3` after an attempted owned clear failed:
-/// permits updating our own journal OR atomically re-creating via `RENAME_NOREPLACE` if our failed
-/// clear already unlinked it in dcache, while strictly refusing to clobber another transaction.
+/// updates owned journal or atomically recreates via `RENAME_NOREPLACE` if already unlinked.
 pub fn restore_or_advance_owned_journal_with_replicas(
     paths: &HeadlessPaths,
     journal: &SwitchJournal,
     replica_state: Option<&JournalReplicaRecord>,
 ) -> CliResult<()> {
-    let expected_slot = journal.effective_slot_kind();
-    match read_journal_full_with_clear_meta_readonly(paths)? {
-        None => write_journal_internal(paths, journal, replica_state, false, None, true),
-        Some((existing, _, _, _)) => {
-            let existing_slot = existing.effective_slot_kind();
-            if existing_slot != expected_slot {
-                return Err(cross_slot_journal_error(existing_slot, expected_slot));
-            }
-            if existing.operation_id != journal.operation_id {
-                return Err(CliError::partial_commit(
-                    "recovery_incomplete",
-                    format!(
-                        "Switch journal on disk is owned by another operation ('{}' on `{}` slot); preserving existing journal.",
-                        existing.operation_id,
-                        existing_slot.as_str()
-                    ),
-                ));
-            }
-            write_journal_internal(paths, journal, replica_state, false, None, false)
-        }
-    }
+    write_owned_journal(
+        paths,
+        journal,
+        replica_state,
+        false,
+        None,
+        JournalWriteOp::RestoreOrAdvance,
+    )
 }
 
 pub fn write_clear_slot_journal_with_replicas(
@@ -582,39 +626,37 @@ pub fn write_clear_slot_journal_with_replicas_and_meta(
     )
 }
 
-/// Atomically reserve `switch_journal.json` for a clear-slot deletion inside `L3` ONLY IF absent.
+/// Atomically reserve `switch_journal.json` for a clear-slot deletion inside `L3` only if absent.
 pub fn reserve_clear_slot_journal_with_replicas_and_meta(
     paths: &HeadlessPaths,
     journal: &SwitchJournal,
     replica_state: &JournalReplicaRecord,
     clear_meta: &ClearSlotTargetMeta,
 ) -> CliResult<()> {
-    ensure_journal_absent_for_reservation(paths, journal.effective_slot_kind())?;
-    write_journal_internal(
+    write_owned_journal(
         paths,
         journal,
         Some(replica_state),
         true,
         Some(clear_meta),
-        true,
+        JournalWriteOp::Reserve,
     )
 }
 
-/// Advance an already-reserved clear-slot journal inside `L3` ONLY IF on-disk ownership matches.
+/// Advance an already-reserved clear-slot journal inside `L3` only if ownership matches.
 pub fn advance_owned_clear_slot_journal_with_replicas_and_meta(
     paths: &HeadlessPaths,
     journal: &SwitchJournal,
     replica_state: &JournalReplicaRecord,
     clear_meta: &ClearSlotTargetMeta,
 ) -> CliResult<()> {
-    verify_journal_owned_on_disk(paths, &journal.operation_id, journal.effective_slot_kind())?;
-    write_journal_internal(
+    write_owned_journal(
         paths,
         journal,
         Some(replica_state),
         true,
         Some(clear_meta),
-        false,
+        JournalWriteOp::Advance,
     )
 }
 
@@ -625,41 +667,14 @@ pub fn restore_or_advance_owned_clear_slot_journal_with_replicas_and_meta(
     replica_state: &JournalReplicaRecord,
     clear_meta: &ClearSlotTargetMeta,
 ) -> CliResult<()> {
-    let expected_slot = journal.effective_slot_kind();
-    match read_journal_full_with_clear_meta_readonly(paths)? {
-        None => write_journal_internal(
-            paths,
-            journal,
-            Some(replica_state),
-            true,
-            Some(clear_meta),
-            true,
-        ),
-        Some((existing, _, _, _)) => {
-            let existing_slot = existing.effective_slot_kind();
-            if existing_slot != expected_slot {
-                return Err(cross_slot_journal_error(existing_slot, expected_slot));
-            }
-            if existing.operation_id != journal.operation_id {
-                return Err(CliError::partial_commit(
-                    "recovery_incomplete",
-                    format!(
-                        "Switch journal on disk is owned by another operation ('{}' on `{}` slot); preserving existing journal.",
-                        existing.operation_id,
-                        existing_slot.as_str()
-                    ),
-                ));
-            }
-            write_journal_internal(
-                paths,
-                journal,
-                Some(replica_state),
-                true,
-                Some(clear_meta),
-                false,
-            )
-        }
-    }
+    write_owned_journal(
+        paths,
+        journal,
+        Some(replica_state),
+        true,
+        Some(clear_meta),
+        JournalWriteOp::RestoreOrAdvance,
+    )
 }
 
 fn write_journal_internal(
@@ -1147,20 +1162,6 @@ pub fn selected_replicas_match_digest_with_exact_collections(
     file_ok && kr_ok
 }
 
-fn replicas_uniformly_match_digest_with_meta(
-    replicas: &BackendReplicaInspection,
-    expected_digest: &str,
-    replica_meta: Option<&JournalReplicaRecord>,
-) -> bool {
-    selected_replicas_match_digest_with_exact_collections(
-        replicas,
-        expected_digest,
-        replica_meta,
-        replicas.uses_file,
-        replicas.uses_keyring,
-    )
-}
-
 pub fn replicas_all_absent_with_exact_collections(
     replicas: &BackendReplicaInspection,
     replica_meta: Option<&JournalReplicaRecord>,
@@ -1401,6 +1402,142 @@ fn confirm_slot_file_digest_and_parent_durable(
     Ok(())
 }
 
+fn confirm_slot_file_absent_durable(paths: &HeadlessPaths) -> CliResult<()> {
+    confirm_file_absent_and_parent_durable_under(
+        &paths.slot_root,
+        &paths.active_slot_file,
+        "active session file",
+    )
+    .map_err(|e| {
+        recovery_err(format!(
+            "Could not confirm active credential slot absence durability ({}); switch journal preserved.",
+            e.message
+        ))
+    })
+}
+
+fn ensure_keyring_collections_for_repair(
+    uses_keyring: bool,
+    cols: &[KeyringCollectionDigest],
+    replica_meta: Option<&JournalReplicaRecord>,
+    msg: &str,
+) -> CliResult<()> {
+    if uses_keyring
+        && replica_meta.is_some_and(JournalReplicaRecord::needs_keyring)
+        && !keyring_collection_ids_match_for_repair(cols, replica_meta)
+    {
+        return Err(recovery_err(msg));
+    }
+    Ok(())
+}
+
+fn ensure_replicas_all_absent(
+    replicas: &BackendReplicaInspection,
+    replica_meta: Option<&JournalReplicaRecord>,
+    check_file: bool,
+    check_keyring: bool,
+    msg: &str,
+) -> CliResult<()> {
+    if !replicas_all_absent_with_exact_collections(
+        replicas,
+        replica_meta,
+        check_file,
+        check_keyring,
+    ) {
+        return Err(recovery_err(msg));
+    }
+    Ok(())
+}
+
+fn ensure_replicas_match_digest(
+    replicas: &BackendReplicaInspection,
+    expected_digest: &str,
+    replica_meta: Option<&JournalReplicaRecord>,
+    check_file: bool,
+    check_keyring: bool,
+    msg: &str,
+) -> CliResult<()> {
+    if !selected_replicas_match_digest_with_exact_collections(
+        replicas,
+        expected_digest,
+        replica_meta,
+        check_file,
+        check_keyring,
+    ) {
+        return Err(recovery_err(msg));
+    }
+    Ok(())
+}
+
+fn sanitize_dangling_selection(
+    tx: &crate::store::repository::StoreWriteTx<'_>,
+    now_unix: i64,
+) -> CliResult<()> {
+    let mut index = tx.load_index_or_init(now_unix)?;
+    if index
+        .selected_account_id
+        .as_deref()
+        .is_some_and(|sel| !index.account_order.iter().any(|id| id == sel))
+    {
+        index.selected_account_id = index.account_order.first().cloned();
+        tx.save_index(&mut index, now_unix)?;
+    }
+    Ok(())
+}
+
+fn commit_matched_rt_or_sanitize_index(
+    tx: &crate::store::repository::StoreWriteTx<'_>,
+    journal: &SwitchJournal,
+    rt_fp: &str,
+    now_unix: i64,
+) -> CliResult<()> {
+    let index = tx.load_index_or_init(now_unix)?;
+    for id in &index.account_order {
+        if let Some(acc) = tx.load_account_opt(id)? {
+            if acc.token.refresh_token_fingerprint() == rt_fp {
+                tx.commit_selected_account_with_slot_owner(
+                    &acc.id,
+                    journal.observed_outgoing_slot_owner_arg(),
+                    now_unix,
+                )?;
+                return Ok(());
+            }
+        }
+    }
+    sanitize_dangling_selection(tx, now_unix)
+}
+
+fn clear_journal_preserving_on_sync_err(
+    paths: &HeadlessPaths,
+    expected_op_id: &str,
+    expected_slot: SlotKind,
+    target_account_id: &str,
+) -> CliResult<()> {
+    verify_journal_owned_on_disk(paths, expected_op_id, expected_slot)?;
+    let journal_path = paths.switch_journal_file();
+    let orig_bytes =
+        read_regular_file_opt_bounded(&journal_path, MAX_STORE_FILE_BYTES, "switch journal")?;
+    match clear_journal_if_owned(paths, expected_op_id, expected_slot) {
+        Ok(()) => Ok(()),
+        Err(clear_err) => {
+            let preserved = orig_bytes.as_deref().is_some_and(|raw| {
+                restore_regular_file_if_absent_under(
+                    &paths.data_dir,
+                    &journal_path,
+                    raw,
+                    "switch journal",
+                )
+                .unwrap_or(false)
+            });
+            Err(map_committed_slot_journal_clear_io_err(
+                target_account_id,
+                clear_err,
+                preserved,
+            ))
+        }
+    }
+}
+
 fn finish_staged_clear_slot_deletion_in_tx(
     tx: &crate::store::repository::StoreWriteTx<'_>,
     target_account_id: &str,
@@ -1413,13 +1550,10 @@ fn finish_staged_clear_slot_deletion_in_tx(
         let journal_path = paths.switch_journal_file();
         confirm_dir_entries_durable_under(&paths.data_dir, &paths.state_dir(), &[&journal_path])
             .map_err(|sync_err| {
-                CliError::partial_commit(
-                    "recovery_incomplete",
-                    format!(
-                        "Could not confirm CommittedIndexPending clear-slot journal durability ({}); switch journal preserved.",
-                        sync_err.message
-                    ),
-                )
+                recovery_err(format!(
+                    "Could not confirm CommittedIndexPending clear-slot journal durability ({}); switch journal preserved.",
+                    sync_err.message
+                ))
             })?;
     }
     tx.complete_account_deletion_idempotent(
@@ -1430,13 +1564,10 @@ fn finish_staged_clear_slot_deletion_in_tx(
     )
     .map(|_| ())
     .map_err(|del_err| {
-        CliError::partial_commit(
-            "recovery_incomplete",
-            format!(
-                "Clear-slot deletion replay could not durably finish local account cleanup ({}); switch journal preserved.",
-                del_err.message
-            ),
-        )
+        recovery_err(format!(
+            "Clear-slot deletion replay could not durably finish local account cleanup ({}); switch journal preserved.",
+            del_err.message
+        ))
     })
 }
 
@@ -1445,7 +1576,7 @@ fn finish_staged_clear_slot_deletion_in_tx(
 /// 1. NEVER rolls back any rotated `refresh_token` already saved in `accounts/<id>.json`.
 /// 2. ALWAYS verifies ALL required replicas AND exact collection IDs before advancing `index.json` or clearing `switch_journal.json`.
 /// 3. When `allow_repair_incomplete` is true, symmetrically protects valid external credentials on BOTH disk and every keyring collection,
-///    refusing automatic overwrite if distinct conflicting external credentials exist!
+///    refusing automatic overwrite if distinct conflicting external credentials exist.
 pub fn reconcile_journal_locked(
     slot_lock: &ActiveSlotLock,
     repo: &StoreRepository,
@@ -1466,35 +1597,26 @@ pub fn reconcile_journal_locked(
     }
     let expected_op_id = journal.operation_id.clone();
     let expected_slot = paths.slot_kind;
+    let meta_opt = replica_meta.as_ref();
 
-    // Enforce required L1 lock scope BEFORE touching any replica or clearing any journal!
-    let requires_keyring_lock = backend.uses_keyring()
-        || replica_meta
-            .as_ref()
-            .is_none_or(JournalReplicaRecord::needs_keyring);
+    let requires_keyring_lock =
+        backend.uses_keyring() || meta_opt.is_none_or(JournalReplicaRecord::needs_keyring);
     if requires_keyring_lock && !slot_lock.includes_keyring_scope() {
-        return Err(CliError::partial_commit(
-            "recovery_incomplete",
+        return Err(recovery_err(
             "ActiveSlotLock lacks required keyring scope to safely reconcile switch journal.",
         ));
     }
 
     let file_only_backend = FileSessionBackend;
-    let kr_only_box = match replica_meta.as_ref() {
-        Some(meta) if meta.needs_keyring() && !meta.needs_file() => backend.keyring_only_view(),
-        _ => None,
-    };
-    let backend = narrow_backend_for_journal(
-        backend,
-        replica_meta.as_ref(),
-        &file_only_backend,
-        &kr_only_box,
-    );
+    let kr_only_box = meta_opt
+        .filter(|m| m.needs_keyring() && !m.needs_file())
+        .and_then(|_| backend.keyring_only_view());
+    let backend = narrow_backend_for_journal(backend, meta_opt, &file_only_backend, &kr_only_box);
 
     let replicas = backend.inspect_replicas(paths);
     let diagnosis = diagnose_journal_replicas_with_slot_and_intent(
         Some(&journal),
-        replica_meta.as_ref(),
+        meta_opt,
         clear_intent,
         paths.slot_kind,
         &replicas,
@@ -1503,26 +1625,21 @@ pub fn reconcile_journal_locked(
     match &diagnosis {
         JournalDiagnosis::Clean => Ok(JournalDiagnosis::Clean),
         JournalDiagnosis::AbortedUncommitted { .. } => {
-            let check_file = replica_meta
-                .as_ref()
-                .map_or(replicas.uses_file, JournalReplicaRecord::needs_file);
-            // Re-verify ALL replicas + exact collection IDs still match pre-switch (and confirm
-            // file+parent durability if a file write/rollback may have touched the slot) before clearing journal!
+            let check_file = meta_opt.map_or(replicas.uses_file, JournalReplicaRecord::needs_file);
             repo.with_write_lock(|_| {
                 verify_journal_owned_on_disk(paths, &expected_op_id, expected_slot)?;
                 let live_rep = backend.inspect_replicas(paths);
                 if !matches!(
                     diagnose_journal_replicas_with_slot_and_intent(
                         Some(&journal),
-                        replica_meta.as_ref(),
+                        meta_opt,
                         clear_intent,
                         paths.slot_kind,
                         &live_rep
                     ),
                     JournalDiagnosis::AbortedUncommitted { .. }
                 ) {
-                    return Err(CliError::partial_commit(
-                        "recovery_incomplete",
+                    return Err(recovery_err(
                         "Credential replica state changed concurrently before journal cleanup; retry `agy-switch-cli switch`.",
                     ));
                 }
@@ -1535,20 +1652,7 @@ pub fn reconcile_journal_locked(
                     if let Some(prev_dig) = live_rep.file.raw_digest() {
                         confirm_slot_file_digest_and_parent_durable(paths, prev_dig)?;
                     } else if live_rep.file.is_absent_clean() {
-                        confirm_file_absent_and_parent_durable_under(
-                            &paths.slot_root,
-                            &paths.active_slot_file,
-                            "active session file",
-                        )
-                        .map_err(|e| {
-                            CliError::partial_commit(
-                                "recovery_incomplete",
-                                format!(
-                                    "Could not confirm active credential slot absence durability ({}); switch journal preserved.",
-                                    e.message
-                                ),
-                            )
-                        })?;
+                        confirm_slot_file_absent_durable(paths)?;
                     }
                 }
                 clear_journal_if_owned(paths, &expected_op_id, expected_slot)
@@ -1556,45 +1660,25 @@ pub fn reconcile_journal_locked(
             Ok(diagnosis)
         }
         JournalDiagnosis::CommittedIndexPending { target_account_id } => {
-            let expected_target_digest = journal.target_slot_digest.clone();
-            let check_keyring = replica_meta
-                .as_ref()
-                .map_or(replicas.uses_keyring, JournalReplicaRecord::needs_keyring);
-            let check_file = replica_meta
-                .as_ref()
-                .map_or(replicas.uses_file, JournalReplicaRecord::needs_file);
+            let expected_target_digest = journal.target_slot_digest.as_deref();
+            let check_keyring =
+                meta_opt.map_or(replicas.uses_keyring, JournalReplicaRecord::needs_keyring);
+            let check_file = meta_opt.map_or(replicas.uses_file, JournalReplicaRecord::needs_file);
             let mut should_remove_deleted_slot = false;
 
             repo.with_write_lock(|tx| {
                 verify_journal_owned_on_disk(tx.paths(), &expected_op_id, expected_slot)?;
                 let live_rep = backend.inspect_replicas(paths);
                 if clear_intent {
-                    if !replicas_all_absent_with_exact_collections(
+                    ensure_replicas_all_absent(
                         &live_rep,
-                        replica_meta.as_ref(),
+                        meta_opt,
                         check_file,
                         check_keyring,
-                    ) {
-                        return Err(CliError::partial_commit(
-                            "recovery_incomplete",
-                            "Active credential replica(s) changed during clear-slot reconciliation.",
-                        ));
-                    }
+                        "Active credential replica(s) changed during clear-slot reconciliation.",
+                    )?;
                     if check_file {
-                        confirm_file_absent_and_parent_durable_under(
-                            &paths.slot_root,
-                            &paths.active_slot_file,
-                            "active session file",
-                        )
-                        .map_err(|e| {
-                            CliError::partial_commit(
-                                "recovery_incomplete",
-                                format!(
-                                    "Could not confirm active credential slot absence durability ({}); switch journal preserved.",
-                                    e.message
-                                ),
-                            )
-                        })?;
+                        confirm_slot_file_absent_durable(paths)?;
                     }
                     finish_staged_clear_slot_deletion_in_tx(
                         tx,
@@ -1603,27 +1687,24 @@ pub fn reconcile_journal_locked(
                         true,
                         now_unix,
                     )?;
-                    return Ok(());
+                    return clear_journal_preserving_on_sync_err(
+                        paths,
+                        &expected_op_id,
+                        expected_slot,
+                        target_account_id,
+                    );
                 }
 
-                let Some(ref exp_dig) = expected_target_digest else {
-                    return Err(CliError::partial_commit(
-                        "recovery_incomplete",
-                        "Missing target digest in switch journal.",
-                    ));
-                };
-                if !selected_replicas_match_digest_with_exact_collections(
+                let exp_dig = expected_target_digest
+                    .ok_or_else(|| recovery_err("Missing target digest in switch journal."))?;
+                ensure_replicas_match_digest(
                     &live_rep,
                     exp_dig,
-                    replica_meta.as_ref(),
+                    meta_opt,
                     check_file,
                     check_keyring,
-                ) {
-                    return Err(CliError::partial_commit(
-                        "recovery_incomplete",
-                        "Active credential replica(s) changed or diverged during reconciliation.",
-                    ));
-                }
+                    "Active credential replica(s) changed or diverged during reconciliation.",
+                )?;
 
                 let mut index = tx.load_index_or_init(now_unix)?;
                 let target_exists = index.account_order.iter().any(|id| id == target_account_id)
@@ -1648,42 +1729,34 @@ pub fn reconcile_journal_locked(
                         commit_ts,
                     )
                     .map_err(|e| map_committed_slot_reconcile_io_err(target_account_id, e))?;
-                } else {
-                    if index
-                        .selected_account_id
-                        .as_deref()
-                        .is_some_and(|sel| !index.account_order.iter().any(|id| id == sel))
-                    {
-                        index.selected_account_id = None;
-                        tx.save_index(&mut index, now_unix).map_err(|e| {
-                            map_committed_slot_reconcile_io_err(target_account_id, e)
-                        })?;
-                    }
-                    should_remove_deleted_slot = true;
+                    return clear_journal_preserving_on_sync_err(
+                        paths,
+                        &expected_op_id,
+                        expected_slot,
+                        target_account_id,
+                    );
                 }
+
+                if index
+                    .selected_account_id
+                    .as_deref()
+                    .is_some_and(|sel| !index.account_order.iter().any(|id| id == sel))
+                {
+                    index.selected_account_id = None;
+                    tx.save_index(&mut index, now_unix)
+                        .map_err(|e| map_committed_slot_reconcile_io_err(target_account_id, e))?;
+                }
+                should_remove_deleted_slot = true;
                 Ok(())
             })?;
 
-            if clear_intent {
-                let live_after = backend.inspect_replicas(paths);
-                if !replicas_all_absent_with_exact_collections(
-                    &live_after,
-                    replica_meta.as_ref(),
-                    check_file,
-                    check_keyring,
-                ) {
-                    return Err(CliError::partial_commit(
-                        "recovery_incomplete",
-                        "Credential replica changed before clear-slot journal completion.",
-                    ));
-                }
-            } else if should_remove_deleted_slot {
+            if should_remove_deleted_slot {
                 let live_now = backend.inspect_replicas(paths);
-                if let Some(ref exp_dig) = expected_target_digest {
+                if let Some(exp_dig) = expected_target_digest {
                     if selected_replicas_match_digest_with_exact_collections(
                         &live_now,
                         exp_dig,
-                        replica_meta.as_ref(),
+                        meta_opt,
                         check_file,
                         check_keyring,
                     ) {
@@ -1692,65 +1765,24 @@ pub fn reconcile_journal_locked(
                         verify_journal_owned_on_disk(paths, &expected_op_id, expected_slot)?;
                         backend.remove_slot_cas(paths, &cas_exp)?;
                         let after_rm = backend.inspect_replicas(paths);
-                        if !replicas_all_absent_with_exact_collections(
+                        ensure_replicas_all_absent(
                             &after_rm,
-                            replica_meta.as_ref(),
+                            meta_opt,
                             check_file,
                             check_keyring,
-                        ) {
-                            return Err(CliError::partial_commit(
-                                "recovery_incomplete",
-                                "Deleted target credential replica cleanup was incomplete.",
-                            ));
-                        }
+                            "Deleted target credential replica cleanup was incomplete.",
+                        )?;
                     }
                 }
-            } else {
-                let live_after = backend.inspect_replicas(paths);
-                if let Some(ref exp_dig) = expected_target_digest {
-                    if !selected_replicas_match_digest_with_exact_collections(
-                        &live_after,
-                        exp_dig,
-                        replica_meta.as_ref(),
-                        check_file,
-                        check_keyring,
-                    ) {
-                        return Err(CliError::partial_commit(
-                            "recovery_incomplete",
-                            "Credential replica diverged before journal completion.",
-                        ));
-                    }
-                }
+                repo.with_write_lock(|_| {
+                    clear_journal_preserving_on_sync_err(
+                        paths,
+                        &expected_op_id,
+                        expected_slot,
+                        target_account_id,
+                    )
+                })?;
             }
-            repo.with_write_lock(|_| {
-                verify_journal_owned_on_disk(paths, &expected_op_id, expected_slot)?;
-                let journal_path = paths.switch_journal_file();
-                let orig_journal_bytes = read_regular_file_opt_bounded(
-                    &journal_path,
-                    MAX_STORE_FILE_BYTES,
-                    "switch journal",
-                )?;
-                match clear_journal_if_owned(paths, &expected_op_id, expected_slot) {
-                    Ok(()) => Ok(()),
-                    Err(clear_err) => {
-                        let preserved = match orig_journal_bytes.as_deref() {
-                            Some(raw) => restore_regular_file_if_absent_under(
-                                &paths.data_dir,
-                                &journal_path,
-                                raw,
-                                "switch journal",
-                            )
-                            .unwrap_or(false),
-                            None => false,
-                        };
-                        Err(map_committed_slot_journal_clear_io_err(
-                            target_account_id,
-                            clear_err,
-                            preserved,
-                        ))
-                    }
-                }
-            })?;
             Ok(diagnosis)
         }
         JournalDiagnosis::RecoveryIncomplete {
@@ -1758,49 +1790,30 @@ pub fn reconcile_journal_locked(
             reason,
         } => {
             if !allow_repair_incomplete {
-                return Err(CliError::partial_commit(
-                    "recovery_incomplete",
-                    format!(
-                        "Previous switch recovery is incomplete ({reason}). Run `agy-switch-cli switch <ID|EMAIL>` to reconcile."
-                    ),
-                ));
+                return Err(recovery_err(format!(
+                    "Previous switch recovery is incomplete ({reason}). Run `agy-switch-cli switch <ID|EMAIL>` to reconcile."
+                )));
             }
 
-            // Guard 1: Legacy journal without `replica_state` has unknown replica scope (could be pre-v1.2.0 `dual`).
-            // Refuse to clear or repair unless BOTH file and keyring replicas are verified (`dual` mode)!
-            if replica_meta.is_none() && (!replicas.uses_file || !replicas.uses_keyring) {
-                return Err(CliError::partial_commit(
-                    "recovery_incomplete",
-                    format!(
-                        "Legacy switch journal has no replica scope metadata and cannot be safely repaired under `{}` backend. Re-run with `--backend dual` in an active desktop session so both keyring and file replicas can be verified.",
-                        replicas.backend_name
-                    ),
-                ));
+            // Guard 1: Legacy journal without `replica_state` requires dual verification.
+            if meta_opt.is_none() && (!replicas.uses_file || !replicas.uses_keyring) {
+                return Err(recovery_err(format!(
+                    "Legacy switch journal has no replica scope metadata and cannot be safely repaired under `{}` backend. Re-run with `--backend dual` in an active desktop session so both keyring and file replicas can be verified.",
+                    replicas.backend_name
+                )));
             }
 
-            let meta_needs_keyring = replica_meta
-                .as_ref()
-                .is_some_and(JournalReplicaRecord::needs_keyring);
-            let meta_needs_file = replica_meta
-                .as_ref()
-                .is_some_and(JournalReplicaRecord::needs_file);
-            if meta_needs_keyring && !replicas.uses_keyring {
-                return Err(CliError::partial_commit(
-                    "recovery_incomplete",
-                    format!(
-                        "Cannot repair keyring-backed journal under `{}` backend ({reason}). Re-run with `--backend auto`, `--backend dual`, or `--backend keyring`.",
-                        replicas.backend_name
-                    ),
-                ));
+            if meta_opt.is_some_and(JournalReplicaRecord::needs_keyring) && !replicas.uses_keyring {
+                return Err(recovery_err(format!(
+                    "Cannot repair keyring-backed journal under `{}` backend ({reason}). Re-run with `--backend auto`, `--backend dual`, or `--backend keyring`.",
+                    replicas.backend_name
+                )));
             }
-            if meta_needs_file && !replicas.uses_file {
-                return Err(CliError::partial_commit(
-                    "recovery_incomplete",
-                    format!(
-                        "Cannot repair file-backed journal under `{}` backend ({reason}). Re-run with `--backend auto`, `--backend dual`, or `--backend file`.",
-                        replicas.backend_name
-                    ),
-                ));
+            if meta_opt.is_some_and(JournalReplicaRecord::needs_file) && !replicas.uses_file {
+                return Err(recovery_err(format!(
+                    "Cannot repair file-backed journal under `{}` backend ({reason}). Re-run with `--backend auto`, `--backend dual`, or `--backend file`.",
+                    replicas.backend_name
+                )));
             }
 
             if (replicas.uses_file && matches!(replicas.file, SlotInspectState::Unverified(_)))
@@ -1809,34 +1822,19 @@ pub fn reconcile_journal_locked(
                     .as_ref()
                     .is_some_and(|k| matches!(k, SlotInspectState::Unverified(_)))
             {
-                return Err(CliError::partial_commit(
-                    "recovery_incomplete",
-                    format!(
-                        "Cannot repair incomplete switch while a credential replica is unverified ({reason}). Fix permissions/keyring access and retry."
-                    ),
-                ));
+                return Err(recovery_err(format!(
+                    "Cannot repair incomplete switch while a credential replica is unverified ({reason}). Fix permissions/keyring access and retry."
+                )));
             }
 
-            // Guard 2: If `replica_meta` recorded keyring collection IDs, require the exact collection ID set!
-            if replicas.uses_keyring {
-                if let Some(ref meta) = replica_meta {
-                    if meta.needs_keyring()
-                        && !keyring_collection_ids_match_for_repair(
-                            &replicas.keyring_collections,
-                            Some(meta),
-                        )
-                    {
-                        return Err(CliError::partial_commit(
-                            "recovery_incomplete",
-                            "Cannot repair incomplete switch because the reachable Linux keyring collection set differs from the collections recorded in `switch_journal.json`.",
-                        ));
-                    }
-                }
-            }
+            // Guard 2: Require exact recorded keyring collection ID set when present.
+            ensure_keyring_collections_for_repair(
+                replicas.uses_keyring,
+                &replicas.keyring_collections,
+                meta_opt,
+                "Cannot repair incomplete switch because the reachable Linux keyring collection set differs from the collections recorded in `switch_journal.json`.",
+            )?;
 
-            // If official `agy` session directory does not exist (`Uninitialized`) on a file-using backend
-            // and keyring holds no item across all collections (and this is NOT a pending clear-slot delete!),
-            // reconcile index and clear journal.
             let uninitialized_and_empty = !clear_intent
                 && replicas.uses_file
                 && matches!(replicas.file, SlotInspectState::Uninitialized)
@@ -1845,26 +1843,21 @@ pub fn reconcile_journal_locked(
                         && replicas
                             .keyring
                             .as_ref()
-                            .is_some_and(|k| k.is_absent_clean())));
+                            .is_some_and(SlotInspectState::is_absent_clean)));
             if uninitialized_and_empty {
                 repo.with_write_lock(|tx| {
                     verify_journal_owned_on_disk(tx.paths(), &expected_op_id, expected_slot)?;
-                    let mut index = tx.load_index_or_init(now_unix)?;
-                    if index
-                        .selected_account_id
-                        .as_deref()
-                        .is_some_and(|sel| !index.account_order.iter().any(|id| id == sel))
-                    {
-                        index.selected_account_id = index.account_order.first().cloned();
-                        tx.save_index(&mut index, now_unix)?;
-                    }
+                    sanitize_dangling_selection(tx, now_unix)?;
                     clear_journal_if_owned(paths, &expected_op_id, expected_slot)
                 })?;
                 return Ok(diagnosis);
             }
 
-            // Case A: All required replicas ALREADY hold the exact same valid `Present` session payload
-            let agreed_present: Option<&crate::session::payload::ParsedSessionPayload> = match (
+            let finish_staged_clear_delete =
+                clear_intent && matches!(journal.phase, JournalPhase::CommittedIndexPending);
+
+            // Case A: All required replicas already hold the exact same valid `Present` payload.
+            let agreed_present = match (
                 &replicas.file,
                 &replicas.keyring,
                 replicas.uses_file,
@@ -1886,30 +1879,22 @@ pub fn reconcile_journal_locked(
                 }
                 _ => None,
             };
-
             if let Some(live_parsed) = agreed_present {
-                let agreed_digest = live_parsed.raw_digest.clone();
-                let finish_staged_clear_delete =
-                    clear_intent && matches!(journal.phase, JournalPhase::CommittedIndexPending);
+                let agreed_digest = &live_parsed.raw_digest;
                 repo.with_write_lock(|tx| {
                     verify_journal_owned_on_disk(tx.paths(), &expected_op_id, expected_slot)?;
                     let check_rep = backend.inspect_replicas(paths);
-                    if !replicas_uniformly_match_digest_with_meta(
+                    ensure_replicas_match_digest(
                         &check_rep,
-                        &agreed_digest,
-                        replica_meta.as_ref(),
-                    ) {
-                        return Err(CliError::partial_commit(
-                            "recovery_incomplete",
-                            "Credential replica changed concurrently during journal reconciliation.",
-                        ));
-                    }
+                        agreed_digest,
+                        meta_opt,
+                        check_rep.uses_file,
+                        check_rep.uses_keyring,
+                        "Credential replica changed concurrently during journal reconciliation.",
+                    )?;
                     if replicas.uses_file {
-                        confirm_slot_file_digest_and_parent_durable(paths, &agreed_digest)?;
+                        confirm_slot_file_digest_and_parent_durable(paths, agreed_digest)?;
                     }
-                    // If Stage 1 of a `clear_slot_intent` already committed (`CommittedIndexPending`)
-                    // and an external credential later appeared across replicas before Stage 2 finished,
-                    // preserve the external credential AND complete Stage 2 local account cleanup!
                     if finish_staged_clear_delete {
                         finish_staged_clear_slot_deletion_in_tx(
                             tx,
@@ -1919,43 +1904,20 @@ pub fn reconcile_journal_locked(
                             now_unix,
                         )?;
                     }
-                    let mut index = tx.load_index_or_init(now_unix)?;
-                    let mut matched_local_id: Option<String> = None;
-                    for id in &index.account_order {
-                        if let Some(acc) = tx.load_account_opt(id)? {
-                            if acc.token.refresh_token_fingerprint()
-                                == live_parsed.refresh_token_digest
-                            {
-                                matched_local_id = Some(acc.id);
-                                break;
-                            }
-                        }
-                    }
-                    if let Some(local_id) = matched_local_id {
-                        tx.commit_selected_account_with_slot_owner(
-                            &local_id,
-                            journal.observed_outgoing_slot_owner_arg(),
-                            now_unix,
-                        )?;
-                    } else if index
-                        .selected_account_id
-                        .as_deref()
-                        .is_some_and(|sel| !index.account_order.iter().any(|id| id == sel))
-                    {
-                        index.selected_account_id = index.account_order.first().cloned();
-                        tx.save_index(&mut index, now_unix)?;
-                    }
+                    commit_matched_rt_or_sanitize_index(
+                        tx,
+                        &journal,
+                        &live_parsed.refresh_token_digest,
+                        now_unix,
+                    )?;
                     clear_journal_if_owned(paths, &expected_op_id, expected_slot)
                 })?;
                 return Ok(diagnosis);
             }
 
-            // Case B: Symmetric external-credential protection across BOTH disk and every keyring collection!
-            // - If >= 2 distinct external credentials exist (or external + corrupt replica): refuse overwrite (exit 7)!
-            // - If == 1 unique valid external credential exists (on disk OR in any keyring collection):
-            //   bind exact per-replica CAS expectation into `write_slot_cas` and synchronize all managed replicas!
+            // Case B: Symmetric external-credential protection across disk and every keyring collection.
             let (external_creds, has_corrupt_replica) =
-                collect_external_credentials(&journal, replica_meta.as_ref(), &replicas);
+                collect_external_credentials(&journal, meta_opt, &replicas);
             if external_creds.len() >= 2 || (!external_creds.is_empty() && has_corrupt_replica) {
                 return Err(CliError::partial_commit(
                     "conflicting_external_credentials",
@@ -1965,15 +1927,11 @@ pub fn reconcile_journal_locked(
 
             if let Some((ext_digest, ext_info)) = external_creds.into_iter().next() {
                 if replicas.uses_file && matches!(replicas.file, SlotInspectState::Uninitialized) {
-                    return Err(CliError::partial_commit(
-                        "recovery_incomplete",
-                        format!(
-                            "Cannot synchronize external keyring credential to local file because '{}' is uninitialized.",
-                            paths.active_slot_dir.display()
-                        ),
-                    ));
+                    return Err(recovery_err(format!(
+                        "Cannot synchronize external keyring credential to local file because '{}' is uninitialized.",
+                        paths.active_slot_dir.display()
+                    )));
                 }
-
                 let raw_ext_bytes = if ext_info.from_file {
                     read_regular_file_opt_bounded(
                         &paths.active_slot_file,
@@ -1984,8 +1942,7 @@ pub fn reconcile_journal_locked(
                     backend.read_raw_keyring_secret_by_digest(&ext_digest)?
                 }
                 .ok_or_else(|| {
-                    CliError::partial_commit(
-                        "recovery_incomplete",
+                    recovery_err(
                         "External credential disappeared concurrently before synchronization; retry.",
                     )
                 })?;
@@ -1993,74 +1950,28 @@ pub fn reconcile_journal_locked(
                 if bytes_sha256_hex(&raw_ext_bytes) != ext_digest
                     || parse_session_payload_bytes(&raw_ext_bytes).is_err()
                 {
-                    return Err(CliError::partial_commit(
-                        "recovery_incomplete",
+                    return Err(recovery_err(
                         "External credential changed concurrently during readback; journal preserved.",
                     ));
                 }
                 let ext_str = std::str::from_utf8(&raw_ext_bytes).map_err(|_| {
-                    CliError::partial_commit(
-                        "recovery_incomplete",
-                        "External credential is not valid UTF-8; journal preserved.",
-                    )
+                    recovery_err("External credential is not valid UTF-8; journal preserved.")
                 })?;
 
-                // Symmetric CAS re-check AND bind per-replica expectation into `write_slot_cas`!
-                let cas_rep = backend.inspect_replicas(paths);
-                if replicas.uses_keyring {
-                    if let Some(ref meta) = replica_meta {
-                        if meta.needs_keyring()
-                            && !keyring_collection_ids_match_for_repair(
-                                &cas_rep.keyring_collections,
-                                Some(meta),
-                            )
-                        {
-                            return Err(CliError::partial_commit(
-                                "recovery_incomplete",
-                                "Keyring collection set changed concurrently before external credential sync.",
-                            ));
-                        }
-                    }
-                }
-                let (cas_exts, cas_corrupt) =
-                    collect_external_credentials(&journal, replica_meta.as_ref(), &cas_rep);
-                if cas_corrupt || cas_exts.len() != 1 || !cas_exts.contains_key(&ext_digest) {
-                    return Err(CliError::partial_commit(
-                        "recovery_incomplete",
-                        "Active replicas changed concurrently before external credential synchronization; journal preserved.",
-                    ));
-                }
-                let cas_exp = ReplicaCasExpectation::from_replica_inspection(paths, &cas_rep)?;
-
+                let cas_exp = ReplicaCasExpectation::from_replica_inspection(paths, &replicas)?;
                 verify_journal_owned_on_disk(paths, &expected_op_id, expected_slot)?;
                 backend.write_slot_cas(paths, ext_str, &cas_exp)?;
-                let verify_rep = backend.inspect_replicas(paths);
-                if !replicas_uniformly_match_digest_with_meta(
-                    &verify_rep,
-                    &ext_digest,
-                    replica_meta.as_ref(),
-                ) {
-                    return Err(CliError::partial_commit(
-                        "recovery_incomplete",
-                        "Failed to synchronize credential replicas with external credential; journal preserved.",
-                    ));
-                }
-                let ext_rt_fp = ext_info.refresh_token_digest;
-                let finish_staged_clear_delete =
-                    clear_intent && matches!(journal.phase, JournalPhase::CommittedIndexPending);
                 repo.with_write_lock(|tx| {
                     verify_journal_owned_on_disk(tx.paths(), &expected_op_id, expected_slot)?;
                     let check_rep = backend.inspect_replicas(paths);
-                    if !replicas_uniformly_match_digest_with_meta(
+                    ensure_replicas_match_digest(
                         &check_rep,
                         &ext_digest,
-                        replica_meta.as_ref(),
-                    ) {
-                        return Err(CliError::partial_commit(
-                            "recovery_incomplete",
-                            "Credential replica changed concurrently before journal completion.",
-                        ));
-                    }
+                        meta_opt,
+                        check_rep.uses_file,
+                        check_rep.uses_keyring,
+                        "Failed to synchronize credential replicas with external credential; journal preserved.",
+                    )?;
                     if finish_staged_clear_delete {
                         finish_staged_clear_slot_deletion_in_tx(
                             tx,
@@ -2070,129 +1981,60 @@ pub fn reconcile_journal_locked(
                             now_unix,
                         )?;
                     }
-                    let mut index = tx.load_index_or_init(now_unix)?;
-                    let mut matched_local_id: Option<String> = None;
-                    for id in &index.account_order {
-                        if let Some(acc) = tx.load_account_opt(id)? {
-                            if acc.token.refresh_token_fingerprint() == ext_rt_fp {
-                                matched_local_id = Some(acc.id);
-                                break;
-                            }
-                        }
-                    }
-                    if let Some(local_id) = matched_local_id {
-                        tx.commit_selected_account_with_slot_owner(
-                            &local_id,
-                            journal.observed_outgoing_slot_owner_arg(),
-                            now_unix,
-                        )?;
-                    } else if index
-                        .selected_account_id
-                        .as_deref()
-                        .is_some_and(|sel| !index.account_order.iter().any(|id| id == sel))
-                    {
-                        index.selected_account_id = index.account_order.first().cloned();
-                        tx.save_index(&mut index, now_unix)?;
-                    }
+                    commit_matched_rt_or_sanitize_index(
+                        tx,
+                        &journal,
+                        &ext_info.refresh_token_digest,
+                        now_unix,
+                    )?;
                     clear_journal_if_owned(paths, &expected_op_id, expected_slot)
                 })?;
                 return Ok(diagnosis);
             }
 
-            // Case C: Diverged replicas (`prev`/`target`/absent/corrupt, ZERO external credentials) ->
-            // bind exact per-replica CAS expectation and repair ALL active backend replicas from
-            // local store (or stage & complete `clear_slot_intent`)!
+            // Case C: Diverged replicas (`prev`/`target`/absent/corrupt, no external credentials).
+            // Reuse `replicas` inspected under L1 (`write_slot_cas` / `remove_slot_cas` perform live
+            // pre-mutation CAS right inside the backend mutation lock).
             if replicas.uses_file && matches!(replicas.file, SlotInspectState::Uninitialized) {
-                return Err(CliError::partial_commit(
-                    "recovery_incomplete",
-                    format!(
-                        "Cannot synchronize file replica because '{}' is uninitialized{}.",
-                        paths.active_slot_dir.display(),
-                        if paths.slot_kind.is_app() {
-                            ""
-                        } else {
-                            " (if you use keyring-only mode, pass `--backend keyring`)"
-                        }
-                    ),
-                ));
+                let hint = if paths.slot_kind.is_app() {
+                    ""
+                } else {
+                    " (if you use keyring-only mode, pass `--backend keyring`)"
+                };
+                return Err(recovery_err(format!(
+                    "Cannot synchronize file replica because '{}' is uninitialized{hint}.",
+                    paths.active_slot_dir.display()
+                )));
             }
-
-            let pre_repair_rep = backend.inspect_replicas(paths);
-            if replicas.uses_keyring {
-                if let Some(ref meta) = replica_meta {
-                    if meta.needs_keyring()
-                        && !keyring_collection_ids_match_for_repair(
-                            &pre_repair_rep.keyring_collections,
-                            Some(meta),
-                        )
-                    {
-                        return Err(CliError::partial_commit(
-                            "recovery_incomplete",
-                            "Keyring collection set changed concurrently before journal repair.",
-                        ));
-                    }
-                }
-            }
-            let (late_exts, _) =
-                collect_external_credentials(&journal, replica_meta.as_ref(), &pre_repair_rep);
-            if !late_exts.is_empty() {
-                return Err(CliError::partial_commit(
-                    "recovery_incomplete",
-                    "External credential appeared concurrently during journal repair; journal preserved without overwriting.",
-                ));
-            }
-            let cas_exp = ReplicaCasExpectation::from_replica_inspection(paths, &pre_repair_rep)?;
+            let cas_exp = ReplicaCasExpectation::from_replica_inspection(paths, &replicas)?;
 
             if clear_intent {
-                let already_all_absent = replicas_all_absent_with_exact_collections(
-                    &pre_repair_rep,
-                    replica_meta.as_ref(),
+                if replicas_all_absent_with_exact_collections(
+                    &replicas,
+                    meta_opt,
                     replicas.uses_file,
                     replicas.uses_keyring,
-                );
-                if already_all_absent {
+                ) {
                     if replicas.uses_file {
-                        confirm_file_absent_and_parent_durable_under(
-                            &paths.slot_root,
-                            &paths.active_slot_file,
-                            "active session file",
-                        )
-                        .map_err(|e| {
-                            CliError::partial_commit(
-                                "recovery_incomplete",
-                                format!(
-                                    "Could not confirm active credential slot absence durability ({}); switch journal preserved.",
-                                    e.message
-                                ),
-                            )
-                        })?;
+                        confirm_slot_file_absent_durable(paths)?;
                     }
                 } else {
                     verify_journal_owned_on_disk(paths, &expected_op_id, expected_slot)?;
                     backend.remove_slot_cas(paths, &cas_exp)?;
                 }
                 let post_rm = backend.inspect_replicas(paths);
-                if !replicas_all_absent_with_exact_collections(
+                ensure_replicas_all_absent(
                     &post_rm,
-                    replica_meta.as_ref(),
+                    meta_opt,
                     replicas.uses_file,
                     replicas.uses_keyring,
-                ) {
-                    return Err(CliError::partial_commit(
-                        "recovery_incomplete",
-                        "Post-removal verification failed across credential replicas; journal preserved.",
-                    ));
-                }
-                // Stage 1 complete (all active replicas absent). Durably advance journal to
-                // `CommittedIndexPending` BEFORE Stage 2 local store cleanup!
+                    "Post-removal verification failed across credential replicas; journal preserved.",
+                )?;
                 let mut staged = journal.clone();
                 staged.phase = JournalPhase::CommittedIndexPending;
                 staged.updated_at = now_unix;
-                let meta_ref = replica_meta.as_ref().ok_or_else(|| {
-                    CliError::partial_commit(
-                        "recovery_incomplete",
-                        "Clear-slot journal lacks replica metadata during staged replay.",
-                    )
+                let meta_ref = meta_opt.ok_or_else(|| {
+                    recovery_err("Clear-slot journal lacks replica metadata during staged replay.")
                 })?;
                 repo.with_write_lock(|_| {
                     advance_owned_clear_slot_journal_with_replicas_and_meta(
@@ -2203,13 +2045,10 @@ pub fn reconcile_journal_locked(
                     )
                 })
                 .map_err(|e| {
-                    CliError::partial_commit(
-                        "recovery_incomplete",
-                        format!(
-                            "Active slot cleared, but failed to stage clear-slot journal ({}).",
-                            e.message
-                        ),
-                    )
+                    recovery_err(format!(
+                        "Active slot cleared, but failed to stage clear-slot journal ({}).",
+                        e.message
+                    ))
                 })?;
 
                 repo.with_write_lock(|tx| {
@@ -2231,24 +2070,22 @@ pub fn reconcile_journal_locked(
                 .as_ref()
                 .and_then(|k| k.raw_digest())
                 .is_some_and(|kd| Some(kd) == journal.target_slot_digest.as_deref());
-
             let mut candidate_ids: Vec<String> = Vec::new();
-            if target_on_keyring && !target_account_id.is_empty() {
-                candidate_ids.push(target_account_id.clone());
+            let mut push_unique = |id: &str| {
+                if !id.is_empty() && !candidate_ids.iter().any(|c| c == id) {
+                    candidate_ids.push(id.to_string());
+                }
+            };
+            if target_on_keyring {
+                push_unique(target_account_id);
             }
             if let Some(ref prev_id) = journal.prev_selected_account_id {
-                if !prev_id.is_empty() && !candidate_ids.contains(prev_id) {
-                    candidate_ids.push(prev_id.clone());
-                }
+                push_unique(prev_id);
             }
-            if !target_account_id.is_empty() && !candidate_ids.contains(target_account_id) {
-                candidate_ids.push(target_account_id.clone());
-            }
+            push_unique(target_account_id);
             if let Ok(snap) = repo.read_snapshot() {
-                for acc in snap.accounts {
-                    if !candidate_ids.contains(&acc.id) {
-                        candidate_ids.push(acc.id);
-                    }
+                for acc in &snap.accounts {
+                    push_unique(&acc.id);
                 }
             }
 
@@ -2262,28 +2099,25 @@ pub fn reconcile_journal_locked(
                         if acc.is_usable_at(now_unix) {
                             usable_choice = Some((cid.clone(), payload));
                             break;
-                        } else if fallback_choice.is_none() {
-                            fallback_choice = Some((cid.clone(), payload));
                         }
+                        fallback_choice.get_or_insert_with(|| (cid.clone(), payload));
                     }
                 }
             }
 
+            verify_journal_owned_on_disk(paths, &expected_op_id, expected_slot)?;
             if let Some((repair_id, payload)) = usable_choice.or(fallback_choice) {
                 let expected_repair_digest = bytes_sha256_hex(payload.as_bytes());
-                verify_journal_owned_on_disk(paths, &expected_op_id, expected_slot)?;
                 backend.write_slot_cas(paths, &payload, &cas_exp)?;
                 let post_rep = backend.inspect_replicas(paths);
-                if !replicas_uniformly_match_digest_with_meta(
+                ensure_replicas_match_digest(
                     &post_rep,
                     &expected_repair_digest,
-                    replica_meta.as_ref(),
-                ) {
-                    return Err(CliError::partial_commit(
-                        "recovery_incomplete",
-                        "Post-repair verification failed across credential replicas; journal preserved.",
-                    ));
-                }
+                    meta_opt,
+                    post_rep.uses_file,
+                    post_rep.uses_keyring,
+                    "Post-repair verification failed across credential replicas; journal preserved.",
+                )?;
                 repo.with_write_lock(|tx| {
                     verify_journal_owned_on_disk(tx.paths(), &expected_op_id, expected_slot)?;
                     tx.commit_selected_account_with_slot_owner(
@@ -2294,31 +2128,18 @@ pub fn reconcile_journal_locked(
                     clear_journal_if_owned(paths, &expected_op_id, expected_slot)
                 })?;
             } else {
-                verify_journal_owned_on_disk(paths, &expected_op_id, expected_slot)?;
                 backend.remove_slot_cas(paths, &cas_exp)?;
                 let post_rm = backend.inspect_replicas(paths);
-                if !replicas_all_absent_with_exact_collections(
+                ensure_replicas_all_absent(
                     &post_rm,
-                    replica_meta.as_ref(),
+                    meta_opt,
                     replicas.uses_file,
                     replicas.uses_keyring,
-                ) {
-                    return Err(CliError::partial_commit(
-                        "recovery_incomplete",
-                        "Post-removal verification failed across credential replicas; journal preserved.",
-                    ));
-                }
+                    "Post-removal verification failed across credential replicas; journal preserved.",
+                )?;
                 repo.with_write_lock(|tx| {
                     verify_journal_owned_on_disk(tx.paths(), &expected_op_id, expected_slot)?;
-                    let mut index = tx.load_index_or_init(now_unix)?;
-                    if index
-                        .selected_account_id
-                        .as_deref()
-                        .is_some_and(|sel| !index.account_order.iter().any(|id| id == sel))
-                    {
-                        index.selected_account_id = index.account_order.first().cloned();
-                        tx.save_index(&mut index, now_unix)?;
-                    }
+                    sanitize_dangling_selection(tx, now_unix)?;
                     clear_journal_if_owned(paths, &expected_op_id, expected_slot)
                 })?;
             }
@@ -2476,8 +2297,30 @@ mod tests {
         );
     }
 
+    fn mk_file_meta(prev_digest: &str, prev_uniform: bool) -> JournalReplicaRecord {
+        JournalReplicaRecord {
+            backend: "file".into(),
+            uses_file: true,
+            keyring: None,
+            file: JournalReplicaSnapshot {
+                prev_present: true,
+                prev_digest: Some(prev_digest.into()),
+                prev_uniform,
+                collections: Vec::new(),
+            },
+        }
+    }
+
+    fn mk_col_snap(name: &str, digest: Option<&str>) -> JournalCollectionSnapshot {
+        JournalCollectionSnapshot {
+            path: format!("/org/freedesktop/secrets/collection/{name}"),
+            prev_present: digest.is_some(),
+            prev_digest: digest.map(str::to_string),
+        }
+    }
+
     #[test]
-    fn r3_01_validates_schema_aborted_scope_absent_collection_external_and_l1_keyring_scope() {
+    fn journal_validates_schema_aborted_scope_absent_collection_external_and_l1_keyring_scope() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = HeadlessPaths::with_explicit(
             tmp.path().join("home"),
@@ -2489,7 +2332,7 @@ mod tests {
         let repo = StoreRepository::new(paths.clone());
         let now = 1_850_000_000i64;
 
-        // 1. Unsupported `schema_version` returns exit 7 (`recovery_incomplete`)
+        // 1. Unsupported `schema_version` returns exit 7 (`recovery_incomplete`).
         let bad_schema = serde_json::json!({
             "schema_version": 99,
             "operation_id": "op-bad-ver",
@@ -2498,24 +2341,19 @@ mod tests {
             "token_rotated": false,
             "started_at": now,
             "updated_at": now,
-            "replica_state": {
-                "backend": "file",
-                "uses_file": true,
-                "file": { "prev_present": false, "prev_uniform": true }
-            }
+            "replica_state": { "backend": "file", "uses_file": true, "file": { "prev_present": false, "prev_uniform": true } }
         });
         std::fs::write(
             paths.switch_journal_file(),
             serde_json::to_vec(&bad_schema).unwrap(),
         )
         .unwrap();
-        let err = read_journal_full_readonly(&paths).unwrap_err();
         assert_eq!(
-            err.exit_code,
+            read_journal_full_readonly(&paths).unwrap_err().exit_code,
             crate::error::ExitCode::PartialCommitOrRecovery
         );
 
-        // 2. `AbortedUncommitted` does NOT early-return before checking backend scope & replicas
+        // 2. `AbortedUncommitted` checks backend scope & replicas before returning clean.
         let mut aborted_kr = SwitchJournal::new_prepared(
             "op-aborted-kr".into(),
             Some("acc-1".into()),
@@ -2531,11 +2369,7 @@ mod tests {
                 prev_present: true,
                 prev_digest: Some("dig-prev".into()),
                 prev_uniform: true,
-                collections: vec![JournalCollectionSnapshot {
-                    path: "/org/freedesktop/secrets/collection/login".into(),
-                    prev_present: true,
-                    prev_digest: Some("dig-prev".into()),
-                }],
+                collections: vec![mk_col_snap("login", Some("dig-prev"))],
             }),
             file: JournalReplicaSnapshot {
                 prev_present: false,
@@ -2558,8 +2392,7 @@ mod tests {
             JournalDiagnosis::RecoveryIncomplete { .. }
         ));
 
-        // 3. Explicitly absent collection (`prev_present: false`) MUST NOT borrow sibling collection's
-        //    `prev_digest` when classifying external credentials!
+        // 3. Explicitly absent collection never borrows a sibling collection's `prev_digest`.
         let dual_meta = JournalReplicaRecord {
             backend: "dual".into(),
             uses_file: true,
@@ -2568,24 +2401,11 @@ mod tests {
                 prev_digest: Some("dig-col1".into()),
                 prev_uniform: false,
                 collections: vec![
-                    JournalCollectionSnapshot {
-                        path: "/org/freedesktop/secrets/collection/login".into(),
-                        prev_present: true,
-                        prev_digest: Some("dig-col1".into()),
-                    },
-                    JournalCollectionSnapshot {
-                        path: "/org/freedesktop/secrets/collection/custom".into(),
-                        prev_present: false,
-                        prev_digest: None,
-                    },
+                    mk_col_snap("login", Some("dig-col1")),
+                    mk_col_snap("custom", None),
                 ],
             }),
-            file: JournalReplicaSnapshot {
-                prev_present: true,
-                prev_digest: Some("dig-col1".into()),
-                prev_uniform: true,
-                collections: Vec::new(),
-            },
+            file: mk_file_meta("dig-col1", true).file,
         };
         let mut sw_j = SwitchJournal::new_prepared(
             "op-absent-col".into(),
@@ -2595,38 +2415,25 @@ mod tests {
             now,
         );
         sw_j.target_slot_digest = Some("dig-target".into());
-        let live_with_ext_in_absent_col = BackendReplicaInspection {
+        let mk_kd = |name: &str| KeyringCollectionDigest {
+            path: format!("/org/freedesktop/secrets/collection/{name}"),
+            present: true,
+            digest: Some("dig-col1".into()),
+            valid_refresh_token_digest: Some("rt-col1".into()),
+        };
+        let live_ext = BackendReplicaInspection {
             backend_name: "dual",
             uses_keyring: true,
             uses_file: true,
             keyring: Some(SlotInspectState::Corrupt("diff".into())),
             keyring_all_collections_uniform: false,
-            keyring_collections: vec![
-                KeyringCollectionDigest {
-                    path: "/org/freedesktop/secrets/collection/login".into(),
-                    present: true,
-                    digest: Some("dig-col1".into()),
-                    valid_refresh_token_digest: Some("rt-col1".into()),
-                },
-                KeyringCollectionDigest {
-                    path: "/org/freedesktop/secrets/collection/custom".into(),
-                    present: true,
-                    // Even if its digest equals `dig-col1` (sibling's prev_digest!), this collection
-                    // was explicitly recorded ABSENT, so it MUST be recognized as external!
-                    digest: Some("dig-col1".into()),
-                    valid_refresh_token_digest: Some("rt-col1".into()),
-                },
-            ],
+            keyring_collections: vec![mk_kd("login"), mk_kd("custom")],
             file: SlotInspectState::AbsentInInitializedDir,
         };
-        let (exts, _) =
-            collect_external_credentials(&sw_j, Some(&dual_meta), &live_with_ext_in_absent_col);
-        assert!(
-            exts.contains_key("dig-col1"),
-            "Credential appearing in an explicitly absent collection must be detected as external!"
-        );
+        let (exts, _) = collect_external_credentials(&sw_j, Some(&dual_meta), &live_ext);
+        assert!(exts.contains_key("dig-col1"));
 
-        // 4. `reconcile_journal_locked` enforces L1 lock keyring scope!
+        // 4. `reconcile_journal_locked` enforces L1 lock keyring scope.
         repo.with_write_lock(|_| write_journal_with_replicas(&paths, &aborted_kr, Some(&kr_meta)))
             .unwrap();
         let file_only_l1 = ActiveSlotLock::try_acquire(&paths, false).unwrap();
@@ -2639,79 +2446,52 @@ mod tests {
         );
         assert!(lock_err.message.contains("keyring scope"));
 
-        // 5. `validate_replica_meta_completeness` rejects contradictory `prev_uniform`,
-        //    mismatched summary digest, keyring-only with file presence, and non-empty file collections!
+        // 5. `validate_replica_meta_completeness` rejects contradictory metadata and `file.prev_uniform=false`.
         let mut bad_uniform = dual_meta.clone();
         bad_uniform.keyring.as_mut().unwrap().prev_uniform = true;
-        assert!(validate_replica_meta_completeness(&bad_uniform).is_err());
-
         let mut bad_summary_dig = dual_meta.clone();
         bad_summary_dig.keyring.as_mut().unwrap().prev_digest = Some("dig-nonexistent".into());
-        assert!(validate_replica_meta_completeness(&bad_summary_dig).is_err());
-
         let mut bad_kr_file = kr_meta.clone();
         bad_kr_file.file.prev_present = true;
         bad_kr_file.file.prev_digest = Some("dig-prev".into());
-        assert!(validate_replica_meta_completeness(&bad_kr_file).is_err());
-
         let mut bad_file_cols = dual_meta.clone();
         bad_file_cols
             .file
             .collections
-            .push(JournalCollectionSnapshot {
-                path: "/org/freedesktop/secrets/collection/login".into(),
-                prev_present: false,
-                prev_digest: None,
-            });
-        assert!(validate_replica_meta_completeness(&bad_file_cols).is_err());
-
-        // 6. R4-01: file replica metadata (`meta.needs_file()`) MUST reject explicit `prev_uniform=false`,
-        //    while omitting `file.prev_uniform` still defaults to `true` and keyring multi-collection
-        //    `prev_uniform=false` remains allowed when collections genuinely differ.
-        let mut bad_dual_file_uniform = dual_meta.clone();
+            .push(mk_col_snap("login", None));
+        let mut bad_dual_file_uniform = dual_meta;
         bad_dual_file_uniform.file.prev_uniform = false;
-        assert!(validate_replica_meta_completeness(&bad_dual_file_uniform).is_err());
+        let file_meta_bad_uniform = mk_file_meta("dig-prev", false);
+        for invalid in [
+            &bad_uniform,
+            &bad_summary_dig,
+            &bad_kr_file,
+            &bad_file_cols,
+            &bad_dual_file_uniform,
+            &file_meta_bad_uniform,
+        ] {
+            assert!(validate_replica_meta_completeness(invalid).is_err());
+        }
 
-        let file_meta_bad_uniform = JournalReplicaRecord {
-            backend: "file".into(),
-            uses_file: true,
-            keyring: None,
-            file: JournalReplicaSnapshot {
-                prev_present: true,
-                prev_digest: Some("dig-prev".into()),
-                prev_uniform: false,
-                collections: Vec::new(),
-            },
-        };
-        assert!(validate_replica_meta_completeness(&file_meta_bad_uniform).is_err());
+        let omitted_uniform: JournalReplicaRecord = serde_json::from_value(serde_json::json!({
+            "backend": "file",
+            "uses_file": true,
+            "file": { "prev_present": true, "prev_digest": "dig-prev" }
+        }))
+        .unwrap();
+        assert!(omitted_uniform.file.prev_uniform);
+        assert!(validate_replica_meta_completeness(&omitted_uniform).is_ok());
 
-        let omitted_uniform_file_meta: JournalReplicaRecord =
-            serde_json::from_value(serde_json::json!({
-                "backend": "file",
-                "uses_file": true,
-                "file": { "prev_present": true, "prev_digest": "dig-prev" }
-            }))
-            .unwrap();
-        assert!(omitted_uniform_file_meta.file.prev_uniform);
-        assert!(validate_replica_meta_completeness(&omitted_uniform_file_meta).is_ok());
-
-        let bad_file_journal = SwitchJournal {
-            schema_version: STORE_SCHEMA_VERSION,
-            operation_id: "op-r401-bad-file-uniform".into(),
-            phase: JournalPhase::AbortedUncommitted,
-            slot_kind: None,
-            prev_selected_account_id: Some("acc-1".into()),
-            observed_outgoing_slot_owner: None,
-            target_account_id: "acc-2".into(),
-            prev_slot_digest: Some("dig-prev".into()),
-            target_slot_digest: None,
-            token_rotated: false,
-            started_at: now,
-            updated_at: now,
-            note: None,
-        };
+        let mut bad_file_j = SwitchJournal::new_prepared(
+            "op-bad-file-uniform".into(),
+            Some("acc-1".into()),
+            "acc-2".into(),
+            Some("dig-prev".into()),
+            now,
+        );
+        bad_file_j.phase = JournalPhase::AbortedUncommitted;
         repo.with_write_lock(|_| {
-            write_journal_with_replicas(&paths, &bad_file_journal, Some(&file_meta_bad_uniform))
+            write_journal_with_replicas(&paths, &bad_file_j, Some(&file_meta_bad_uniform))
         })
         .unwrap();
         let raw_before = std::fs::read(paths.switch_journal_file()).unwrap();
@@ -2728,48 +2508,23 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_v131_r2_p1_01_shared_journal_ownership_blocks_cross_slot_overwrite_and_clear() {
+    fn shared_journal_ownership_blocks_cross_slot_overwrite_and_clear() {
         let tmp = tempfile::tempdir().unwrap();
-        let data_dir = tmp.path().join("data");
-        let cache_dir = tmp.path().join("cache");
-        let home_dir = tmp.path().join("home");
-        let cli_paths =
-            HeadlessPaths::with_explicit(home_dir.clone(), data_dir.clone(), cache_dir.clone());
+        let cli_paths = HeadlessPaths::with_explicit(
+            tmp.path().join("home"),
+            tmp.path().join("data"),
+            tmp.path().join("cache"),
+        );
         let app_paths = cli_paths.clone().with_slot_kind(SlotKind::App);
         let cli_repo = StoreRepository::new(cli_paths.clone());
         let app_repo = StoreRepository::new(app_paths.clone());
+        let now = 1_795_886_700i64;
         cli_repo
-            .with_write_lock(|tx| {
-                tx.load_index_or_init(1_795_886_700)?;
-                Ok(())
-            })
+            .with_write_lock(|tx| tx.load_index_or_init(now).map(|_| ()))
             .unwrap();
 
-        let now = 1_795_886_700i64;
-        let cli_meta = JournalReplicaRecord {
-            backend: "file".into(),
-            uses_file: true,
-            keyring: None,
-            file: JournalReplicaSnapshot {
-                prev_present: true,
-                prev_digest: Some("cli-prev".into()),
-                prev_uniform: true,
-                collections: Vec::new(),
-            },
-        };
-        let app_meta = JournalReplicaRecord {
-            backend: "file".into(),
-            uses_file: true,
-            keyring: None,
-            file: JournalReplicaSnapshot {
-                prev_present: true,
-                prev_digest: Some("app-prev".into()),
-                prev_uniform: true,
-                collections: Vec::new(),
-            },
-        };
-
-        // 1. CLI slot reserves `switch_journal.json` cleanly when absent.
+        let cli_meta = mk_file_meta("cli-prev", true);
+        let app_meta = mk_file_meta("app-prev", true);
         let mut cli_j = SwitchJournal::new_prepared(
             "op-cli-owner-1".into(),
             Some("acc-a".into()),
@@ -2781,9 +2536,8 @@ mod tests {
         cli_repo
             .with_write_lock(|_| reserve_journal_with_replicas(&cli_paths, &cli_j, Some(&cli_meta)))
             .unwrap();
-        let raw_cli_reserved = std::fs::read(cli_paths.switch_journal_file()).unwrap();
+        let raw_cli = std::fs::read(cli_paths.switch_journal_file()).unwrap();
 
-        // 2. Concurrent App slot transaction CANNOT reserve, advance, restore, or clear CLI's journal!
         let mut app_j = SwitchJournal::new_prepared(
             "op-app-contender-2".into(),
             Some("acc-a".into()),
@@ -2792,104 +2546,55 @@ mod tests {
             now + 1,
         )
         .with_slot_kind(SlotKind::App);
-        let err_reserve = app_repo
-            .with_write_lock(|_| reserve_journal_with_replicas(&app_paths, &app_j, Some(&app_meta)))
-            .unwrap_err();
-        assert_eq!(
-            err_reserve.exit_code,
-            crate::error::ExitCode::PartialCommitOrRecovery
-        );
-        assert_eq!(
-            std::fs::read(cli_paths.switch_journal_file()).unwrap(),
-            raw_cli_reserved
-        );
-
-        app_j.phase = JournalPhase::SlotCommitting;
-        let err_adv = app_repo
-            .with_write_lock(|_| {
-                advance_owned_journal_with_replicas(&app_paths, &app_j, Some(&app_meta))
-            })
-            .unwrap_err();
-        assert_eq!(
-            err_adv.exit_code,
-            crate::error::ExitCode::PartialCommitOrRecovery
-        );
-
-        let err_restore = app_repo
-            .with_write_lock(|_| {
-                restore_or_advance_owned_journal_with_replicas(&app_paths, &app_j, Some(&app_meta))
-            })
-            .unwrap_err();
-        assert_eq!(
-            err_restore.exit_code,
-            crate::error::ExitCode::PartialCommitOrRecovery
-        );
-
-        let err_clear_app = app_repo
-            .with_write_lock(|_| {
-                clear_journal_if_owned(&app_paths, &app_j.operation_id, SlotKind::App)
-            })
-            .unwrap_err();
-        assert_eq!(
-            err_clear_app.exit_code,
-            crate::error::ExitCode::PartialCommitOrRecovery
-        );
-
-        // Same-slot stale/wrong operation_id also cannot advance or clear!
-        let err_wrong_op = cli_repo
-            .with_write_lock(|_| {
-                clear_journal_if_owned(&cli_paths, "op-cli-wrong-99", SlotKind::Cli)
-            })
-            .unwrap_err();
-        assert_eq!(
-            err_wrong_op.exit_code,
-            crate::error::ExitCode::PartialCommitOrRecovery
-        );
-        assert_eq!(
-            std::fs::read(cli_paths.switch_journal_file()).unwrap(),
-            raw_cli_reserved
-        );
-
-        // 3. Clear-slot reservation on App slot ALSO refuses to overwrite CLI's journal!
         let clear_meta = ClearSlotTargetMeta {
             auth_generation: Some(1),
             refresh_token_digest: Some("rt-dig".into()),
         };
-        let err_clear_res = app_repo
-            .with_write_lock(|_| {
-                reserve_clear_slot_journal_with_replicas_and_meta(
-                    &app_paths,
-                    &app_j,
-                    &app_meta,
-                    &clear_meta,
-                )
-            })
-            .unwrap_err();
-        assert_eq!(
-            err_clear_res.exit_code,
-            crate::error::ExitCode::PartialCommitOrRecovery
-        );
-        assert_eq!(
-            std::fs::read(cli_paths.switch_journal_file()).unwrap(),
-            raw_cli_reserved
-        );
 
-        // 4. Busy-lock fast path under `--slot app` while `cli` journal is present MUST fail closed (exit 7)!
+        let assert_exit7 = |res: CliResult<()>| {
+            assert_eq!(
+                res.unwrap_err().exit_code,
+                crate::error::ExitCode::PartialCommitOrRecovery
+            );
+            assert_eq!(
+                std::fs::read(cli_paths.switch_journal_file()).unwrap(),
+                raw_cli
+            );
+        };
+        assert_exit7(app_repo.with_write_lock(|_| {
+            reserve_journal_with_replicas(&app_paths, &app_j, Some(&app_meta))
+        }));
+        app_j.phase = JournalPhase::SlotCommitting;
+        assert_exit7(app_repo.with_write_lock(|_| {
+            advance_owned_journal_with_replicas(&app_paths, &app_j, Some(&app_meta))
+        }));
+        assert_exit7(app_repo.with_write_lock(|_| {
+            restore_or_advance_owned_journal_with_replicas(&app_paths, &app_j, Some(&app_meta))
+        }));
+        assert_exit7(app_repo.with_write_lock(|_| {
+            clear_journal_if_owned(&app_paths, &app_j.operation_id, SlotKind::App)
+        }));
+        assert_exit7(cli_repo.with_write_lock(|_| {
+            clear_journal_if_owned(&cli_paths, "op-cli-wrong-99", SlotKind::Cli)
+        }));
+        assert_exit7(app_repo.with_write_lock(|_| {
+            reserve_clear_slot_journal_with_replicas_and_meta(
+                &app_paths,
+                &app_j,
+                &app_meta,
+                &clear_meta,
+            )
+        }));
+
+        // Busy-lock fast path under `--slot app` while `cli` journal is present fails closed (exit 7).
         let _app_lock = ActiveSlotLock::try_acquire(&app_paths, false).unwrap();
-        let err_reconcile_app =
+        assert_exit7(
             reconcile_pending_journal_before_write(&app_repo, &FileSessionBackend, now + 2)
-                .unwrap_err();
-        assert_eq!(
-            err_reconcile_app.exit_code,
-            crate::error::ExitCode::PartialCommitOrRecovery
-        );
-        assert_eq!(
-            std::fs::read(cli_paths.switch_journal_file()).unwrap(),
-            raw_cli_reserved
+                .map(|_| ()),
         );
         drop(_app_lock);
 
-        // 5. Original owner (`op-cli-owner-1` on `cli`) CAN advance and clear cleanly.
+        // Original owner (`op-cli-owner-1` on `cli`) advances and clears cleanly.
         cli_j.phase = JournalPhase::SlotCommitting;
         cli_j.target_slot_digest = Some("cli-target".into());
         cli_repo

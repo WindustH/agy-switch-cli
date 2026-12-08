@@ -2,10 +2,10 @@
 
 面向 Linux 无头与桌面环境（SSH、Docker、WSL2、CI）的 Antigravity CLI（`agy`）与 Antigravity App 独立/WSL 槽位多账号管理、本地用量统计与离线切号工具。
 
-- **纯静态单包开箱即用**：剥离 Tauri / GTK / WebKit，提供零外部 `.so` 依赖的 `musl` 单文件二进制（`x86_64` / `aarch64`），默认 `--backend auto` 自动适配无头 `file` 与桌面钥匙串 `dual` 双写。
-- **双槽位支持（`--slot auto|cli|app`）**：原生兼容 `agy` CLI 槽位与 WSL2 / 独立版 Antigravity App 2.x 槽位，双槽位共存时拒绝盲猜并提示显式指定。
-- **离线优先切号与按需查额**：已移除内部后端直连与后台守护进程；日常切号与入库纯本地运行并自动回采最新凭据，配额刷新仅在按需触发时委托本机官方 `agy -p "/usage"`。
-- **无浏览器 OAuth 登录**：默认零端口监听粘贴回调 URL 完成登录（亦支持 `--ssh` 本地回调），令牌落盘即受 `0600` 权限与防回退指纹保护。
+- **静态单文件发行包**：剥离 Tauri / GTK / WebKit，为对应 Linux 架构（`x86_64` / `aarch64`）提供无外部 `.so` 依赖的 `musl` 静态 ELF 二进制；默认 `--backend auto` 按本机钥匙串运行状态选择 `file` 或 `dual` 双写（已运行但锁定时写路径返回退出码 `8`）。
+- **双槽位支持（`--slot auto|cli|app`）**：支持 `agy` CLI 槽位与 WSL2 / 独立版 Antigravity App 2.x 槽位，双槽位共存时拒绝盲猜并提示显式指定。
+- **离线优先切号与按需查额**：已移除内部后端直连与后台守护进程；日常切号、本机槽位入库与备份导入均纯本地运行（裸 `refresh_token` 入库仍需请求 Google OAuth 端点），切出前回采已确认归属的更新鲜凭据；配额刷新仅在按需触发时委托本机官方 `agy -p "/usage"`。
+- **终端粘贴回调 OAuth 登录**：CLI 端默认零端口监听，在任意可用浏览器完成 Google 授权后粘贴回调 URL 即可登录（亦支持 `--ssh` 本地回环回调）；令牌落盘采用 `0600` 权限并受防回退摘要保护。
 - **TUI 看板与本地统计**：内置 SSH 交互式看板 `tui` 与纯本地用量统计 `stats`；切号后 `cli` 槽位对新启动的 `agy` 进程或新会话立即生效，`app` 槽位需重启 Antigravity App 生效。
 
 > [!IMPORTANT]
@@ -23,7 +23,7 @@
 从本仓库 Releases 下载对应架构（`x86_64` / `aarch64`）的预编译压缩包并校验 SHA256：
 
 ```bash
-VER=v1.3.2
+VER=v1.3.3
 ARCH="$(uname -m)"   # x86_64 或 aarch64
 curl -fLO "https://github.com/MatrixC7/agy-switch-cli/releases/download/${VER}/agy-switch-cli-${VER}-${ARCH}-unknown-linux-musl.tar.gz"
 curl -fLO "https://github.com/MatrixC7/agy-switch-cli/releases/download/${VER}/agy-switch-cli-${VER}-${ARCH}-unknown-linux-musl.tar.gz.sha256"
@@ -84,7 +84,7 @@ agy-switch-cli tui
 |---|---|
 | `agy-switch-cli status` | 只读巡检生效后端、槽位（`cli`/`app`）、本地仓库与官方客户端版本 |
 | `agy-switch-cli auth login [--ssh]` | 通过 PKCE 添加 Google 账号（重新授权用 `auth reauthorize`） |
-| `agy-switch-cli accounts list / add / import / export` | 管理账号列表与顺序，离线导入本机槽位或文件 Token，导入导出备份 |
+| `agy-switch-cli accounts list / add / import / export` | 管理账号列表与顺序，离线导入本机槽位或备份包，联网兑换并入库裸 Token，导出备份 |
 | `agy-switch-cli current` | 查看当前生效账号、运行中进程状态与模型分组信息 |
 | `agy-switch-cli quota [--refresh \| <ID\|EMAIL> \| --all]` | 查看双窗口配额表；加 `--refresh` 委托官方 `agy` 刷新活跃 `cli` 槽位 |
 | `agy-switch-cli refresh [<ACTIVE_ID\|EMAIL>]` | 委托官方 `agy` 刷新当前活跃 `cli` 槽位配额并回采最新令牌 |

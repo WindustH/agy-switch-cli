@@ -880,7 +880,7 @@ fn stats_watch_cli_validation_and_live_pty_lifecycle() {
 
 #[cfg(feature = "stats")]
 #[test]
-fn synthetic_v125_stats_cleared_canceled_interrupted_cli_contract() {
+fn stats_cleared_canceled_interrupted_cli_contract() {
     use common::stats_fixture::{open_live_conv_db, pb_b, pb_v};
 
     let env = IsolatedEnv::new();

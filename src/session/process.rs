@@ -281,9 +281,139 @@ pub fn is_lease_alive(proc_dir: &Path, lease: &ProcessLease) -> bool {
         .is_some_and(|live| live.starttime_ticks == lease.proc_starttime_ticks)
 }
 
+fn open_proc_table() -> Result<(PathBuf, fs::ReadDir), String> {
+    let proc_dir = proc_root();
+    match fs::metadata(&proc_dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(format!(
+                "Process table '{}' is not a directory.",
+                proc_dir.display()
+            ));
+        }
+        Err(e) => {
+            return Err(format!(
+                "Process table '{}' is unavailable: {e}",
+                proc_dir.display()
+            ));
+        }
+    }
+    let proc_entries = fs::read_dir(&proc_dir).map_err(|e| {
+        format!(
+            "Cannot enumerate process table '{}' ({e}).",
+            proc_dir.display()
+        )
+    })?;
+    Ok((proc_dir, proc_entries))
+}
+
+fn visit_same_uid_alive_procs(
+    proc_dir: &Path,
+    proc_entries: fs::ReadDir,
+    skip_pid: impl Fn(u32) -> bool,
+    mut on_proc: impl FnMut(u32, &Path, ProcIdentity) -> Result<(), String>,
+) -> Result<(), String> {
+    let own_pid = std::process::id();
+    let current_uid = unsafe { libc::geteuid() };
+    for entry_res in proc_entries {
+        let entry = entry_res.map_err(|e| format!("Process table iteration failed: {e}"))?;
+        let Some(name_str) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(pid) = name_str.parse::<u32>() else {
+            continue;
+        };
+        if pid == own_pid || skip_pid(pid) {
+            continue;
+        }
+        let pid_dir = proc_dir.join(&name_str);
+        let pid_meta = match fs::metadata(&pid_dir) {
+            Ok(m) => m,
+            Err(e) if is_proc_vanished_io(&e) => continue,
+            Err(e) => {
+                return Err(format!(
+                    "Cannot stat process directory '{}': {e}",
+                    pid_dir.display()
+                ));
+            }
+        };
+        if pid_meta.uid() != current_uid {
+            continue;
+        }
+        match inspect_proc_pid_strict(proc_dir, pid) {
+            StrictProcOutcome::Alive(info) => on_proc(pid, &pid_dir, info)?,
+            StrictProcOutcome::VanishedOrZombie => continue,
+            StrictProcOutcome::Unverified(detail) => return Err(detail),
+        }
+    }
+    Ok(())
+}
+
+struct AgyExeMatcher {
+    canonical_bin: Option<PathBuf>,
+    target_basename: String,
+}
+
+impl AgyExeMatcher {
+    fn from_env() -> Self {
+        let canonical_bin = std::env::var_os("AGY_SWITCH_CLI_AGY_BIN")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .map(|p| fs::canonicalize(&p).unwrap_or(p));
+        let target_basename = canonical_bin
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("agy")
+            .to_string();
+        Self {
+            canonical_bin,
+            target_basename,
+        }
+    }
+
+    fn matches(&self, pid: u32, info: &ProcIdentity) -> Result<bool, String> {
+        if let Some(ref target_bin) = self.canonical_bin {
+            if let Some(ref exe_p) = info.exe_path {
+                let clean_exe = exe_p
+                    .to_str()
+                    .and_then(|s| s.strip_suffix(" (deleted)"))
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| exe_p.clone());
+                let norm = fs::canonicalize(&clean_exe).unwrap_or(clean_exe);
+                Ok(&norm == target_bin)
+            } else if info.exe_basename.as_deref().is_some_and(|b| {
+                b == "agy"
+                    || b == self.target_basename
+                    || (b.len() >= 15 && self.target_basename.starts_with(b))
+            }) {
+                Err(format!(
+                    "Cannot verify executable symlink for same-UID candidate process {pid}."
+                ))
+            } else {
+                Ok(false)
+            }
+        } else {
+            info.exe_basename
+                .as_deref()
+                .map(|base| base == "agy")
+                .ok_or_else(|| {
+                    format!("Cannot verify executable basename for same-UID process {pid}.")
+                })
+        }
+    }
+}
+
+fn split_nul_cmdline(cmdline_bytes: &[u8]) -> Vec<String> {
+    cmdline_bytes
+        .split(|&b| b == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .collect()
+}
+
 /// Fail-closed read-only runtime process observation (`Idle`, `ManagedRunning`, `UnmanagedRunning`, `Unverified`) per Blueprint §2.2 & §7.1.
-/// Any inability to enumerate `proc_dir`, inspect `leases_dir`, or read a live same-UID candidate returns `RuntimeState::Unverified`
-/// (NEVER silently falling back to `Idle`)!
+/// Any inability to enumerate `proc_dir`, inspect `leases_dir`, or read a live same-UID candidate returns `RuntimeState::Unverified`.
 /// Dispatches strictly by `paths.slot_kind`:
 /// - `SlotKind::Cli`: managed `agy` leases + unmanaged same-UID `agy` processes;
 /// - `SlotKind::App`: same-UID Antigravity App backend (`language_server` with `--override_ide_name antigravity` and `--subclient_type hub`).
@@ -291,32 +421,9 @@ pub fn observe_runtime_state(paths: &HeadlessPaths) -> RuntimeState {
     if paths.slot_kind == SlotKind::App {
         return observe_app_runtime_state();
     }
-    let proc_dir = proc_root();
-    match fs::metadata(&proc_dir) {
-        Ok(meta) if meta.is_dir() => {}
-        Ok(_) => {
-            return RuntimeState::Unverified {
-                detail: format!("Process table '{}' is not a directory.", proc_dir.display()),
-            };
-        }
-        Err(e) => {
-            return RuntimeState::Unverified {
-                detail: format!("Process table '{}' is unavailable: {e}", proc_dir.display()),
-            };
-        }
-    }
-
-    // Fail-closed: verify `proc_dir` is genuinely readable BEFORE trusting lease/process absence!
-    let proc_entries = match fs::read_dir(&proc_dir) {
-        Ok(it) => it,
-        Err(e) => {
-            return RuntimeState::Unverified {
-                detail: format!(
-                    "Cannot enumerate process table '{}' ({e}).",
-                    proc_dir.display()
-                ),
-            };
-        }
+    let (proc_dir, proc_entries) = match open_proc_table() {
+        Ok(pair) => pair,
+        Err(detail) => return RuntimeState::Unverified { detail },
     };
 
     // 1. Read active two-factor managed leases (fail-closed on unreadable/corrupt lease store)
@@ -355,9 +462,7 @@ pub fn observe_runtime_state(paths: &HeadlessPaths) -> RuntimeState {
                     match read_regular_file_opt_bounded(&path, MAX_LEASE_BYTES, "Process lease") {
                         Ok(Some(b)) => b,
                         Ok(None) => continue,
-                        Err(e) => {
-                            return RuntimeState::Unverified { detail: e.message };
-                        }
+                        Err(e) => return RuntimeState::Unverified { detail: e.message },
                     };
                 let lease: ProcessLease = match serde_json::from_slice::<ProcessLease>(&bytes) {
                     Ok(l) if l.schema_version == STORE_SCHEMA_VERSION => l,
@@ -368,12 +473,12 @@ pub fn observe_runtime_state(paths: &HeadlessPaths) -> RuntimeState {
                     }
                 };
                 match inspect_proc_pid_strict(&proc_dir, lease.pid) {
-                    StrictProcOutcome::Alive(live) => {
-                        if live.starttime_ticks == lease.proc_starttime_ticks {
-                            managed_by_pid.insert(lease.pid, lease.account_id);
-                        }
+                    StrictProcOutcome::Alive(live)
+                        if live.starttime_ticks == lease.proc_starttime_ticks =>
+                    {
+                        managed_by_pid.insert(lease.pid, lease.account_id);
                     }
-                    StrictProcOutcome::VanishedOrZombie => {}
+                    StrictProcOutcome::Alive(_) | StrictProcOutcome::VanishedOrZombie => {}
                     StrictProcOutcome::Unverified(detail) => {
                         return RuntimeState::Unverified { detail };
                     }
@@ -383,101 +488,20 @@ pub fn observe_runtime_state(paths: &HeadlessPaths) -> RuntimeState {
     }
 
     // 2. Conservative fail-closed same-UID scan for official `agy` processes
-    let own_pid = std::process::id();
-    let current_uid = unsafe { libc::geteuid() };
-    let explicit_agy_bin = std::env::var_os("AGY_SWITCH_CLI_AGY_BIN")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    let canonical_agy_bin = explicit_agy_bin
-        .as_ref()
-        .and_then(|p| fs::canonicalize(p).ok().or_else(|| Some(p.clone())));
-    let target_bin_basename = canonical_agy_bin
-        .as_ref()
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
-        .unwrap_or("agy");
-
+    let matcher = AgyExeMatcher::from_env();
     let mut unmanaged_pids: BTreeSet<u32> = BTreeSet::new();
-
-    for entry_res in proc_entries {
-        let entry = match entry_res {
-            Ok(e) => e,
-            Err(e) => {
-                return RuntimeState::Unverified {
-                    detail: format!("Process table iteration failed: {e}"),
-                };
+    if let Err(detail) = visit_same_uid_alive_procs(
+        &proc_dir,
+        proc_entries,
+        |pid| managed_by_pid.contains_key(&pid),
+        |pid, _pid_dir, info| {
+            if matcher.matches(pid, &info)? {
+                unmanaged_pids.insert(pid);
             }
-        };
-        let Some(name_str) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        let Ok(pid) = name_str.parse::<u32>() else {
-            continue;
-        };
-        if pid == own_pid || managed_by_pid.contains_key(&pid) {
-            continue;
-        }
-
-        // Check process ownership via `/proc/<pid>` stat BEFORE reading `/proc/<pid>/stat`
-        let pid_dir = proc_dir.join(&name_str);
-        let pid_meta = match fs::metadata(&pid_dir) {
-            Ok(m) => m,
-            Err(e) if is_proc_vanished_io(&e) => continue,
-            Err(e) => {
-                return RuntimeState::Unverified {
-                    detail: format!("Cannot stat process directory '{}': {e}", pid_dir.display()),
-                };
-            }
-        };
-        if pid_meta.uid() != current_uid {
-            continue;
-        }
-
-        let info = match inspect_proc_pid_strict(&proc_dir, pid) {
-            StrictProcOutcome::Alive(i) => i,
-            StrictProcOutcome::VanishedOrZombie => continue,
-            StrictProcOutcome::Unverified(detail) => {
-                return RuntimeState::Unverified { detail };
-            }
-        };
-
-        let matches_agy = if let Some(ref target_bin) = canonical_agy_bin {
-            if let Some(ref exe_p) = info.exe_path {
-                let clean_exe = exe_p
-                    .to_str()
-                    .and_then(|s| s.strip_suffix(" (deleted)"))
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| exe_p.clone());
-                let norm = fs::canonicalize(&clean_exe).unwrap_or(clean_exe);
-                &norm == target_bin
-            } else if info.exe_basename.as_deref().is_some_and(|b| {
-                b == "agy"
-                    || b == target_bin_basename
-                    || (b.len() >= 15 && target_bin_basename.starts_with(b))
-            }) {
-                return RuntimeState::Unverified {
-                    detail: format!(
-                        "Cannot verify executable symlink for same-UID candidate process {pid}."
-                    ),
-                };
-            } else {
-                false
-            }
-        } else {
-            match info.exe_basename.as_deref() {
-                Some(base) => base == "agy",
-                None => {
-                    return RuntimeState::Unverified {
-                        detail: format!(
-                            "Cannot verify executable basename for same-UID process {pid}."
-                        ),
-                    };
-                }
-            }
-        };
-        if matches_agy {
-            unmanaged_pids.insert(pid);
-        }
+            Ok(())
+        },
+    ) {
+        return RuntimeState::Unverified { detail };
     }
 
     if !unmanaged_pids.is_empty() {
@@ -574,11 +598,7 @@ pub(crate) fn is_antigravity_app_backend_cmdline(
     cmdline_bytes: &[u8],
     exe_path: Option<&Path>,
 ) -> Result<bool, &'static str> {
-    let args: Vec<String> = cmdline_bytes
-        .split(|&b| b == 0)
-        .filter(|part| !part.is_empty())
-        .map(|part| String::from_utf8_lossy(part).into_owned())
-        .collect();
+    let args = split_nul_cmdline(cmdline_bytes);
     if args.is_empty() {
         return Err("empty command line");
     }
@@ -593,120 +613,51 @@ pub(crate) fn is_antigravity_app_backend_cmdline(
 }
 
 fn observe_app_runtime_state() -> RuntimeState {
-    let proc_dir = proc_root();
-    match fs::metadata(&proc_dir) {
-        Ok(meta) if meta.is_dir() => {}
-        Ok(_) => {
-            return RuntimeState::Unverified {
-                detail: format!("Process table '{}' is not a directory.", proc_dir.display()),
-            };
-        }
-        Err(e) => {
-            return RuntimeState::Unverified {
-                detail: format!("Process table '{}' is unavailable: {e}", proc_dir.display()),
-            };
-        }
-    }
-
-    let proc_entries = match fs::read_dir(&proc_dir) {
-        Ok(it) => it,
-        Err(e) => {
-            return RuntimeState::Unverified {
-                detail: format!(
-                    "Cannot enumerate process table '{}' ({e}).",
-                    proc_dir.display()
-                ),
-            };
-        }
+    let (proc_dir, proc_entries) = match open_proc_table() {
+        Ok(pair) => pair,
+        Err(detail) => return RuntimeState::Unverified { detail },
     };
-
-    let own_pid = std::process::id();
-    let current_uid = unsafe { libc::geteuid() };
     let mut app_pids: BTreeSet<u32> = BTreeSet::new();
-
-    for entry_res in proc_entries {
-        let entry = match entry_res {
-            Ok(e) => e,
-            Err(e) => {
-                return RuntimeState::Unverified {
-                    detail: format!("Process table iteration failed: {e}"),
-                };
+    if let Err(detail) = visit_same_uid_alive_procs(
+        &proc_dir,
+        proc_entries,
+        |_| false,
+        |pid, pid_dir, info| {
+            let is_candidate = info
+                .exe_basename
+                .as_deref()
+                .ok_or_else(|| {
+                    format!("Cannot verify executable basename for same-UID process {pid}.")
+                })?
+                .starts_with("language_server");
+            if !is_candidate {
+                return Ok(());
             }
-        };
-        let Some(name_str) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        let Ok(pid) = name_str.parse::<u32>() else {
-            continue;
-        };
-        if pid == own_pid {
-            continue;
-        }
-
-        let pid_dir = proc_dir.join(&name_str);
-        let pid_meta = match fs::metadata(&pid_dir) {
-            Ok(m) => m,
-            Err(e) if is_proc_vanished_io(&e) => continue,
-            Err(e) => {
-                return RuntimeState::Unverified {
-                    detail: format!("Cannot stat process directory '{}': {e}", pid_dir.display()),
-                };
+            let Some(cmdline_bytes) = read_proc_cmdline_bounded(pid_dir, pid)? else {
+                return Ok(());
+            };
+            match is_antigravity_app_backend_cmdline(&cmdline_bytes, info.exe_path.as_deref()) {
+                Ok(true) => {
+                    app_pids.insert(pid);
+                    Ok(())
+                }
+                Ok(false) => Ok(()),
+                Err(reason) => Err(format!(
+                    "Cannot verify Antigravity App backend command line for process {pid} ({reason})."
+                )),
             }
-        };
-        if pid_meta.uid() != current_uid {
-            continue;
-        }
-
-        let info = match inspect_proc_pid_strict(&proc_dir, pid) {
-            StrictProcOutcome::Alive(i) => i,
-            StrictProcOutcome::VanishedOrZombie => continue,
-            StrictProcOutcome::Unverified(detail) => {
-                return RuntimeState::Unverified { detail };
-            }
-        };
-
-        let is_candidate = match info.exe_basename.as_deref() {
-            Some(base) => base == "language_server" || base.starts_with("language_server"),
-            None => {
-                return RuntimeState::Unverified {
-                    detail: format!(
-                        "Cannot verify executable basename for same-UID process {pid}."
-                    ),
-                };
-            }
-        };
-        if !is_candidate {
-            continue;
-        }
-
-        let cmdline_bytes = match read_proc_cmdline_bounded(&pid_dir, pid) {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => continue,
-            Err(detail) => return RuntimeState::Unverified { detail },
-        };
-        match is_antigravity_app_backend_cmdline(&cmdline_bytes, info.exe_path.as_deref()) {
-            Ok(true) => {
-                app_pids.insert(pid);
-            }
-            Ok(false) => {}
-            Err(reason) => {
-                return RuntimeState::Unverified {
-                    detail: format!(
-                        "Cannot verify Antigravity App backend command line for process {pid} ({reason})."
-                    ),
-                };
-            }
-        }
+        },
+    ) {
+        return RuntimeState::Unverified { detail };
     }
-
-    if !app_pids.is_empty() {
-        return RuntimeState::UnmanagedRunning {
+    if app_pids.is_empty() {
+        RuntimeState::Idle
+    } else {
+        RuntimeState::UnmanagedRunning {
             pids: app_pids.into_iter().collect(),
             managed_account_ids: Vec::new(),
-        };
+        }
     }
-
-    RuntimeState::Idle
 }
 
 fn read_proc_cmdline_bounded(entry_dir: &Path, pid: u32) -> Result<Option<Vec<u8>>, String> {
@@ -819,11 +770,7 @@ pub(crate) fn parse_agy_cmdline_slot_dir(
     home_dir: &Path,
     proc_cwd: Option<&Path>,
 ) -> ParsedCmdlineSlotDir {
-    let args: Vec<String> = cmdline_bytes
-        .split(|&b| b == 0)
-        .filter(|part| !part.is_empty())
-        .map(|part| String::from_utf8_lossy(part).into_owned())
-        .collect();
+    let args = split_nul_cmdline(cmdline_bytes);
     if args.is_empty() {
         return ParsedCmdlineSlotDir::Indeterminate("empty command line");
     }
@@ -911,173 +858,62 @@ pub(crate) fn parse_agy_cmdline_slot_dir(
 /// Inspects only same-UID `agy` processes' `/proc/<pid>/cmdline` (never `/proc/<pid>/environ`)
 /// so native `agy` sessions bound to `~/.gemini/antigravity-cli` do not trigger false positives.
 pub fn observe_slot_runtime_state(paths: &HeadlessPaths, target_slot_dir: &Path) -> RuntimeState {
-    let proc_dir = proc_root();
-    match fs::metadata(&proc_dir) {
-        Ok(meta) if meta.is_dir() => {}
-        Ok(_) => {
-            return RuntimeState::Unverified {
-                detail: format!("Process table '{}' is not a directory.", proc_dir.display()),
-            };
-        }
-        Err(e) => {
-            return RuntimeState::Unverified {
-                detail: format!("Process table '{}' is unavailable: {e}", proc_dir.display()),
-            };
-        }
-    }
-
-    let proc_entries = match fs::read_dir(&proc_dir) {
-        Ok(it) => it,
-        Err(e) => {
-            return RuntimeState::Unverified {
-                detail: format!(
-                    "Cannot enumerate process table '{}' ({e}).",
-                    proc_dir.display()
-                ),
-            };
-        }
+    let (proc_dir, proc_entries) = match open_proc_table() {
+        Ok(pair) => pair,
+        Err(detail) => return RuntimeState::Unverified { detail },
     };
-
     let canonical_target =
         fs::canonicalize(target_slot_dir).unwrap_or_else(|_| normalize_components(target_slot_dir));
-    let own_pid = std::process::id();
-    let current_uid = unsafe { libc::geteuid() };
-    let explicit_agy_bin = std::env::var_os("AGY_SWITCH_CLI_AGY_BIN")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    let canonical_agy_bin = explicit_agy_bin
-        .as_ref()
-        .and_then(|p| fs::canonicalize(p).ok().or_else(|| Some(p.clone())));
-    let target_bin_basename = canonical_agy_bin
-        .as_ref()
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
-        .unwrap_or("agy");
-
+    let matcher = AgyExeMatcher::from_env();
     let mut matched_pids: BTreeSet<u32> = BTreeSet::new();
-
-    for entry_res in proc_entries {
-        let entry = match entry_res {
-            Ok(e) => e,
-            Err(e) => {
-                return RuntimeState::Unverified {
-                    detail: format!("Process table iteration failed: {e}"),
-                };
+    if let Err(detail) = visit_same_uid_alive_procs(
+        &proc_dir,
+        proc_entries,
+        |_| false,
+        |pid, pid_dir, info| {
+            if !matcher.matches(pid, &info)? {
+                return Ok(());
             }
-        };
-        let Some(name_str) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        let Ok(pid) = name_str.parse::<u32>() else {
-            continue;
-        };
-        if pid == own_pid {
-            continue;
-        }
-
-        let pid_dir = proc_dir.join(&name_str);
-        let pid_meta = match fs::metadata(&pid_dir) {
-            Ok(m) => m,
-            Err(e) if is_proc_vanished_io(&e) => continue,
-            Err(e) => {
-                return RuntimeState::Unverified {
-                    detail: format!("Cannot stat process directory '{}': {e}", pid_dir.display()),
-                };
-            }
-        };
-        if pid_meta.uid() != current_uid {
-            continue;
-        }
-
-        let info = match inspect_proc_pid_strict(&proc_dir, pid) {
-            StrictProcOutcome::Alive(i) => i,
-            StrictProcOutcome::VanishedOrZombie => continue,
-            StrictProcOutcome::Unverified(detail) => {
-                return RuntimeState::Unverified { detail };
-            }
-        };
-
-        let matches_agy = if let Some(ref target_bin) = canonical_agy_bin {
-            if let Some(ref exe_p) = info.exe_path {
-                let clean_exe = exe_p
-                    .to_str()
-                    .and_then(|s| s.strip_suffix(" (deleted)"))
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| exe_p.clone());
-                let norm = fs::canonicalize(&clean_exe).unwrap_or(clean_exe);
-                &norm == target_bin
-            } else if info.exe_basename.as_deref().is_some_and(|b| {
-                b == "agy"
-                    || b == target_bin_basename
-                    || (b.len() >= 15 && target_bin_basename.starts_with(b))
-            }) {
-                return RuntimeState::Unverified {
-                    detail: format!(
-                        "Cannot verify executable symlink for same-UID candidate process {pid}."
-                    ),
-                };
-            } else {
-                false
-            }
-        } else {
-            match info.exe_basename.as_deref() {
-                Some(base) => base == "agy",
-                None => {
-                    return RuntimeState::Unverified {
-                        detail: format!(
-                            "Cannot verify executable basename for same-UID process {pid}."
-                        ),
-                    };
-                }
-            }
-        };
-
-        if !matches_agy {
-            continue;
-        }
-
-        let cmdline_bytes = match read_proc_cmdline_bounded(&pid_dir, pid) {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => continue,
-            Err(detail) => return RuntimeState::Unverified { detail },
-        };
-        if cmdline_bytes.is_empty() {
-            return RuntimeState::Unverified {
-                detail: format!(
-                    "Empty command line for running `agy` process {pid}; cannot verify bound credential slot."
-                ),
+            let Some(cmdline_bytes) = read_proc_cmdline_bounded(pid_dir, pid)? else {
+                return Ok(());
             };
-        }
-        let proc_cwd = fs::read_link(pid_dir.join("cwd")).ok();
-        let proc_slot_dir = match parse_agy_cmdline_slot_dir(
-            &cmdline_bytes,
-            &paths.home_dir,
-            proc_cwd.as_deref(),
-        ) {
-            ParsedCmdlineSlotDir::OfficialDefault(dir) | ParsedCmdlineSlotDir::Explicit(dir) => dir,
-            ParsedCmdlineSlotDir::Indeterminate(reason) => {
-                return RuntimeState::Unverified {
-                    detail: format!(
-                        "Cannot verify bound credential slot for running `agy` process {pid}: {reason}."
-                    ),
-                };
+            if cmdline_bytes.is_empty() {
+                return Err(format!(
+                    "Empty command line for running `agy` process {pid}; cannot verify bound credential slot."
+                ));
             }
-        };
-        let canonical_proc_slot = fs::canonicalize(&proc_slot_dir)
-            .unwrap_or_else(|_| normalize_components(&proc_slot_dir));
-        if canonical_proc_slot == canonical_target {
-            matched_pids.insert(pid);
-        }
+            let proc_cwd = fs::read_link(pid_dir.join("cwd")).ok();
+            let proc_slot_dir = match parse_agy_cmdline_slot_dir(
+                &cmdline_bytes,
+                &paths.home_dir,
+                proc_cwd.as_deref(),
+            ) {
+                ParsedCmdlineSlotDir::OfficialDefault(dir)
+                | ParsedCmdlineSlotDir::Explicit(dir) => dir,
+                ParsedCmdlineSlotDir::Indeterminate(reason) => {
+                    return Err(format!(
+                        "Cannot verify bound credential slot for running `agy` process {pid}: {reason}."
+                    ));
+                }
+            };
+            let canonical_proc_slot = fs::canonicalize(&proc_slot_dir)
+                .unwrap_or_else(|_| normalize_components(&proc_slot_dir));
+            if canonical_proc_slot == canonical_target {
+                matched_pids.insert(pid);
+            }
+            Ok(())
+        },
+    ) {
+        return RuntimeState::Unverified { detail };
     }
-
-    if !matched_pids.is_empty() {
-        return RuntimeState::UnmanagedRunning {
+    if matched_pids.is_empty() {
+        RuntimeState::Idle
+    } else {
+        RuntimeState::UnmanagedRunning {
             pids: matched_pids.into_iter().collect(),
             managed_account_ids: Vec::new(),
-        };
+        }
     }
-
-    RuntimeState::Idle
 }
 
 #[cfg(test)]

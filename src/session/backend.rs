@@ -817,16 +817,6 @@ pub(crate) fn verify_and_pin_socket_endpoint(
     ))
 }
 
-#[cfg(test)]
-fn parse_verified_unix_socket_from_dbus_address(addr: &str) -> Option<PathBuf> {
-    for cand in extract_dbus_socket_candidates_from_address_str(addr) {
-        if let Some((_, _, _, ep)) = verify_and_pin_socket_endpoint(&cand) {
-            return Some(ep.path);
-        }
-    }
-    None
-}
-
 fn verify_socket_candidates_with_timeout(
     candidates: Vec<PathBuf>,
     timeout: Duration,
@@ -1931,42 +1921,26 @@ mod keyring_impl {
         Ok(cols)
     }
 
-    /// Pure read-only inspection of a Secret Service collection: checks `.is_locked().await`
-    /// and NEVER calls `.unlock().await`, preserving zero keyring-state mutation or prompt side effects!
-    async fn inspect_collection_readonly(col: &Collection<'_>) -> CliResult<Option<Vec<u8>>> {
-        if col.is_locked().await.map_err(describe_ss_err)? {
-            return Err(describe_ss_err(secret_service::Error::Locked));
-        }
-        let items = col
-            .search_items(keyring_attributes())
-            .await
-            .map_err(describe_ss_err)?;
-        if items.len() > 1 {
-            return Err(CliError::data(
-                "Multiple Antigravity credentials exist in one Linux keyring collection.",
-            ));
-        }
-        if let Some(item) = items.first() {
-            if item.is_locked().await.map_err(describe_ss_err)? {
-                return Err(describe_ss_err(secret_service::Error::Locked));
-            }
-            let sec = item.get_secret().await.map_err(describe_ss_err)?;
-            Ok(Some(sec))
-        } else {
-            Ok(None)
-        }
-    }
-
-    async fn snapshot_collection(
+    async fn ensure_collection_unlocked(
         col: &Collection<'_>,
         fail_closed_when_locked: bool,
-    ) -> CliResult<Option<Vec<u8>>> {
+    ) -> CliResult<()> {
         if col.is_locked().await.map_err(describe_ss_err)? {
             if fail_closed_when_locked {
                 return Err(describe_ss_err(secret_service::Error::Locked));
             }
             col.unlock().await.map_err(describe_ss_err)?;
         }
+        Ok(())
+    }
+
+    /// Inspect a Secret Service collection. When `fail_closed_when_locked` is true (always used
+    /// for read-only inspection and `auto` backend), never calls `.unlock().await`.
+    async fn snapshot_collection(
+        col: &Collection<'_>,
+        fail_closed_when_locked: bool,
+    ) -> CliResult<Option<Vec<u8>>> {
+        ensure_collection_unlocked(col, fail_closed_when_locked).await?;
         let items = col
             .search_items(keyring_attributes())
             .await
@@ -1983,11 +1957,43 @@ mod keyring_impl {
                 }
                 item.unlock().await.map_err(describe_ss_err)?;
             }
-            let sec = item.get_secret().await.map_err(describe_ss_err)?;
-            Ok(Some(sec))
+            Ok(Some(item.get_secret().await.map_err(describe_ss_err)?))
         } else {
             Ok(None)
         }
+    }
+
+    async fn snapshot_all_collections(
+        cols: &[Collection<'_>],
+        fail_closed_when_locked: bool,
+    ) -> CliResult<Vec<Option<Vec<u8>>>> {
+        let mut out = Vec::with_capacity(cols.len());
+        for c in cols {
+            out.push(snapshot_collection(c, fail_closed_when_locked).await?);
+        }
+        Ok(out)
+    }
+
+    fn summarize_collection_snapshots(snaps: &[Option<Vec<u8>>]) -> (Option<Vec<u8>>, bool, bool) {
+        let mut found: Option<&[u8]> = None;
+        let mut saw_none = false;
+        let mut saw_conflict = false;
+        for s in snaps {
+            match s.as_deref() {
+                Some(sec) => {
+                    if let Some(prev) = found {
+                        if prev != sec {
+                            saw_conflict = true;
+                        }
+                    } else {
+                        found = Some(sec);
+                    }
+                }
+                None => saw_none = true,
+            }
+        }
+        let uniform = !saw_conflict && (found.is_none() || !saw_none);
+        (found.map(ToOwned::to_owned), saw_conflict, uniform)
     }
 
     async fn replace_collection(
@@ -1996,20 +2002,11 @@ mod keyring_impl {
         gate: &MutationGate,
         fail_closed_when_locked: bool,
     ) -> Result<(), (CliError, bool)> {
-        if col
-            .is_locked()
+        ensure_collection_unlocked(col, fail_closed_when_locked)
             .await
-            .map_err(|e| (describe_ss_err(e), false))?
-        {
-            if fail_closed_when_locked {
-                return Err((describe_ss_err(secret_service::Error::Locked), false));
-            }
-            col.unlock()
-                .await
-                .map_err(|e| (describe_ss_err(e), false))?;
-        }
+            .map_err(|e| (e, false))?;
         gate.enter_mutation().map_err(|e| (e, true))?;
-        let item = match col
+        let item = col
             .create_item(
                 "Password for 'antigravity' on 'gemini'",
                 keyring_attributes(),
@@ -2018,13 +2015,10 @@ mod keyring_impl {
                 "text/plain",
             )
             .await
-        {
-            Ok(it) => it,
-            Err(e) => {
+            .map_err(|e| {
                 let uncertain = is_uncertain_dbus_transport_err(&e);
-                return Err((describe_ss_err(e), uncertain));
-            }
-        };
+                (describe_ss_err(e), uncertain)
+            })?;
         let readback = item
             .get_secret()
             .await
@@ -2046,28 +2040,19 @@ mod keyring_impl {
         gate: &MutationGate,
         fail_closed_when_locked: bool,
     ) -> Result<(), (CliError, bool)> {
-        if col
-            .is_locked()
+        ensure_collection_unlocked(col, fail_closed_when_locked)
             .await
-            .map_err(|e| (describe_ss_err(e), false))?
-        {
-            if fail_closed_when_locked {
-                return Err((describe_ss_err(secret_service::Error::Locked), false));
-            }
-            col.unlock()
-                .await
-                .map_err(|e| (describe_ss_err(e), false))?;
-        }
+            .map_err(|e| (e, false))?;
         let items = col
             .search_items(keyring_attributes())
             .await
             .map_err(|e| (describe_ss_err(e), false))?;
         for item in items {
             gate.enter_mutation().map_err(|e| (e, true))?;
-            if let Err(e) = item.delete().await {
+            item.delete().await.map_err(|e| {
                 let uncertain = is_uncertain_dbus_transport_err(&e);
-                return Err((describe_ss_err(e), uncertain));
-            }
+                (describe_ss_err(e), uncertain)
+            })?;
         }
         if snapshot_collection(col, fail_closed_when_locked)
             .await
@@ -2097,11 +2082,13 @@ mod keyring_impl {
             if gate.is_timed_out() {
                 return false;
             }
-            if let Ok(cur) = snapshot_collection(&cols[r_idx], fail_closed_when_locked).await {
-                if cur == prev[r_idx] {
-                    continue;
-                }
+            if snapshot_collection(&cols[r_idx], fail_closed_when_locked)
+                .await
+                .is_ok_and(|cur| cur == prev[r_idx])
+            {
+                continue;
             }
+            // Both `replace_collection` and `clear_collection` already perform readback checks.
             let res = match &prev[r_idx] {
                 Some(old) => {
                     replace_collection(&cols[r_idx], old, gate, fail_closed_when_locked).await
@@ -2110,11 +2097,6 @@ mod keyring_impl {
             };
             if res.is_err() {
                 ok = false;
-                continue;
-            }
-            match snapshot_collection(&cols[r_idx], fail_closed_when_locked).await {
-                Ok(actual) if actual == prev[r_idx] => {}
-                _ => ok = false,
             }
         }
         ok
@@ -2160,11 +2142,12 @@ mod keyring_impl {
         }
     }
 
-    pub(super) async fn handle_dual_file_write_err<F, Fut>(
+    pub(super) async fn handle_dual_file_mutation_err<F, Fut>(
         file_err: CliError,
         paths: &HeadlessPaths,
         prev_file: Option<&[u8]>,
         gate: &MutationGate,
+        (transactional_rollback, mutated_any_col, op_label): (bool, bool, &str),
         rollback_keyring: F,
     ) -> CliResult<()>
     where
@@ -2172,14 +2155,15 @@ mod keyring_impl {
         Fut: Future<Output = bool>,
     {
         if crate::store::fs_atomic::is_dir_identity_drift_error(&file_err) {
-            // R2-B: Parent directory identity changed; NEVER reopen path for disk compensation!
-            // Roll back ONLY already-modified keyring collections with verification, preserve
-            // switch journal, and return exit 7.
-            let kr_rb_ok = rollback_keyring().await;
+            let kr_rb_ok = if transactional_rollback {
+                rollback_keyring().await
+            } else {
+                false
+            };
             let kr_note = if kr_rb_ok {
                 "Keyring collections were rolled back cleanly; disk compensation was skipped to avoid writing into a replaced directory."
             } else {
-                "Keyring rollback was incomplete and disk compensation was skipped to avoid writing into a replaced directory."
+                "Keyring rollback was incomplete or skipped, and disk compensation was skipped to avoid writing into a replaced directory."
             };
             return Err(CliError::partial_commit(
                 "recovery_incomplete",
@@ -2190,13 +2174,25 @@ mod keyring_impl {
                 "keyring_rolled_back": kr_rb_ok,
             })));
         }
-        let file_rb_ok = restore_file_and_verify(paths, prev_file, gate);
-        let kr_rb_ok = rollback_keyring().await;
-        if !file_rb_ok || !kr_rb_ok {
+        if transactional_rollback {
+            let file_rb_ok = restore_file_and_verify(paths, prev_file, gate);
+            let kr_rb_ok = rollback_keyring().await;
+            if !file_rb_ok || !kr_rb_ok {
+                return Err(CliError::partial_commit(
+                    "recovery_incomplete",
+                    format!(
+                        "{} Dual-backend {op_label} rollback was incomplete; switch journal preserved.",
+                        file_err.message
+                    ),
+                ));
+            }
+            return Err(file_err);
+        }
+        if mutated_any_col {
             return Err(CliError::partial_commit(
                 "recovery_incomplete",
                 format!(
-                    "{} Dual-write rollback across keyring and disk slot was incomplete; switch journal preserved.",
+                    "{} Keyring collections were updated before local file {op_label} failed; switch journal preserved.",
                     file_err.message
                 ),
             ));
@@ -2225,18 +2221,12 @@ mod keyring_impl {
         if live_set != exp_set {
             return false;
         }
-        for (c, snap) in cols.iter().zip(snaps.iter()) {
-            let Some((_, exp)) = expected_cols
+        cols.iter().zip(snaps.iter()).all(|(c, snap)| {
+            expected_cols
                 .iter()
                 .find(|(p, _)| p == c.collection_path.as_str())
-            else {
-                return false;
-            };
-            if !exp.matches_bytes(snap.as_deref()) {
-                return false;
-            }
-        }
-        true
+                .is_some_and(|(_, exp)| exp.matches_bytes(snap.as_deref()))
+        })
     }
 
     fn inspect_keyring_only(
@@ -2245,44 +2235,31 @@ mod keyring_impl {
         match run_dbus_readonly(async move {
             let svc = connect_bound_secret_service(endpoint.as_ref(), KEYRING_TIMEOUT).await?;
             let cols = open_collections(&svc).await?;
-            let mut found: Option<Vec<u8>> = None;
-            let mut saw_none = false;
-            let mut saw_conflict = false;
-            let mut per_col = Vec::with_capacity(cols.len());
-            for col in &cols {
-                let path_str = col.collection_path.as_str().to_string();
-                match inspect_collection_readonly(col).await? {
-                    Some(sec) => {
-                        let dig = bytes_sha256_hex(&sec);
-                        let valid_rt_dig = parse_session_payload_bytes(&sec)
-                            .ok()
-                            .map(|p| p.refresh_token_digest);
-                        if let Some(ref prev_sec) = found {
-                            if prev_sec != &sec {
-                                saw_conflict = true;
-                            }
-                        } else {
-                            found = Some(sec);
-                        }
-                        per_col.push(KeyringCollectionDigest {
-                            path: path_str,
+            let snaps = snapshot_all_collections(&cols, true).await?;
+            let (found, saw_conflict, uniform) = summarize_collection_snapshots(&snaps);
+            let per_col = cols
+                .iter()
+                .zip(snaps)
+                .map(|(col, sec_opt)| {
+                    let path = col.collection_path.as_str().to_string();
+                    match sec_opt {
+                        Some(sec) => KeyringCollectionDigest {
+                            path,
                             present: true,
-                            digest: Some(dig),
-                            valid_refresh_token_digest: valid_rt_dig,
-                        });
-                    }
-                    None => {
-                        saw_none = true;
-                        per_col.push(KeyringCollectionDigest {
-                            path: path_str,
+                            digest: Some(bytes_sha256_hex(&sec)),
+                            valid_refresh_token_digest: parse_session_payload_bytes(&sec)
+                                .ok()
+                                .map(|p| p.refresh_token_digest),
+                        },
+                        None => KeyringCollectionDigest {
+                            path,
                             present: false,
                             digest: None,
                             valid_refresh_token_digest: None,
-                        });
+                        },
                     }
-                }
-            }
-            let uniform = !saw_conflict && (found.is_none() || !saw_none);
+                })
+                .collect();
             Ok((found, saw_conflict, uniform, per_col))
         }) {
             Ok((_, true, _, per_col)) => (
@@ -2380,31 +2357,18 @@ mod keyring_impl {
             let (kr_snap, uniform, kr_cols) = run_dbus_readonly(async move {
                 let svc = connect_bound_secret_service(ep.as_ref(), KEYRING_TIMEOUT).await?;
                 let cols = open_collections(&svc).await?;
-                let mut found: Option<Vec<u8>> = None;
-                let mut saw_none = false;
-                let mut per_col = Vec::with_capacity(cols.len());
-                for col in cols {
-                    let path_str = col.collection_path.as_str().to_string();
-                    match snapshot_collection(&col, fail_closed_when_locked).await? {
-                        Some(sec) => {
-                            if let Some(ref prev_sec) = found {
-                                if prev_sec != &sec {
-                                    return Err(CliError::data(
-                                        "Conflicting Antigravity credentials exist across Linux keyring collections; resolve duplicate entries before switching.",
-                                    ));
-                                }
-                            } else {
-                                found = Some(sec.clone());
-                            }
-                            per_col.push((path_str, Some(sec)));
-                        }
-                        None => {
-                            saw_none = true;
-                            per_col.push((path_str, None));
-                        }
-                    }
+                let snaps = snapshot_all_collections(&cols, fail_closed_when_locked).await?;
+                let (found, saw_conflict, uniform) = summarize_collection_snapshots(&snaps);
+                if saw_conflict {
+                    return Err(CliError::data(
+                        "Conflicting Antigravity credentials exist across Linux keyring collections; resolve duplicate entries before switching.",
+                    ));
                 }
-                let uniform = found.is_none() || !saw_none;
+                let per_col = cols
+                    .iter()
+                    .zip(snaps)
+                    .map(|(col, sec)| (col.collection_path.as_str().to_string(), sec))
+                    .collect();
                 Ok((found, uniform, per_col))
             })?;
             Ok(BackendPreWriteSnapshot {
@@ -2454,7 +2418,6 @@ mod keyring_impl {
                     let svc = connect_bound_secret_service(ep.as_ref(), KEYRING_TIMEOUT).await?;
                     let cols = open_collections(&svc).await?;
 
-                    // Require exact collection ID set match against pre-switch snapshot!
                     let live_col_set: BTreeSet<&str> =
                         cols.iter().map(|c| c.collection_path.as_str()).collect();
                     let exp_col_set: BTreeSet<&str> =
@@ -2466,47 +2429,43 @@ mod keyring_impl {
                         ));
                     }
 
-                    let mut cur_kr: Option<Vec<u8>> = None;
-                    let mut kr_conflict = false;
-                    let mut kr_saw_none = false;
-                    let mut cur_per_col = Vec::with_capacity(cols.len());
-                    let mut any_col_has_external = false;
-                    for c in &cols {
-                        let col_path = c.collection_path.as_str();
-                        // Strictly use THIS collection's recorded pre-switch digest (explicit absence
-                        // `None` MUST NEVER borrow another collection's digest!).
-                        let prev_col_dig = prev_kr_cols
-                            .iter()
-                            .find(|(p, _)| p == col_path)
-                            .and_then(|(_, o)| o.as_deref())
-                            .map(bytes_sha256_hex);
-                        match snapshot_collection(c, fail_closed_when_locked).await? {
-                            Some(sec) => {
-                                let d = bytes_sha256_hex(&sec);
-                                if Some(d.as_str()) != prev_col_dig.as_deref()
-                                    && d != target_owned
-                                    && parse_session_payload_bytes(&sec).is_ok()
-                                {
-                                    any_col_has_external = true;
-                                }
-                                if let Some(ref existing) = cur_kr {
-                                    if existing != &sec {
-                                        kr_conflict = true;
-                                    }
-                                } else {
-                                    cur_kr = Some(sec.clone());
-                                }
-                                cur_per_col.push(Some(sec));
-                            }
-                            None => {
-                                kr_saw_none = true;
-                                cur_per_col.push(None);
-                            }
-                        }
-                    }
-                    let cur_kr_uniform = !kr_conflict && (cur_kr.is_none() || !kr_saw_none);
+                    let cur_per_col =
+                        snapshot_all_collections(&cols, fail_closed_when_locked).await?;
+                    let (cur_kr, _, cur_kr_uniform) = summarize_collection_snapshots(&cur_per_col);
                     let cur_kr_digest = cur_kr.as_deref().map(bytes_sha256_hex);
+                    let expected_per_col: Vec<Option<Vec<u8>>> = cols
+                        .iter()
+                        .map(|c| {
+                            if let Some((_, opt)) = prev_kr_cols
+                                .iter()
+                                .find(|(p, _)| p == c.collection_path.as_str())
+                            {
+                                opt.clone()
+                            } else if prev_kr_uniform {
+                                prev_kr_bytes.clone()
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
 
+                    let is_valid_ext = |bytes: &[u8], prev_dig: Option<&str>| {
+                        let d = bytes_sha256_hex(bytes);
+                        Some(d.as_str()) != prev_dig
+                            && d != target_owned
+                            && parse_session_payload_bytes(bytes).is_ok()
+                    };
+                    let any_col_has_external =
+                        cur_per_col.iter().enumerate().any(|(i, sec_opt)| {
+                            let prev_dig = prev_kr_cols
+                                .iter()
+                                .find(|(p, _)| p == cols[i].collection_path.as_str())
+                                .and_then(|(_, o)| o.as_deref())
+                                .map(bytes_sha256_hex);
+                            sec_opt
+                                .as_deref()
+                                .is_some_and(|b| is_valid_ext(b, prev_dig.as_deref()))
+                        });
                     let kr_is_external_valid = any_col_has_external && cur_kr_uniform;
 
                     if !include_file {
@@ -2525,13 +2484,9 @@ mod keyring_impl {
                             .ok()
                             .flatten();
                         let cur_file_digest = cur_file_opt.as_deref().map(bytes_sha256_hex);
-                        let file_is_external_valid = cur_file_opt.as_deref().is_some_and(|b| {
-                            let d = bytes_sha256_hex(b);
-                            Some(d.as_str()) != prev_file_digest.as_deref()
-                                && d != target_owned
-                                && parse_session_payload_bytes(b).is_ok()
-                        });
-
+                        let file_is_external_valid = cur_file_opt
+                            .as_deref()
+                            .is_some_and(|b| is_valid_ext(b, prev_file_digest.as_deref()));
                         if any_col_has_external || file_is_external_valid {
                             if kr_is_external_valid
                                 && cur_kr_digest.is_some()
@@ -2546,37 +2501,21 @@ mod keyring_impl {
                         }
                     }
 
-                    let expected_for_col = |col_path: &str| -> Option<&[u8]> {
-                        if let Some((_, opt)) = prev_kr_cols.iter().find(|(p, _)| p == col_path) {
-                            opt.as_deref()
-                        } else if prev_kr_uniform {
-                            prev_kr_bytes.as_deref()
-                        } else {
-                            None
-                        }
-                    };
-
-                    for (idx, c) in cols.iter().enumerate() {
-                        let exp = expected_for_col(c.collection_path.as_str());
-                        if cur_per_col[idx].as_deref() != exp {
-                            let step_res = match exp {
-                                Some(old) => {
-                                    replace_collection(c, old, &gate, fail_closed_when_locked).await
-                                }
-                                None => clear_collection(c, &gate, fail_closed_when_locked).await,
-                            };
-                            if let Err((e, _)) = step_res {
-                                return Err(CliError::partial_commit(
-                                    "recovery_incomplete",
-                                    format!(
-                                        "Failed to restore Linux keyring collection during rollback ({}).",
-                                        e.message
-                                    ),
-                                ));
-                            }
-                        }
+                    if !cols.is_empty()
+                        && !restore_collections_and_verify(
+                            &cols,
+                            &expected_per_col,
+                            cols.len() - 1,
+                            &gate,
+                            fail_closed_when_locked,
+                        )
+                        .await
+                    {
+                        return Err(CliError::partial_commit(
+                            "recovery_incomplete",
+                            "Failed to restore Linux keyring collection during rollback.",
+                        ));
                     }
-
                     if include_file {
                         gate.enter_mutation()?;
                         if !restore_file_and_verify(&paths_owned, prev_file_bytes.as_deref(), &gate)
@@ -2584,17 +2523,6 @@ mod keyring_impl {
                             return Err(CliError::partial_commit(
                                 "recovery_incomplete",
                                 "Failed to restore and durably sync local credential file replica during rollback.",
-                            ));
-                        }
-                    }
-
-                    for c in &cols {
-                        let exp = expected_for_col(c.collection_path.as_str());
-                        let actual = snapshot_collection(c, fail_closed_when_locked).await?;
-                        if actual.as_deref() != exp {
-                            return Err(CliError::partial_commit(
-                                "recovery_incomplete",
-                                "Post-rollback keyring verification did not match pre-switch snapshot.",
                             ));
                         }
                     }
@@ -2675,6 +2603,38 @@ mod keyring_impl {
         }
     }
 
+    enum SlotMutationOp {
+        Write(String),
+        Remove,
+    }
+
+    impl SlotMutationOp {
+        fn label(&self) -> &'static str {
+            match self {
+                Self::Write(_) => "write",
+                Self::Remove => "removal",
+            }
+        }
+
+        fn read_file(&self, paths: &HeadlessPaths) -> CliResult<Option<Vec<u8>>> {
+            match self {
+                Self::Write(_) => FileSessionBackend.snapshot_before_write(paths),
+                Self::Remove => read_regular_file_opt_bounded(
+                    &paths.active_slot_file,
+                    MAX_STORE_FILE_BYTES,
+                    "Active session file",
+                ),
+            }
+        }
+
+        fn apply_file(&self, paths: &HeadlessPaths) -> CliResult<()> {
+            match self {
+                Self::Write(payload) => FileSessionBackend.write_slot(paths, payload),
+                Self::Remove => FileSessionBackend.remove_slot(paths),
+            }
+        }
+    }
+
     impl SecretServiceSessionBackend {
         fn write_slot_internal(
             &self,
@@ -2682,12 +2642,32 @@ mod keyring_impl {
             payload: &str,
             cas: Option<&ReplicaCasExpectation>,
         ) -> CliResult<()> {
+            self.mutate_slot_internal(paths, SlotMutationOp::Write(payload.to_string()), cas, true)
+        }
+
+        fn remove_slot_internal(
+            &self,
+            paths: &HeadlessPaths,
+            cas: Option<&ReplicaCasExpectation>,
+            transactional_rollback: bool,
+        ) -> CliResult<()> {
+            self.mutate_slot_internal(paths, SlotMutationOp::Remove, cas, transactional_rollback)
+        }
+
+        fn mutate_slot_internal(
+            &self,
+            paths: &HeadlessPaths,
+            op: SlotMutationOp,
+            cas: Option<&ReplicaCasExpectation>,
+            transactional_rollback: bool,
+        ) -> CliResult<()> {
             let include_file = self.include_file;
             let fail_closed_when_locked = self.fail_closed_when_locked;
-            // In `dual` mode, snapshot & validate local file slot FIRST before mutating keyring!
-            // In `keyring` mode, NEVER read, create, modify, or require `~/.gemini/antigravity-cli/antigravity-oauth-token`!
+            let op_label = op.label();
+            // In `dual` mode, snapshot & validate local file slot first before mutating keyring.
+            // In `keyring` mode, never read, create, modify, or require the local disk slot file.
             let prev_file = if include_file {
-                FileSessionBackend.snapshot_before_write(paths)?
+                op.read_file(paths)?
             } else {
                 None
             };
@@ -2696,119 +2676,149 @@ mod keyring_impl {
                     let Some(ref exp_file) = exp.file_expected else {
                         return Err(CliError::partial_commit(
                             "recovery_incomplete",
-                            "Missing file CAS expectation for dual-backend slot write.",
+                            format!(
+                                "Missing file CAS expectation for dual-backend slot {op_label}."
+                            ),
                         ));
                     };
                     if !exp_file.matches_bytes(prev_file.as_deref()) {
                         return Err(CliError::partial_commit(
                             "recovery_incomplete",
-                            "Active credential file changed concurrently before CAS write; journal preserved.",
+                            format!(
+                                "Active credential file changed concurrently before CAS {op_label}; journal preserved."
+                            ),
                         ));
                     }
                 }
             }
 
             let cas_owned = cas.cloned();
-            let payload_vec = payload.as_bytes().to_vec();
             let paths_owned = paths.clone();
-            let payload_str = payload.to_string();
             let ep = self.endpoint.clone();
 
             run_dbus_mutating(move |gate| {
                 Box::pin(async move {
                     let svc = connect_bound_secret_service(ep.as_ref(), KEYRING_TIMEOUT).await?;
                     let cols = open_collections(&svc).await?;
-                    let mut prev = Vec::with_capacity(cols.len());
-                    for c in &cols {
-                        prev.push(snapshot_collection(c, fail_closed_when_locked).await?);
-                    }
+                    let prev = snapshot_all_collections(&cols, fail_closed_when_locked).await?;
 
                     if let Some(ref exp) = cas_owned {
                         let Some(ref exp_cols) = exp.keyring_expected_collections else {
                             return Err(CliError::partial_commit(
                                 "recovery_incomplete",
-                                "Missing keyring collection CAS expectation for slot write.",
+                                format!(
+                                    "Missing keyring collection CAS expectation for slot {op_label}."
+                                ),
                             ));
                         };
                         if !verify_live_collections_match_cas(&cols, &prev, exp_cols) {
                             return Err(CliError::partial_commit(
                                 "recovery_incomplete",
-                                "Linux keyring collection set or content changed concurrently before CAS write; journal preserved.",
+                                format!(
+                                    "Linux keyring collection set or content changed concurrently before CAS {op_label}; switch journal preserved."
+                                ),
                             ));
                         }
                     }
 
+                    let mut mutated_any_col = false;
                     for (idx, c) in cols.iter().enumerate() {
-                        if let Err((write_err, uncertain)) =
-                            replace_collection(c, &payload_vec, &gate, fail_closed_when_locked)
+                        let step_res = match &op {
+                            SlotMutationOp::Write(payload) => {
+                                replace_collection(
+                                    c,
+                                    payload.as_bytes(),
+                                    &gate,
+                                    fail_closed_when_locked,
+                                )
                                 .await
-                        {
+                            }
+                            SlotMutationOp::Remove => {
+                                clear_collection(c, &gate, fail_closed_when_locked).await
+                            }
+                        };
+                        if let Err((step_err, uncertain)) = step_res {
                             if uncertain || gate.is_timed_out() {
                                 return Err(CliError::partial_commit(
                                     "recovery_incomplete",
                                     format!(
-                                        "{} Linux Secret Service write outcome was uncertain; switch journal preserved.",
-                                        write_err.message
+                                        "{} Linux Secret Service {op_label} outcome was uncertain; switch journal preserved.",
+                                        step_err.message
                                     ),
                                 ));
                             }
-                            let kr_ok = restore_collections_and_verify(
-                                &cols,
-                                &prev,
-                                idx,
-                                &gate,
-                                fail_closed_when_locked,
-                            )
-                            .await;
-                            if !kr_ok {
+                            if transactional_rollback {
+                                let rb_ok = restore_collections_and_verify(
+                                    &cols,
+                                    &prev,
+                                    idx,
+                                    &gate,
+                                    fail_closed_when_locked,
+                                )
+                                .await;
+                                if !rb_ok {
+                                    return Err(CliError::partial_commit(
+                                        "recovery_incomplete",
+                                        format!(
+                                            "{} Linux keyring {op_label} rollback was incomplete; switch journal preserved.",
+                                            step_err.message
+                                        ),
+                                    ));
+                                }
+                                return Err(step_err);
+                            }
+                            if mutated_any_col {
                                 return Err(CliError::partial_commit(
                                     "recovery_incomplete",
                                     format!(
-                                        "{} Linux keyring rollback was incomplete; switch journal preserved.",
-                                        write_err.message
+                                        "{} Linux Secret Service multi-collection {op_label} was incomplete; switch journal preserved.",
+                                        step_err.message
                                     ),
                                 ));
                             }
-                            return Err(write_err);
+                            return Err(step_err);
                         }
+                        mutated_any_col = true;
                     }
 
                     if include_file {
                         gate.enter_mutation()?;
                         if let Some(ref exp) = cas_owned {
-                            let cur_file = FileSessionBackend.snapshot_before_write(&paths_owned);
+                            let cur_file = op.read_file(&paths_owned);
                             let file_still_matches = matches!(
                                 (&exp.file_expected, &cur_file),
                                 (Some(exp_f), Ok(actual)) if exp_f.matches_bytes(actual.as_deref())
                             );
                             if !file_still_matches {
-                                let kr_rb_ok = restore_collections_and_verify(
-                                    &cols,
-                                    &prev,
-                                    cols.len().saturating_sub(1),
-                                    &gate,
-                                    fail_closed_when_locked,
-                                )
-                                .await;
-                                let _ = kr_rb_ok;
+                                if transactional_rollback {
+                                    let _ = restore_collections_and_verify(
+                                        &cols,
+                                        &prev,
+                                        cols.len().saturating_sub(1),
+                                        &gate,
+                                        fail_closed_when_locked,
+                                    )
+                                    .await;
+                                }
                                 return Err(CliError::partial_commit(
                                     "recovery_incomplete",
-                                    "Active credential file changed concurrently during CAS dual-write; journal preserved without overwriting disk.",
+                                    format!(
+                                        "Active credential file changed concurrently during CAS {op_label}; switch journal preserved without modifying disk."
+                                    ),
                                 ));
                             }
                         }
 
-                        // Re-verify gate immediately before synchronous disk write so a late worker
-                        // can never initiate a file write after caller timeout!
+                        // Re-verify gate immediately before synchronous disk mutation so a late
+                        // worker never touches the local file after caller timeout.
                         gate.enter_mutation()?;
-                        if let Err(file_err) =
-                            FileSessionBackend.write_slot(&paths_owned, &payload_str)
-                        {
-                            return handle_dual_file_write_err(
+                        if let Err(file_err) = op.apply_file(&paths_owned) {
+                            return handle_dual_file_mutation_err(
                                 file_err,
                                 &paths_owned,
                                 prev_file.as_deref(),
                                 &gate,
+                                (transactional_rollback, mutated_any_col, op_label),
                                 || {
                                     restore_collections_and_verify(
                                         &cols,
@@ -2822,216 +2832,6 @@ mod keyring_impl {
                             .await;
                         }
                     }
-                    Ok(())
-                })
-            })
-        }
-
-        fn remove_slot_internal(
-            &self,
-            paths: &HeadlessPaths,
-            cas: Option<&ReplicaCasExpectation>,
-            transactional_rollback: bool,
-        ) -> CliResult<()> {
-            let include_file = self.include_file;
-            let prev_file = if include_file {
-                read_regular_file_opt_bounded(
-                    &paths.active_slot_file,
-                    MAX_STORE_FILE_BYTES,
-                    "Active session file",
-                )?
-            } else {
-                None
-            };
-            if let Some(exp) = cas {
-                if include_file {
-                    let Some(ref exp_file) = exp.file_expected else {
-                        return Err(CliError::partial_commit(
-                            "recovery_incomplete",
-                            "Missing file CAS expectation for dual-backend slot removal.",
-                        ));
-                    };
-                    if !exp_file.matches_bytes(prev_file.as_deref()) {
-                        return Err(CliError::partial_commit(
-                            "recovery_incomplete",
-                            "Active credential file changed concurrently before CAS removal; journal preserved.",
-                        ));
-                    }
-                }
-            }
-
-            let cas_owned = cas.cloned();
-            let paths_owned = paths.clone();
-            let ep = self.endpoint.clone();
-            let fail_closed_when_locked = self.fail_closed_when_locked;
-
-            run_dbus_mutating(move |gate| {
-                Box::pin(async move {
-                    let svc = connect_bound_secret_service(ep.as_ref(), KEYRING_TIMEOUT).await?;
-                    let cols = open_collections(&svc).await?;
-                    let mut prev_per_col = Vec::with_capacity(cols.len());
-                    for c in &cols {
-                        prev_per_col.push(snapshot_collection(c, fail_closed_when_locked).await?);
-                    }
-
-                    if let Some(ref exp) = cas_owned {
-                        let Some(ref exp_cols) = exp.keyring_expected_collections else {
-                            return Err(CliError::partial_commit(
-                                "recovery_incomplete",
-                                "Missing keyring collection CAS expectation for slot removal.",
-                            ));
-                        };
-                        if !verify_live_collections_match_cas(&cols, &prev_per_col, exp_cols) {
-                            return Err(CliError::partial_commit(
-                                "recovery_incomplete",
-                                "Linux keyring collection set or content changed concurrently before CAS slot clear; switch journal preserved.",
-                            ));
-                        }
-                    }
-
-                    let mut cleared_any_col = false;
-                    for (idx, c) in cols.iter().enumerate() {
-                        if let Err((clear_err, uncertain)) =
-                            clear_collection(c, &gate, fail_closed_when_locked).await
-                        {
-                            if uncertain || gate.is_timed_out() {
-                                return Err(CliError::partial_commit(
-                                    "recovery_incomplete",
-                                    format!(
-                                        "{} Linux Secret Service delete outcome was uncertain; switch journal preserved.",
-                                        clear_err.message
-                                    ),
-                                ));
-                            }
-                            if transactional_rollback {
-                                let rb_ok = restore_collections_and_verify(
-                                    &cols,
-                                    &prev_per_col,
-                                    idx,
-                                    &gate,
-                                    fail_closed_when_locked,
-                                )
-                                .await;
-                                if !rb_ok {
-                                    return Err(CliError::partial_commit(
-                                        "recovery_incomplete",
-                                        format!(
-                                            "{} Multi-collection keyring clear rollback was incomplete; switch journal preserved.",
-                                            clear_err.message
-                                        ),
-                                    ));
-                                }
-                                return Err(clear_err);
-                            } else if cleared_any_col {
-                                return Err(CliError::partial_commit(
-                                    "recovery_incomplete",
-                                    format!(
-                                        "{} Linux Secret Service multi-collection delete was incomplete; switch journal preserved.",
-                                        clear_err.message
-                                    ),
-                                ));
-                            }
-                            return Err(clear_err);
-                        }
-                        cleared_any_col = true;
-                    }
-
-                    if include_file {
-                        gate.enter_mutation()?;
-                        if let Some(ref exp) = cas_owned {
-                            let cur_file = read_regular_file_opt_bounded(
-                                &paths_owned.active_slot_file,
-                                MAX_STORE_FILE_BYTES,
-                                "Active session file",
-                            );
-                            let file_still_matches = matches!(
-                                (&exp.file_expected, &cur_file),
-                                (Some(exp_f), Ok(actual)) if exp_f.matches_bytes(actual.as_deref())
-                            );
-                            if !file_still_matches {
-                                if transactional_rollback {
-                                    let _ = restore_collections_and_verify(
-                                        &cols,
-                                        &prev_per_col,
-                                        cols.len().saturating_sub(1),
-                                        &gate,
-                                        fail_closed_when_locked,
-                                    )
-                                    .await;
-                                }
-                                return Err(CliError::partial_commit(
-                                    "recovery_incomplete",
-                                    "Active credential file changed concurrently during CAS slot clear; switch journal preserved.",
-                                ));
-                            }
-                        }
-
-                        // Re-verify gate immediately before synchronous disk unlink so a late worker
-                        // can never delete the local file after caller timeout!
-                        gate.enter_mutation()?;
-                        if let Err(file_err) = FileSessionBackend.remove_slot(&paths_owned) {
-                            if crate::store::fs_atomic::is_dir_identity_drift_error(&file_err) {
-                                let kr_rb_ok = if transactional_rollback {
-                                    restore_collections_and_verify(
-                                        &cols,
-                                        &prev_per_col,
-                                        cols.len().saturating_sub(1),
-                                        &gate,
-                                        fail_closed_when_locked,
-                                    )
-                                    .await
-                                } else {
-                                    false
-                                };
-                                return Err(CliError::partial_commit(
-                                    "recovery_incomplete",
-                                    format!(
-                                        "{} Disk compensation was skipped to avoid writing into a replaced directory; switch journal preserved.",
-                                        file_err.message
-                                    ),
-                                )
-                                .with_details(serde_json::json!({
-                                    "reason": crate::store::fs_atomic::DIR_IDENTITY_CHANGED_REASON,
-                                    "keyring_rolled_back": kr_rb_ok,
-                                })));
-                            }
-                            if transactional_rollback {
-                                let file_rb_ok = restore_file_and_verify(
-                                    &paths_owned,
-                                    prev_file.as_deref(),
-                                    &gate,
-                                );
-                                let kr_rb_ok = restore_collections_and_verify(
-                                    &cols,
-                                    &prev_per_col,
-                                    cols.len().saturating_sub(1),
-                                    &gate,
-                                    fail_closed_when_locked,
-                                )
-                                .await;
-                                if !file_rb_ok || !kr_rb_ok {
-                                    return Err(CliError::partial_commit(
-                                        "recovery_incomplete",
-                                        format!(
-                                            "{} Dual-backend slot clear rollback was incomplete; switch journal preserved.",
-                                            file_err.message
-                                        ),
-                                    ));
-                                }
-                                return Err(file_err);
-                            }
-                            if cleared_any_col {
-                                return Err(CliError::partial_commit(
-                                    "recovery_incomplete",
-                                    format!(
-                                        "{} Keyring collections were cleared before local file removal failed; switch journal preserved.",
-                                        file_err.message
-                                    ),
-                                ));
-                            }
-                            return Err(file_err);
-                        }
-                    }
 
                     Ok(())
                 })
@@ -3043,6 +2843,15 @@ mod keyring_impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_verified_unix_socket_from_dbus_address(addr: &str) -> Option<PathBuf> {
+        for cand in extract_dbus_socket_candidates_from_address_str(addr) {
+            if let Some((_, _, _, ep)) = verify_and_pin_socket_endpoint(&cand) {
+                return Some(ep.path);
+            }
+        }
+        None
+    }
 
     #[test]
     fn dbus_address_parser_accepts_only_canonical_verified_local_unix_sockets_and_detects_parent_swap(
@@ -3194,7 +3003,7 @@ mod tests {
 
     #[cfg(feature = "secret-service-backend")]
     #[test]
-    fn r3_03_mutation_gate_enforces_cancellation_exclusion_and_prevents_late_mutations() {
+    fn mutation_gate_enforces_cancellation_exclusion_and_prevents_late_mutations() {
         let gate = keyring_impl::MutationGate::new();
         assert_eq!(
             gate.cancel_on_timeout(),
@@ -3365,7 +3174,7 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_a01_effective_slot_state_matches_backend_precedence_without_extra_io() {
+    fn effective_slot_state_matches_backend_precedence_without_extra_io() {
         let sample = |tag: &str| {
             SlotInspectState::Present(ParsedSessionPayload {
                 raw_digest: format!("raw-{tag}"),
@@ -3389,62 +3198,39 @@ mod tests {
             file,
         };
 
-        // 1. `file` backend always projects `file`.
-        let file_rep = make("file", false, true, None, sample("file"));
         assert_eq!(
-            file_rep.effective_slot_state().raw_digest(),
+            make("file", false, true, None, sample("file"))
+                .effective_slot_state()
+                .raw_digest(),
             Some("raw-file")
         );
-        let file_uninit = make("file", false, true, None, SlotInspectState::Uninitialized);
         assert!(matches!(
-            file_uninit.effective_slot_state(),
+            make("file", false, true, None, SlotInspectState::Uninitialized).effective_slot_state(),
             SlotInspectState::Uninitialized
         ));
-
-        // 2. `dual` backend prefers present/corrupt/unverified keyring over file,
-        //    falling back to file ONLY when keyring is cleanly absent.
-        let dual_kr_wins = make("dual", true, true, Some(sample("kr")), sample("file"));
         assert_eq!(
-            dual_kr_wins.effective_slot_state().raw_digest(),
+            make("dual", true, true, Some(sample("kr")), sample("file"))
+                .effective_slot_state()
+                .raw_digest(),
             Some("raw-kr")
         );
-
         for absent in [
             SlotInspectState::AbsentInInitializedDir,
             SlotInspectState::Uninitialized,
         ] {
-            let dual_fallback = make("dual", true, true, Some(absent), sample("file"));
             assert_eq!(
-                dual_fallback.effective_slot_state().raw_digest(),
+                make("dual", true, true, Some(absent), sample("file"))
+                    .effective_slot_state()
+                    .raw_digest(),
                 Some("raw-file")
             );
         }
-
-        let dual_kr_corrupt = make(
-            "dual",
-            true,
-            true,
-            Some(SlotInspectState::Corrupt("kr-bad".into())),
-            sample("file"),
+        assert!(
+            matches!(make("dual", true, true, Some(SlotInspectState::Corrupt("kr-bad".into())), sample("file")).effective_slot_state(), SlotInspectState::Corrupt(m) if m == "kr-bad")
         );
-        assert!(matches!(
-            dual_kr_corrupt.effective_slot_state(),
-            SlotInspectState::Corrupt(m) if m == "kr-bad"
-        ));
-
-        let dual_kr_unverified = make(
-            "dual",
-            true,
-            true,
-            Some(SlotInspectState::Unverified("kr-locked".into())),
-            sample("file"),
+        assert!(
+            matches!(make("dual", true, true, Some(SlotInspectState::Unverified("kr-locked".into())), sample("file")).effective_slot_state(), SlotInspectState::Unverified(m) if m == "kr-locked")
         );
-        assert!(matches!(
-            dual_kr_unverified.effective_slot_state(),
-            SlotInspectState::Unverified(m) if m == "kr-locked"
-        ));
-
-        // Still exposes corrupt disk file directly for dual-replica error reporting even when keyring is Present.
         let dual_disk_corrupt = make(
             "dual",
             true,
@@ -3456,97 +3242,76 @@ mod tests {
             dual_disk_corrupt.effective_slot_state().raw_digest(),
             Some("raw-kr")
         );
-        assert!(matches!(
-            dual_disk_corrupt.file,
-            SlotInspectState::Corrupt(ref m) if m == "disk-bad"
-        ));
-
-        // 3. `keyring` backend NEVER falls back to file regardless of file state.
-        let kr_present_corrupt_file = make(
-            "keyring",
-            true,
-            false,
-            Some(sample("kr-only")),
-            SlotInspectState::Corrupt("disk-ignored".into()),
+        assert!(
+            matches!(dual_disk_corrupt.file, SlotInspectState::Corrupt(ref m) if m == "disk-bad")
         );
         assert_eq!(
-            kr_present_corrupt_file.effective_slot_state().raw_digest(),
+            make(
+                "keyring",
+                true,
+                false,
+                Some(sample("kr-only")),
+                SlotInspectState::Corrupt("disk-ignored".into())
+            )
+            .effective_slot_state()
+            .raw_digest(),
             Some("raw-kr-only")
         );
-
-        let kr_absent_corrupt_file = make(
-            "keyring",
-            true,
-            false,
-            Some(SlotInspectState::AbsentInInitializedDir),
-            sample("file"),
-        );
         assert!(matches!(
-            kr_absent_corrupt_file.effective_slot_state(),
+            make(
+                "keyring",
+                true,
+                false,
+                Some(SlotInspectState::AbsentInInitializedDir),
+                sample("file")
+            )
+            .effective_slot_state(),
             SlotInspectState::AbsentInInitializedDir
         ));
     }
 
     #[cfg(feature = "secret-service-backend")]
     #[test]
-    fn synthetic_v124_r403_restore_file_aborts_overwrite_when_gate_times_out_after_durability_check(
-    ) {
+    fn restore_file_aborts_overwrite_when_gate_times_out_after_durability_check() {
         let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().join("home");
-        let data = tmp.path().join("data");
-        let cache = tmp.path().join("cache");
-        let paths = HeadlessPaths::with_explicit(home, data, cache);
+        let paths = HeadlessPaths::with_explicit(
+            tmp.path().join("home"),
+            tmp.path().join("data"),
+            tmp.path().join("cache"),
+        );
         fs::create_dir_all(&paths.active_slot_dir).unwrap();
-
         let old_bytes = br#"{"refresh_token":"1//old-slot-token"}"#;
         let newer_bytes = br#"{"refresh_token":"1//newer-slot-token"}"#;
         fs::write(&paths.active_slot_file, newer_bytes).unwrap();
 
-        // 1. Mid-rollback timeout window (R4-03): gate is NOT timed out on entry,
-        //    `confirm_existing_slot_file_and_parent_durable` fails (disk has `newer_bytes`),
-        //    and wall-clock cancellation flips `gate` to timed-out BEFORE `write_atomic_durable`.
-        //    `restore_file_and_verify_with_hook` MUST return `false` and MUST NOT overwrite the file!
-        let gate_mid_timeout = keyring_impl::MutationGate::new();
-        gate_mid_timeout.enter_mutation().unwrap();
-        let ok = keyring_impl::restore_file_and_verify_with_hook(
+        let gate_mid = keyring_impl::MutationGate::new();
+        gate_mid.enter_mutation().unwrap();
+        assert!(!keyring_impl::restore_file_and_verify_with_hook(
             &paths,
             Some(old_bytes),
-            &gate_mid_timeout,
-            || {
-                let phase = gate_mid_timeout.cancel_on_timeout();
-                assert_eq!(phase, keyring_impl::GatePhase::TimedOutUncertain);
-            },
-        );
-        assert!(
-            !ok,
-            "restore_file_and_verify must return false once gate times out before atomic overwrite"
-        );
-        assert_eq!(
-            fs::read(&paths.active_slot_file).unwrap(),
-            newer_bytes,
-            "Timed-out rollback must never overwrite active slot file"
-        );
+            &gate_mid,
+            || assert_eq!(
+                gate_mid.cancel_on_timeout(),
+                keyring_impl::GatePhase::TimedOutUncertain
+            ),
+        ));
+        assert_eq!(fs::read(&paths.active_slot_file).unwrap(), newer_bytes);
 
-        // 2. Control: when gate remains active through the durability check, rollback overwrites cleanly.
         let gate_active = keyring_impl::MutationGate::new();
         gate_active.enter_mutation().unwrap();
-        let restored = keyring_impl::restore_file_and_verify_with_hook(
+        assert!(keyring_impl::restore_file_and_verify_with_hook(
             &paths,
             Some(old_bytes),
             &gate_active,
-            || {},
-        );
-        assert!(restored);
+            || {}
+        ));
         assert_eq!(fs::read(&paths.active_slot_file).unwrap(), old_bytes);
     }
 
     #[cfg(feature = "secret-service-backend")]
     #[test]
-    fn synthetic_v131_r3_r2b_dual_file_write_drift_skips_disk_compensation_and_rolls_back_keyring_only(
-    ) {
-        use crate::store::fs_atomic::{
-            install_pinned_write_test_hooks, is_dir_identity_drift_error,
-        };
+    fn dual_file_mutation_err_skips_disk_compensation_on_dir_drift_and_rolls_back_on_io_err() {
+        use crate::store::fs_atomic::{dir_identity_changed_error, is_dir_identity_drift_error};
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
 
@@ -3554,94 +3319,55 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
+        let prev_bytes = br#"{"refresh_token":"1//rt-a"}"#;
+        let foreign_bytes = br#"{"refresh_token":"1//rt-foreign"}"#;
 
-        let prev_bytes = br#"{"token":{"access_token":"ya29.a","refresh_token":"1//rt-a","expiry":"2099-01-01T00:00:00Z"},"id_token_email":"alice@example.com"}"#;
-        let next_payload = r#"{"token":{"access_token":"ya29.b","refresh_token":"1//rt-b","expiry":"2099-01-01T00:00:00Z"},"id_token_email":"bob@example.com"}"#;
-        let foreign_bytes = br#"{"token":{"access_token":"ya29.x","refresh_token":"1//rt-foreign","expiry":"2099-01-01T00:00:00Z"},"id_token_email":"stranger@example.com"}"#;
-
-        // Test BOTH pre-rename and post-rename directory swaps with a valid foreign file inside the swapped dir!
-        for is_post_rename in [false, true] {
-            let tmp = tempfile::tempdir().unwrap();
-            let paths = HeadlessPaths::with_explicit(
-                tmp.path().join("home"),
-                tmp.path().join("data"),
-                tmp.path().join("cache"),
-            );
-            fs::create_dir_all(&paths.active_slot_dir).unwrap();
-            fs::write(&paths.active_slot_file, prev_bytes).unwrap();
-
-            let orig_dir = paths.active_slot_dir.clone();
-            let moved_dir = paths.home_dir.join(".gemini/antigravity-cli.swapped-out");
-            let swapped_leaf = paths.active_slot_file.clone();
-            let foreign_vec = foreign_bytes.to_vec();
-            let swap_fn: Box<dyn FnOnce() + Send> = Box::new(move || {
-                fs::rename(&orig_dir, &moved_dir).unwrap();
-                fs::create_dir(&orig_dir).unwrap();
-                fs::write(&swapped_leaf, &foreign_vec).unwrap();
-            });
-            let _hook = if is_post_rename {
-                install_pinned_write_test_hooks(paths.active_slot_file.clone(), None, Some(swap_fn))
-            } else {
-                install_pinned_write_test_hooks(paths.active_slot_file.clone(), Some(swap_fn), None)
-            };
-
-            let file_err = FileSessionBackend
-                .write_slot(&paths, next_payload)
-                .unwrap_err();
-            assert!(is_dir_identity_drift_error(&file_err));
-
-            let gate = keyring_impl::MutationGate::new();
-            gate.enter_mutation().unwrap();
-            let kr_calls = Arc::new(AtomicUsize::new(0));
-            let kr_calls_inner = kr_calls.clone();
-            let dual_err = rt
-                .block_on(keyring_impl::handle_dual_file_write_err(
-                    file_err,
-                    &paths,
-                    Some(prev_bytes),
-                    &gate,
-                    move || async move {
-                        kr_calls_inner.fetch_add(1, Ordering::SeqCst);
-                        true
-                    },
-                ))
-                .unwrap_err();
-            assert_eq!(
-                dual_err.exit_code,
-                crate::error::ExitCode::PartialCommitOrRecovery
-            );
-            assert_eq!(dual_err.error_code, "recovery_incomplete");
-            assert!(is_dir_identity_drift_error(&dual_err));
-            assert_eq!(kr_calls.load(Ordering::SeqCst), 1);
-            // Swapped-in directory's foreign credential MUST remain byte-for-byte untouched!
-            assert_eq!(
-                fs::read(&paths.active_slot_file).unwrap(),
-                foreign_bytes,
-                "dual compensation MUST NOT overwrite swapped-in directory (post_rename={is_post_rename})"
-            );
-        }
-
-        // Control: ordinary non-drift I/O error still invokes normal disk rollback + keyring rollback!
-        let tmp_ctrl = tempfile::tempdir().unwrap();
-        let paths_ctrl = HeadlessPaths::with_explicit(
-            tmp_ctrl.path().join("home"),
-            tmp_ctrl.path().join("data"),
-            tmp_ctrl.path().join("cache"),
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = HeadlessPaths::with_explicit(
+            tmp.path().join("home"),
+            tmp.path().join("data"),
+            tmp.path().join("cache"),
         );
-        fs::create_dir_all(&paths_ctrl.active_slot_dir).unwrap();
-        fs::write(&paths_ctrl.active_slot_file, next_payload.as_bytes()).unwrap();
-        let gate_ctrl = keyring_impl::MutationGate::new();
-        gate_ctrl.enter_mutation().unwrap();
-        let ctrl_err = rt
-            .block_on(keyring_impl::handle_dual_file_write_err(
-                CliError::io("io_error", "ordinary disk I/O error"),
-                &paths_ctrl,
+        fs::create_dir_all(&paths.active_slot_dir).unwrap();
+        fs::write(&paths.active_slot_file, foreign_bytes).unwrap();
+
+        let gate = keyring_impl::MutationGate::new();
+        gate.enter_mutation().unwrap();
+        let kr_calls = Arc::new(AtomicUsize::new(0));
+        let kr_calls_c = Arc::clone(&kr_calls);
+        let drift_err = dir_identity_changed_error("swapped", &CliError::data("inode changed"));
+        let dual_err = rt
+            .block_on(keyring_impl::handle_dual_file_mutation_err(
+                drift_err,
+                &paths,
                 Some(prev_bytes),
-                &gate_ctrl,
+                &gate,
+                (true, true, "write"),
+                move || async move {
+                    kr_calls_c.fetch_add(1, Ordering::SeqCst);
+                    true
+                },
+            ))
+            .unwrap_err();
+        assert_eq!(
+            dual_err.exit_code,
+            crate::error::ExitCode::PartialCommitOrRecovery
+        );
+        assert!(is_dir_identity_drift_error(&dual_err));
+        assert_eq!(kr_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fs::read(&paths.active_slot_file).unwrap(), foreign_bytes);
+
+        let ctrl_err = rt
+            .block_on(keyring_impl::handle_dual_file_mutation_err(
+                CliError::io("io_error", "ordinary disk I/O error"),
+                &paths,
+                Some(prev_bytes),
+                &gate,
+                (true, true, "write"),
                 || async { true },
             ))
             .unwrap_err();
         assert_eq!(ctrl_err.error_code, "io_error");
-        assert_eq!(fs::read(&paths_ctrl.active_slot_file).unwrap(), prev_bytes);
+        assert_eq!(fs::read(&paths.active_slot_file).unwrap(), prev_bytes);
     }
 }

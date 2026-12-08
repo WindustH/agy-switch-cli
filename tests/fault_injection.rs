@@ -21,9 +21,6 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Command;
-use tokio::sync::Mutex as AsyncMutex;
-
-static FAULT_ENV_MUTEX: AsyncMutex<()> = AsyncMutex::const_new(());
 
 fn paths_and_repo(tmp: &std::path::Path) -> (HeadlessPaths, StoreRepository, PathBuf) {
     let home = tmp.join("home");
@@ -68,7 +65,6 @@ async fn rotated_refresh_token_is_never_rolled_back_when_slot_write_fails_with_e
         return;
     }
 
-    let _guard = FAULT_ENV_MUTEX.lock().await;
     let tmp = tempfile::tempdir().unwrap();
     let (paths, repo, proc_dir) = paths_and_repo(tmp.path());
     let backend = FileSessionBackend;
@@ -173,7 +169,6 @@ async fn index_failure_after_slot_commit_returns_exit_7_committed_index_pending_
         return;
     }
 
-    let _guard = FAULT_ENV_MUTEX.lock().await;
     let tmp = tempfile::tempdir().unwrap();
     let (paths, repo, proc_dir) = paths_and_repo(tmp.path());
     let backend = FileSessionBackend;
@@ -346,7 +341,6 @@ async fn failed_slot_readback_and_failed_rollback_records_recovery_incomplete_ex
         return;
     }
 
-    let _guard = FAULT_ENV_MUTEX.lock().await;
     let tmp = tempfile::tempdir().unwrap();
     let (paths, repo, proc_dir) = paths_and_repo(tmp.path());
     let backend = FileSessionBackend;
@@ -438,7 +432,6 @@ async fn failed_slot_readback_and_failed_rollback_records_recovery_incomplete_ex
 
 #[tokio::test]
 async fn subprocess_crash_after_slot_commit_is_detected_by_status_and_reconciled_on_write() {
-    let _guard = FAULT_ENV_MUTEX.lock().await;
     let env = IsolatedEnv::new();
     env.init_agy_slot_dir();
     let paths = env.paths();
@@ -519,7 +512,6 @@ async fn journal_reconcile_unwedges_recovery_incomplete_with_bare_imported_prev_
         return;
     }
 
-    let _guard = FAULT_ENV_MUTEX.lock().await;
     let tmp = tempfile::tempdir().unwrap();
     let (paths, repo, proc_dir) = paths_and_repo(tmp.path());
     let backend = FileSessionBackend;
@@ -624,7 +616,6 @@ async fn journal_reconcile_unwedges_recovery_incomplete_with_bare_imported_prev_
 
 #[tokio::test]
 async fn write_paths_reconcile_journal_and_switch_cleans_slot_tmp_files() {
-    let _guard = FAULT_ENV_MUTEX.lock().await;
     let env = IsolatedEnv::new();
     env.init_agy_slot_dir();
     let paths = env.paths();
@@ -864,7 +855,6 @@ async fn concurrent_non_slot_store_writes_succeed_during_held_l1_without_timeout
         );
         return;
     }
-    let _guard = FAULT_ENV_MUTEX.lock().await;
     let env = IsolatedEnv::new();
     env.init_agy_slot_dir();
     let paths = env.paths();
@@ -955,9 +945,7 @@ async fn concurrent_non_slot_store_writes_succeed_during_held_l1_without_timeout
 }
 
 #[tokio::test]
-async fn synthetic_v120_round3_r301_r302_corrupt_journal_clear_slot_replay_and_orphan_tmp_cleanup()
-{
-    let _guard = FAULT_ENV_MUTEX.lock().await;
+async fn corrupt_journal_clear_slot_replay_and_orphan_tmp_cleanup() {
     let env = IsolatedEnv::new();
     env.init_agy_slot_dir();
     let paths = env.paths();
@@ -1227,8 +1215,7 @@ async fn synthetic_v120_round3_r301_r302_corrupt_journal_clear_slot_replay_and_o
 }
 
 #[tokio::test]
-async fn synthetic_v120_round4_r402_clear_slot_replay_enforces_stage_and_parent_dir_fsync() {
-    let _guard = FAULT_ENV_MUTEX.lock().await;
+async fn clear_slot_replay_enforces_stage_and_parent_dir_fsync() {
     let env = IsolatedEnv::new();
     env.init_agy_slot_dir();
     let paths = env.paths();
@@ -1485,8 +1472,7 @@ async fn synthetic_v120_round4_r402_clear_slot_replay_enforces_stage_and_parent_
 }
 
 #[tokio::test]
-async fn p1_01_journal_reconcile_skips_id_mismatched_outgoing_account_without_overwriting_other_account(
-) {
+async fn journal_reconcile_skips_id_mismatched_outgoing_account() {
     let env = IsolatedEnv::new();
     env.init_agy_slot_dir();
     let paths = env.paths();
@@ -1602,268 +1588,148 @@ async fn p1_01_journal_reconcile_skips_id_mismatched_outgoing_account_without_ov
 }
 
 #[tokio::test]
-async fn g01_committed_index_pending_persistent_index_fsync_io_returns_exit_7_until_cleared() {
-    let env = IsolatedEnv::new();
-    env.init_agy_slot_dir();
-    let paths = env.paths();
-    let repo = env.repo();
-    let backend = FileSessionBackend;
-    let now = 1_800_000_000i64;
-
-    let mut acc1 = make_account(
-        "acc-0001",
-        "alice@example.com",
-        "1//RT_G01_A",
-        now + 7200,
-        now,
-    );
-    acc1.last_switched_in_at = Some(now - 600);
-    let acc2 = make_account(
-        "acc-0002",
-        "bob@example.com",
-        "1//RT_G01_B",
-        now + 7200,
-        now,
-    );
-    repo.with_write_lock(|tx| {
-        tx.upsert_account(acc1.clone(), true, now)?;
-        tx.upsert_account(acc2.clone(), false, now)?;
-        Ok(())
-    })
-    .unwrap();
-    backend
-        .write_slot(&paths, &serialize_session_payload(&acc1.token).unwrap())
-        .unwrap();
-
-    // 1. Switch under persistent `sync_parent_dir:index.json:io` commits slot then fails index fsync -> exit 7.
-    let sw_fail = env
-        .cli_cmd()
-        .env("AGY_SWITCH_CLI_FAULT_SPEC", "sync_parent_dir:index.json:io")
-        .args(["--backend", "file", "--json", "switch", "acc-0002"])
-        .output()
-        .unwrap();
-    assert_eq!(sw_fail.status.code(), Some(7));
-    let journal_bytes = fs::read(paths.switch_journal_file()).unwrap();
-    let slot_bytes = fs::read(&paths.active_slot_file).unwrap();
-    let journal_ts = read_journal_readonly(&paths).unwrap().unwrap().updated_at;
-    assert!(String::from_utf8_lossy(&slot_bytes).contains("1//RT_G01_B"));
-
-    // 2. Two consecutive write replays under the SAME persistent fault MUST BOTH exit 7
-    //    (`committed_index_pending`), preserving exact journal & slot bytes!
-    for attempt in 1..=2 {
-        let replay = env
-            .cli_cmd()
-            .env("AGY_SWITCH_CLI_FAULT_SPEC", "sync_parent_dir:index.json:io")
-            .args(["--backend", "file", "--json", "auth", "pending", "--purge"])
-            .output()
-            .unwrap();
-        assert_eq!(
-            replay.status.code(),
-            Some(7),
-            "G-01 replay attempt {attempt} under persistent index fsync fault must return exit 7; stderr={}",
-            String::from_utf8_lossy(&replay.stderr)
-        );
-        let err_j: serde_json::Value = serde_json::from_slice(&replay.stderr).unwrap();
-        assert_eq!(err_j["exit_code"], 7);
-        assert_eq!(err_j["error_code"], "committed_index_pending");
-        assert_eq!(
-            fs::read(paths.switch_journal_file()).unwrap(),
-            journal_bytes
-        );
-        assert_eq!(fs::read(&paths.active_slot_file).unwrap(), slot_bytes);
-    }
-
-    // Read-only `status --json` continues reporting exit 7 while fault persists.
-    let st = env
-        .cli_cmd()
-        .args(["--backend", "file", "--json", "status"])
-        .output()
-        .unwrap();
-    assert_eq!(st.status.code(), Some(7));
-
-    // 3. Clearing fault -> replay returns 0, commits `acc-0002`, preserves verified `journal_ts`, clears journal!
-    let ok_replay = env
-        .cli_cmd()
-        .args(["--backend", "file", "--json", "auth", "pending", "--purge"])
-        .output()
-        .unwrap();
-    assert_eq!(
-        ok_replay.status.code(),
-        Some(0),
-        "stderr={}",
-        String::from_utf8_lossy(&ok_replay.stderr)
-    );
-    assert!(!paths.switch_journal_file().exists());
-    let snap = repo.read_snapshot().unwrap();
-    assert_eq!(snap.index.selected_account_id.as_deref(), Some("acc-0002"));
-    assert_eq!(
-        repo.read_account_unchecked("acc-0001")
-            .unwrap()
-            .last_switched_out_at,
-        Some(journal_ts)
-    );
-    assert_eq!(
-        repo.read_account_unchecked("acc-0002")
-            .unwrap()
-            .last_switched_in_at,
-        Some(journal_ts)
-    );
-}
-
-#[tokio::test]
-async fn r3_01_committed_index_pending_journal_clear_parent_sync_failure_preserves_journal_and_exits_7(
-) {
-    let env = IsolatedEnv::new();
-    env.init_agy_slot_dir();
-    let paths = env.paths();
-    let repo = env.repo();
-    let backend = FileSessionBackend;
-    let now = 1_800_000_000i64;
-
-    let mut acc1 = make_account(
-        "acc-0001",
-        "alice@example.com",
-        "1//RT_R301_A",
-        now + 7200,
-        now,
-    );
-    acc1.last_switched_in_at = Some(now - 600);
-    let acc2 = make_account(
-        "acc-0002",
-        "bob@example.com",
-        "1//RT_R301_B",
-        now + 7200,
-        now,
-    );
-    repo.with_write_lock(|tx| {
-        tx.upsert_account(acc1.clone(), true, now)?;
-        tx.upsert_account(acc2.clone(), false, now)?;
-        Ok(())
-    })
-    .unwrap();
-    backend
-        .write_slot(&paths, &serialize_session_payload(&acc1.token).unwrap())
-        .unwrap();
-
-    // 1. Switch `acc-0001 -> acc-0002` fails at `before_index_commit` -> exit 7 (`CommittedIndexPending`).
-    let sw_fail = env
-        .cli_cmd()
-        .env(
-            "AGY_SWITCH_CLI_FAULT_SPEC",
+async fn persistent_index_or_journal_clear_sync_failure_preserves_journal_until_cleared() {
+    for (initial_fault, replay_fault, check_restore_excl) in [
+        (
+            "sync_parent_dir:index.json:io",
+            "sync_parent_dir:index.json:io",
+            false,
+        ),
+        (
             "before_index_commit:index.json:io",
-        )
-        .args(["--backend", "file", "--json", "switch", "acc-0002"])
-        .output()
+            "sync_parent_dir:switch_journal.json:io",
+            true,
+        ),
+    ] {
+        let env = IsolatedEnv::new();
+        env.init_agy_slot_dir();
+        let (paths, repo, backend, now) = (
+            env.paths(),
+            env.repo(),
+            FileSessionBackend,
+            1_800_000_000i64,
+        );
+        let mut acc1 = make_account("acc-0001", "alice@example.com", "1//RT_A", now + 7200, now);
+        acc1.last_switched_in_at = Some(now - 600);
+        let acc2 = make_account("acc-0002", "bob@example.com", "1//RT_B", now + 7200, now);
+        repo.with_write_lock(|tx| {
+            tx.upsert_account(acc1.clone(), true, now)?;
+            tx.upsert_account(acc2, false, now)?;
+            Ok(())
+        })
         .unwrap();
-    assert_eq!(sw_fail.status.code(), Some(7));
-    let journal_path = paths.switch_journal_file();
-    let orig_journal_bytes = fs::read(&journal_path).unwrap();
-    let slot_bytes = fs::read(&paths.active_slot_file).unwrap();
-    let journal_ts = read_journal_readonly(&paths).unwrap().unwrap().updated_at;
-    assert!(String::from_utf8_lossy(&slot_bytes).contains("1//RT_R301_B"));
+        backend
+            .write_slot(&paths, &serialize_session_payload(&acc1.token).unwrap())
+            .unwrap();
 
-    // 2. Persistent `sync_parent_dir:switch_journal.json:io` during replay:
-    //    `clear_journal` unlinks in dcache then fails parent-dir fsync -> MUST restore the
-    //    `0600` journal file without overwriting any concurrent file, keep returning exit 7
-    //    across repeated retries, AND keep `status --json` returning exit 7!
-    for attempt in 1..=2 {
-        let replay = env
+        let sw = env
             .cli_cmd()
-            .env(
-                "AGY_SWITCH_CLI_FAULT_SPEC",
-                "sync_parent_dir:switch_journal.json:io",
-            )
+            .env("AGY_SWITCH_CLI_FAULT_SPEC", initial_fault)
+            .args(["--backend", "file", "--json", "switch", "acc-0002"])
+            .output()
+            .unwrap();
+        assert_eq!(sw.status.code(), Some(7), "initial_fault={initial_fault}");
+        let jpath = paths.switch_journal_file();
+        let jbytes = fs::read(&jpath).unwrap();
+        let sbytes = fs::read(&paths.active_slot_file).unwrap();
+        let jts = read_journal_readonly(&paths).unwrap().unwrap().updated_at;
+        assert!(String::from_utf8_lossy(&sbytes).contains("1//RT_B"));
+
+        for attempt in 1..=2 {
+            let rep = env
+                .cli_cmd()
+                .env("AGY_SWITCH_CLI_FAULT_SPEC", replay_fault)
+                .args(["--backend", "file", "--json", "auth", "pending", "--purge"])
+                .output()
+                .unwrap();
+            assert_eq!(
+                rep.status.code(),
+                Some(7),
+                "replay_fault={replay_fault} attempt={attempt}"
+            );
+            let ej: serde_json::Value = serde_json::from_slice(&rep.stderr).unwrap();
+            assert_eq!(
+                (&ej["exit_code"], &ej["error_code"]),
+                (&json!(7), &json!("committed_index_pending"))
+            );
+            assert_eq!(
+                fs::metadata(&jpath).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(fs::read(&jpath).unwrap(), jbytes);
+            assert_eq!(fs::read(&paths.active_slot_file).unwrap(), sbytes);
+            assert_eq!(
+                env.cli_cmd()
+                    .env("AGY_SWITCH_CLI_FAULT_SPEC", replay_fault)
+                    .args(["--backend", "file", "--json", "status"])
+                    .output()
+                    .unwrap()
+                    .status
+                    .code(),
+                Some(7)
+            );
+        }
+
+        if check_restore_excl {
+            assert!(
+                agy_switch_cli::store::fs_atomic::restore_regular_file_if_absent_under(
+                    &paths.data_dir,
+                    &jpath,
+                    b"{\"must_not_overwrite\":true}",
+                    "switch journal",
+                )
+                .unwrap()
+            );
+            assert_eq!(fs::read(&jpath).unwrap(), jbytes);
+        }
+
+        let ok = env
+            .cli_cmd()
             .args(["--backend", "file", "--json", "auth", "pending", "--purge"])
             .output()
             .unwrap();
         assert_eq!(
-            replay.status.code(),
-            Some(7),
-            "R3-01 replay attempt {attempt} must exit 7; stderr={}",
-            String::from_utf8_lossy(&replay.stderr)
+            ok.status.code(),
+            Some(0),
+            "stderr={}",
+            String::from_utf8_lossy(&ok.stderr)
         );
-        let err_j: serde_json::Value = serde_json::from_slice(&replay.stderr).unwrap();
-        assert_eq!(err_j["exit_code"], 7);
-        assert_eq!(err_j["error_code"], "committed_index_pending");
-        assert!(
-            journal_path.exists(),
-            "R3-01 attempt {attempt}: switch_journal.json must still exist for retry"
+        assert!(!jpath.exists());
+        assert_eq!(
+            env.cli_cmd()
+                .args(["--backend", "file", "--json", "status"])
+                .output()
+                .unwrap()
+                .status
+                .code(),
+            Some(0)
         );
         assert_eq!(
-            fs::metadata(&journal_path).unwrap().permissions().mode() & 0o777,
-            0o600
+            repo.read_snapshot()
+                .unwrap()
+                .index
+                .selected_account_id
+                .as_deref(),
+            Some("acc-0002")
         );
-        assert_eq!(fs::read(&journal_path).unwrap(), orig_journal_bytes);
-        assert_eq!(fs::read(&paths.active_slot_file).unwrap(), slot_bytes);
-
-        let st = env
-            .cli_cmd()
-            .env(
-                "AGY_SWITCH_CLI_FAULT_SPEC",
-                "sync_parent_dir:switch_journal.json:io",
-            )
-            .args(["--backend", "file", "--json", "status"])
-            .output()
-            .unwrap();
         assert_eq!(
-            st.status.code(),
-            Some(7),
-            "R3-01 attempt {attempt}: status --json must still exit 7 while journal-clear durability is unconfirmed"
+            repo.read_account_unchecked("acc-0001")
+                .unwrap()
+                .last_switched_out_at,
+            Some(jts)
+        );
+        assert_eq!(
+            repo.read_account_unchecked("acc-0002")
+                .unwrap()
+                .last_switched_in_at,
+            Some(jts)
         );
     }
-
-    // Also verify `restore_regular_file_if_absent_under` (`O_EXCL`) NEVER overwrites an existing file!
-    assert!(
-        agy_switch_cli::store::fs_atomic::restore_regular_file_if_absent_under(
-            &paths.data_dir,
-            &journal_path,
-            b"{\"must_not_overwrite\":true}",
-            "switch journal",
-        )
-        .unwrap()
-    );
-    assert_eq!(fs::read(&journal_path).unwrap(), orig_journal_bytes);
-
-    // 3. Clearing the fault -> next write replay returns 0, durably clears journal, preserves `journal_ts`!
-    let ok_replay = env
-        .cli_cmd()
-        .args(["--backend", "file", "--json", "auth", "pending", "--purge"])
-        .output()
-        .unwrap();
-    assert_eq!(
-        ok_replay.status.code(),
-        Some(0),
-        "stderr={}",
-        String::from_utf8_lossy(&ok_replay.stderr)
-    );
-    assert!(!journal_path.exists());
-    let st_clean = env
-        .cli_cmd()
-        .args(["--backend", "file", "--json", "status"])
-        .output()
-        .unwrap();
-    assert_eq!(st_clean.status.code(), Some(0));
-    let snap = repo.read_snapshot().unwrap();
-    assert_eq!(snap.index.selected_account_id.as_deref(), Some("acc-0002"));
-    assert_eq!(
-        repo.read_account_unchecked("acc-0001")
-            .unwrap()
-            .last_switched_out_at,
-        Some(journal_ts)
-    );
-    assert_eq!(
-        repo.read_account_unchecked("acc-0002")
-            .unwrap()
-            .last_switched_in_at,
-        Some(journal_ts)
-    );
 }
 
 #[tokio::test]
-async fn synthetic_v123_r401_rejects_file_prev_uniform_false_and_allows_omitted_default_recovery() {
+async fn journal_rejects_file_prev_uniform_false_and_allows_omitted_default() {
     use agy_switch_cli::session::payload::bytes_sha256_hex;
-
-    let _guard = FAULT_ENV_MUTEX.lock().await;
 
     let setup_fixture = |omit_prev_uniform: bool| {
         let env = IsolatedEnv::new();
@@ -2048,28 +1914,19 @@ async fn synthetic_v123_r401_rejects_file_prev_uniform_false_and_allows_omitted_
 }
 
 #[test]
-fn synthetic_v131_r3_r2a_persistent_slot_parent_sync_failure_blocks_replay_until_cleared() {
+fn persistent_slot_parent_sync_failure_blocks_replay_until_cleared() {
+    use agy_switch_cli::paths::SlotKind;
+    use agy_switch_cli::session::payload::serialize_session_payload_for_slot;
     for (slot_arg, slot_leaf, slot_kind) in [
-        (
-            "cli",
-            "antigravity-oauth-token",
-            agy_switch_cli::paths::SlotKind::Cli,
-        ),
-        (
-            "app",
-            "jetski-standalone-oauth-token",
-            agy_switch_cli::paths::SlotKind::App,
-        ),
+        ("cli", "antigravity-oauth-token", SlotKind::Cli),
+        ("app", "jetski-standalone-oauth-token", SlotKind::App),
     ] {
         let env = IsolatedEnv::new();
         let now = jiff::Timestamp::now().as_second();
         let cli_paths = env.paths();
-        let app_paths = cli_paths
-            .clone()
-            .with_slot_kind(agy_switch_cli::paths::SlotKind::App);
+        let app_paths = cli_paths.clone().with_slot_kind(SlotKind::App);
         fs::create_dir_all(&cli_paths.active_slot_dir).unwrap();
         fs::create_dir_all(&app_paths.active_slot_dir).unwrap();
-
         let repo = env.repo();
         let acc_a = common::make_rich_sample_account("acc-0001", "alice@example.com", now);
         let acc_b = common::make_rich_sample_account("acc-0002", "bob@example.com", now);
@@ -2077,145 +1934,60 @@ fn synthetic_v131_r3_r2a_persistent_slot_parent_sync_failure_blocks_replay_until
         acc_c.disabled = true;
         repo.with_write_lock(|tx| {
             tx.upsert_account(acc_a.clone(), true, now)?;
-            tx.upsert_account(acc_b.clone(), false, now)?;
-            tx.upsert_account(acc_c.clone(), false, now)?;
+            tx.upsert_account(acc_b, false, now)?;
+            tx.upsert_account(acc_c, false, now)?;
             Ok(())
         })
         .unwrap();
-
-        let cli_payload = agy_switch_cli::session::payload::serialize_session_payload_for_slot(
-            &acc_a,
-            agy_switch_cli::paths::SlotKind::Cli,
-            now,
-        )
-        .unwrap();
-        let app_payload = agy_switch_cli::session::payload::serialize_session_payload_for_slot(
-            &acc_a,
-            agy_switch_cli::paths::SlotKind::App,
-            now,
-        )
-        .unwrap();
-        fs::write(&cli_paths.active_slot_file, &cli_payload).unwrap();
-        fs::write(&app_paths.active_slot_file, &app_payload).unwrap();
-
-        let (other_slot_path, other_slot_before) = match slot_kind {
-            agy_switch_cli::paths::SlotKind::Cli => {
-                (&app_paths.active_slot_file, app_payload.as_bytes())
+        let cli_p = serialize_session_payload_for_slot(&acc_a, SlotKind::Cli, now).unwrap();
+        let app_p = serialize_session_payload_for_slot(&acc_a, SlotKind::App, now).unwrap();
+        fs::write(&cli_paths.active_slot_file, &cli_p).unwrap();
+        fs::write(&app_paths.active_slot_file, &app_p).unwrap();
+        let (other_path, other_before) = match slot_kind {
+            SlotKind::Cli => (&app_paths.active_slot_file, app_p.as_bytes()),
+            SlotKind::App => (&cli_paths.active_slot_file, cli_p.as_bytes()),
+        };
+        let fault = format!("sync_parent_dir:{slot_leaf}:io");
+        let run = |extra_fault: Option<&str>, args: &[&str]| {
+            let mut c = env.cli_cmd();
+            if let Some(f) = extra_fault {
+                c.env("AGY_SWITCH_CLI_FAULT_SPEC", f);
             }
-            agy_switch_cli::paths::SlotKind::App => {
-                (&cli_paths.active_slot_file, cli_payload.as_bytes())
-            }
+            c.args(["--slot", slot_arg, "--backend", "file", "--json"])
+                .args(args)
+                .output()
+                .unwrap()
         };
 
-        let fault_spec = format!("sync_parent_dir:{slot_leaf}:io");
-
-        // 1. Switch under `sync_parent_dir:<slot_leaf>:io` -> exit 7 (`recovery_incomplete`), journal preserved.
-        let sw = env
-            .cli_cmd()
-            .env("AGY_SWITCH_CLI_FAULT_SPEC", &fault_spec)
-            .args([
-                "--slot",
-                slot_arg,
-                "--backend",
-                "file",
-                "--json",
-                "switch",
-                "bob@example.com",
-            ])
-            .output()
-            .unwrap();
         assert_eq!(
-            sw.status.code(),
-            Some(7),
-            "slot={slot_arg}: switch with persistent parent sync fault must exit 7; stderr={}",
-            String::from_utf8_lossy(&sw.stderr)
+            run(Some(&fault), &["switch", "bob@example.com"])
+                .status
+                .code(),
+            Some(7)
         );
-        let journal_path = cli_paths.switch_journal_file();
-        assert!(journal_path.exists());
-        let journal_before = fs::read(&journal_path).unwrap();
+        let jpath = cli_paths.switch_journal_file();
+        let jbefore = fs::read(&jpath).unwrap();
+        assert_eq!(run(None, &["status"]).status.code(), Some(7));
 
-        // 2. Read-only `status` reports exit 7 and leaves journal untouched.
-        let st1 = env
-            .cli_cmd()
-            .args(["--slot", slot_arg, "--backend", "file", "--json", "status"])
-            .output()
-            .unwrap();
-        assert_eq!(st1.status.code(), Some(7));
-        assert_eq!(fs::read(&journal_path).unwrap(), journal_before);
-
-        // 3. R2-A: Replay `accounts enable charlie@example.com` while the SAME parent-dir sync fault
-        //    is STILL active MUST exit 7 (`recovery_incomplete`), preserve journal byte-for-byte,
-        //    and MUST NOT enable Charlie!
-        let replay_fail = env
-            .cli_cmd()
-            .env("AGY_SWITCH_CLI_FAULT_SPEC", &fault_spec)
-            .args([
-                "--slot",
-                slot_arg,
-                "--backend",
-                "file",
-                "--json",
-                "accounts",
-                "enable",
-                "charlie@example.com",
-            ])
-            .output()
-            .unwrap();
+        let rep_fail = run(Some(&fault), &["accounts", "enable", "charlie@example.com"]);
+        assert_eq!(rep_fail.status.code(), Some(7));
         assert_eq!(
-            replay_fail.status.code(),
-            Some(7),
-            "R2-A slot={slot_arg}: replay with persistent slot sync_parent_dir fault MUST exit 7; stdout={} stderr={}",
-            String::from_utf8_lossy(&replay_fail.stdout),
-            String::from_utf8_lossy(&replay_fail.stderr)
+            serde_json::from_slice::<serde_json::Value>(&rep_fail.stderr).unwrap()["error_code"],
+            "recovery_incomplete"
         );
-        let replay_err_j: serde_json::Value = serde_json::from_slice(&replay_fail.stderr).unwrap();
-        assert_eq!(replay_err_j["error_code"], "recovery_incomplete");
-        assert!(journal_path.exists());
-        assert_eq!(fs::read(&journal_path).unwrap(), journal_before);
-        assert!(
-            repo.read_account_unchecked("acc-0003").unwrap().disabled,
-            "R2-A slot={slot_arg}: Charlie MUST remain disabled while slot durability is unconfirmed"
-        );
-        assert_eq!(fs::read(other_slot_path).unwrap(), other_slot_before);
+        assert_eq!(fs::read(&jpath).unwrap(), jbefore);
+        assert!(repo.read_account_unchecked("acc-0003").unwrap().disabled);
+        assert_eq!(fs::read(other_path).unwrap(), other_before);
 
-        let st2 = env
-            .cli_cmd()
-            .args(["--slot", slot_arg, "--backend", "file", "--json", "status"])
-            .output()
-            .unwrap();
-        assert_eq!(st2.status.code(), Some(7));
-
-        // 4. Positive control: clearing the fault -> `accounts enable charlie@example.com` exits 0,
-        //    durably confirms slot + parent dir, clears journal, enables Charlie, and leaves other slot intact.
-        let replay_ok = env
-            .cli_cmd()
-            .args([
-                "--slot",
-                slot_arg,
-                "--backend",
-                "file",
-                "--json",
-                "accounts",
-                "enable",
-                "charlie@example.com",
-            ])
-            .output()
-            .unwrap();
         assert_eq!(
-            replay_ok.status.code(),
-            Some(0),
-            "R2-A slot={slot_arg}: replay after clearing fault must exit 0; stderr={}",
-            String::from_utf8_lossy(&replay_ok.stderr)
+            run(None, &["accounts", "enable", "charlie@example.com"])
+                .status
+                .code(),
+            Some(0)
         );
-        assert!(!journal_path.exists());
+        assert!(!jpath.exists());
         assert!(!repo.read_account_unchecked("acc-0003").unwrap().disabled);
-        assert_eq!(fs::read(other_slot_path).unwrap(), other_slot_before);
-
-        let st3 = env
-            .cli_cmd()
-            .args(["--slot", slot_arg, "--backend", "file", "--json", "status"])
-            .output()
-            .unwrap();
-        assert_eq!(st3.status.code(), Some(0));
+        assert_eq!(fs::read(other_path).unwrap(), other_before);
+        assert_eq!(run(None, &["status"]).status.code(), Some(0));
     }
 }

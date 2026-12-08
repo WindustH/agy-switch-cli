@@ -41,11 +41,22 @@ fn new_repo(tmp: &std::path::Path) -> StoreRepository {
     StoreRepository::new(paths)
 }
 
-static OAUTH_ENV_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+fn run_fault_subtest(test_name: &str, flag_env: &str, fault_spec: &str, tmp: &std::path::Path) {
+    run_isolated_subtest(
+        test_name,
+        flag_env,
+        &[
+            ("TMPDIR", tmp.as_os_str()),
+            (
+                "AGY_SWITCH_CLI_FAULT_SPEC",
+                std::ffi::OsStr::new(fault_spec),
+            ),
+        ],
+    );
+}
 
 #[tokio::test]
 async fn loopback_oauth_ignores_stray_requests_verifies_pkce_s256_and_records_true_scopes() {
-    let _env_guard = OAUTH_ENV_MUTEX.lock().await;
     let reg = OAuthClientRegistry::parse_from_raw(
         Some("custom_cli|cid-123|csec-456|Custom CLI"),
         Some("custom_cli"),
@@ -146,7 +157,6 @@ async fn loopback_oauth_ignores_stray_requests_verifies_pkce_s256_and_records_tr
 
 #[tokio::test]
 async fn concurrent_same_account_refresh_serializes_cleanly_under_strict_token_rotation() {
-    let _env_guard = OAUTH_ENV_MUTEX.lock().await;
     let tmp = tempfile::tempdir().unwrap();
     let repo = new_repo(tmp.path());
     let now = 1_800_000_000i64;
@@ -244,7 +254,6 @@ async fn concurrent_same_account_refresh_serializes_cleanly_under_strict_token_r
 
 #[tokio::test]
 async fn client_binding_invalid_grant_single_shot_and_429_5xx_backoff_behave_per_rfc6749() {
-    let _env_guard = OAUTH_ENV_MUTEX.lock().await;
     let tmp = tempfile::tempdir().unwrap();
     let repo = new_repo(tmp.path());
     let now = 1_800_000_000i64;
@@ -386,7 +395,6 @@ async fn client_binding_invalid_grant_single_shot_and_429_5xx_backoff_behave_per
 
 #[tokio::test]
 async fn rotated_refresh_token_is_persisted_immediately_before_slow_or_cancelled_userinfo() {
-    let _env_guard = OAUTH_ENV_MUTEX.lock().await;
     let tmp = tempfile::tempdir().unwrap();
     let repo = new_repo(tmp.path());
     let now = 1_800_000_000i64;
@@ -464,7 +472,6 @@ async fn rotated_refresh_token_is_persisted_immediately_before_slow_or_cancelled
 
 #[tokio::test]
 async fn validation_required_403_marks_blocked_hides_url_clears_on_200_and_merges_legacy_email() {
-    let _env_guard = OAUTH_ENV_MUTEX.lock().await;
     let tmp = tempfile::tempdir().unwrap();
     let repo = new_repo(tmp.path());
     let now = 1_800_000_000i64;
@@ -627,7 +634,6 @@ async fn scope_reauth_required_is_set_on_missing_known_scopes_and_upstream_insuf
         );
         return;
     }
-    let _env_guard = OAUTH_ENV_MUTEX.lock().await;
     let tmp = tempfile::tempdir().unwrap();
     let repo = new_repo(tmp.path());
     let now = 1_800_000_000i64;
@@ -921,7 +927,6 @@ async fn socks5h_remote_dns_config_file_proxy_no_proxy_and_loopback_bypass_work_
         return;
     }
 
-    let _env_guard = OAUTH_ENV_MUTEX.lock().await;
     let tmp = tempfile::tempdir().unwrap();
     let repo = new_repo(tmp.path());
     std::fs::create_dir_all(&repo.paths().data_dir).unwrap();
@@ -1338,7 +1343,6 @@ async fn synthetic_accounts_add_from_local_reads_agy_slot_and_rejects_symlinks()
     use base64::engine::general_purpose::STANDARD;
     use std::os::unix::fs::PermissionsExt;
 
-    let _env_guard = OAUTH_ENV_MUTEX.lock().await;
     let tmp = tempfile::tempdir().unwrap();
     let repo = new_repo(tmp.path());
     let paths = repo.paths().clone();
@@ -1417,8 +1421,7 @@ async fn synthetic_accounts_add_from_local_reads_agy_slot_and_rejects_symlinks()
 }
 
 #[tokio::test]
-async fn synthetic_v120_preflight_blocks_token_exchange_on_unwritable_store_and_warns_bad_env_proxy(
-) {
+async fn preflight_blocks_token_exchange_on_unwritable_store_and_warns_bad_env_proxy() {
     use agy_switch_cli::oauth::refresh::bootstrap_and_persist_refresh_token;
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
@@ -1427,7 +1430,6 @@ async fn synthetic_v120_preflight_blocks_token_exchange_on_unwritable_store_and_
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    let _env_guard = OAUTH_ENV_MUTEX.lock().await;
     let registry = OAuthClientRegistry::parse_from_raw(None, None);
 
     // Child subprocess mode for P1-09 (b) (`before_write:pend-:enospc`):
@@ -1530,24 +1532,11 @@ async fn synthetic_v120_preflight_blocks_token_exchange_on_unwritable_store_and_
 
     // 2. P1-09 (b): Post-exchange fault (`before_write:pend-:enospc`) after `/token` rotated the token
     //    MUST return exit code 7 (`issued_token_unpersisted`) with `refresh_token_rotated: true` and ZERO secret echo!
-    let child_subtest = Command::new(std::env::current_exe().unwrap())
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("TMPDIR", tmp.path())
-        .env("AGY_SUBTEST_POST_EXCHANGE_FAULT", "1")
-        .env("AGY_SWITCH_CLI_FAULT_SPEC", "before_write:pend-:enospc")
-        .args([
-            "--exact",
-            "synthetic_v120_preflight_blocks_token_exchange_on_unwritable_store_and_warns_bad_env_proxy",
-            "--nocapture",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        child_subtest.status.success(),
-        "Post-exchange fault subtest failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&child_subtest.stdout),
-        String::from_utf8_lossy(&child_subtest.stderr)
+    run_fault_subtest(
+        "preflight_blocks_token_exchange_on_unwritable_store_and_warns_bad_env_proxy",
+        "AGY_SUBTEST_POST_EXCHANGE_FAULT",
+        "before_write:pend-:enospc",
+        tmp.path(),
     );
 
     // 3. P2-02: Malformed ambient `HTTPS_PROXY` emits variable-name-only stderr warning in human mode,
@@ -1588,40 +1577,39 @@ async fn synthetic_v120_preflight_blocks_token_exchange_on_unwritable_store_and_
         .with_write_lock(|tx| tx.upsert_account(seed_acc, true, 1_800_000_000))
         .unwrap();
 
-    // Use `ALL_PROXY` = unreachable `http://127.0.0.1:9` so no external traffic ever leaves localhost,
-    // plus malformed `HTTPS_PROXY="badscheme://PROXY_SECRET_CRED_555@bad"` to trigger fallback warning!
-    let mut human_child = Command::new(env!("CARGO_BIN_EXE_agy-switch-cli"))
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("HOME", &home3)
-        .env("XDG_CACHE_HOME", &cache3)
-        .env("XDG_RUNTIME_DIR", &run3)
-        .env(
-            "DBUS_SESSION_BUS_ADDRESS",
-            format!("unix:path={}/no-bus", run3.display()),
-        )
-        .env(
-            "HTTPS_PROXY",
-            "badscheme://PROXY_SECRET_CRED_555@example.invalid:8080",
-        )
-        .env("ALL_PROXY", "http://127.0.0.1:9")
-        .args([
-            "--data-dir",
-            data3.to_str().unwrap(),
-            "accounts",
-            "add",
-            "--from-stdin",
-        ])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    std::io::Write::write_all(
-        human_child.stdin.as_mut().unwrap(),
-        b"1//SYNTHETIC_RT_PROXY_WARN\n",
-    )
-    .unwrap();
+    // Use `ALL_PROXY` = unreachable `http://127.0.0.1:9` plus malformed `HTTPS_PROXY` to trigger
+    // fallback warning; spawn human and `--json` checks concurrently to avoid serializing backoff.
+    let spawn_proxy_warn = |extra: &[&str]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_agy-switch-cli"))
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &home3)
+            .env("XDG_CACHE_HOME", &cache3)
+            .env("XDG_RUNTIME_DIR", &run3)
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                format!("unix:path={}/no-bus", run3.display()),
+            )
+            .env(
+                "HTTPS_PROXY",
+                "badscheme://PROXY_SECRET_CRED_555@example.invalid:8080",
+            )
+            .env("ALL_PROXY", "http://127.0.0.1:9")
+            .args(["--data-dir", data3.to_str().unwrap()])
+            .args(extra)
+            .args(["accounts", "add", "--from-stdin"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        std::io::Write::write_all(&mut stdin, b"1//SYNTHETIC_RT_PROXY_WARN\n").unwrap();
+        drop(stdin);
+        child
+    };
+    let human_child = spawn_proxy_warn(&[]);
+    let json_child = spawn_proxy_warn(&["--json"]);
     let human_out = human_child.wait_with_output().unwrap();
     let human_stderr = String::from_utf8_lossy(&human_out.stderr);
     assert!(
@@ -1629,57 +1617,21 @@ async fn synthetic_v120_preflight_blocks_token_exchange_on_unwritable_store_and_
             .contains("warning: Ignored unsupported or malformed proxy URL in `HTTPS_PROXY`"),
         "Expected variable-name-only proxy warning in human stderr, got: {human_stderr}"
     );
-    assert!(
-        !human_stderr.contains("PROXY_SECRET_CRED_555"),
-        "Leaked proxy secret in human stderr: {human_stderr}"
-    );
+    assert!(!human_stderr.contains("PROXY_SECRET_CRED_555"));
 
-    let mut json_child = Command::new(env!("CARGO_BIN_EXE_agy-switch-cli"))
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("HOME", &home3)
-        .env("XDG_CACHE_HOME", &cache3)
-        .env("XDG_RUNTIME_DIR", &run3)
-        .env(
-            "DBUS_SESSION_BUS_ADDRESS",
-            format!("unix:path={}/no-bus", run3.display()),
-        )
-        .env(
-            "HTTPS_PROXY",
-            "badscheme://PROXY_SECRET_CRED_555@example.invalid:8080",
-        )
-        .env("ALL_PROXY", "http://127.0.0.1:9")
-        .args([
-            "--data-dir",
-            data3.to_str().unwrap(),
-            "--json",
-            "accounts",
-            "add",
-            "--from-stdin",
-        ])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    std::io::Write::write_all(
-        json_child.stdin.as_mut().unwrap(),
-        b"1//SYNTHETIC_RT_PROXY_WARN\n",
-    )
-    .unwrap();
     let json_out = json_child.wait_with_output().unwrap();
     let json_stderr = String::from_utf8_lossy(&json_out.stderr);
     assert_eq!(
         json_stderr.trim().lines().count(),
         1,
-        "`--json` stderr must remain a single structured JSON envelope without mixed warning lines: {json_stderr}"
+        "`--json` stderr must remain a single structured JSON envelope: {json_stderr}"
     );
     let _: serde_json::Value = serde_json::from_str(json_stderr.trim()).unwrap();
     assert!(!json_stderr.contains("PROXY_SECRET_CRED_555"));
 }
 
 #[tokio::test]
-async fn synthetic_v120_signoff_round2_renewal_preflight_lineage_and_unpersisted_exit_7() {
+async fn renewal_preflight_lineage_and_unpersisted_exit_7() {
     use agy_switch_cli::domain::account::{
         PendingAuthFlow, PendingAuthRecord, STORE_SCHEMA_VERSION,
     };
@@ -1694,8 +1646,6 @@ async fn synthetic_v120_signoff_round2_renewal_preflight_lineage_and_unpersisted
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
-
-    let _env_guard = OAUTH_ENV_MUTEX.lock().await;
 
     // Child subprocess helper 1: normal renewal hits post-`/token` `ENOSPC` -> MUST return exit 7 (`issued_token_unpersisted`)!
     if std::env::var_os("AGY_SUBTEST_RENEWAL_POST_ENOSPC").is_some() {
@@ -2017,27 +1967,11 @@ async fn synthetic_v120_signoff_round2_renewal_preflight_lineage_and_unpersisted
     );
 
     // 3. Run child subprocess helper 1 (`before_fsync:acc-target-enospc:enospc` after `/token` rotation -> exit 7)!
-    let sub1 = Command::new(std::env::current_exe().unwrap())
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("TMPDIR", tmp1.path())
-        .env("AGY_SUBTEST_RENEWAL_POST_ENOSPC", "1")
-        .env(
-            "AGY_SWITCH_CLI_FAULT_SPEC",
-            "before_fsync:target-enospc:enospc",
-        )
-        .args([
-            "--exact",
-            "synthetic_v120_signoff_round2_renewal_preflight_lineage_and_unpersisted_exit_7",
-            "--nocapture",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        sub1.status.success(),
-        "Renewal post-ENOSPC subtest failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&sub1.stdout),
-        String::from_utf8_lossy(&sub1.stderr)
+    run_fault_subtest(
+        "renewal_preflight_lineage_and_unpersisted_exit_7",
+        "AGY_SUBTEST_RENEWAL_POST_ENOSPC",
+        "before_fsync:target-enospc:enospc",
+        tmp1.path(),
     );
 
     // 4. Post-issuance `L3` `lock_busy` timeout (when NO durable backup exists!) MUST return exit 7 (`issued_token_unpersisted`), NOT exit 5!
@@ -2084,7 +2018,7 @@ async fn synthetic_v120_signoff_round2_renewal_preflight_lineage_and_unpersisted
             .env("AGY_SUBTEST_HOLD_L3_STOP", &stop_c)
             .args([
                 "--exact",
-                "synthetic_v120_signoff_round2_renewal_preflight_lineage_and_unpersisted_exit_7",
+                "renewal_preflight_lineage_and_unpersisted_exit_7",
                 "--nocapture",
             ])
             .spawn()
@@ -2152,8 +2086,7 @@ async fn synthetic_v120_signoff_round2_renewal_preflight_lineage_and_unpersisted
 }
 
 #[tokio::test]
-async fn synthetic_v120_round3_r304_pending_resume_short_circuits_on_exit_7_and_preflight_fsync_probe(
-) {
+async fn pending_resume_short_circuits_on_exit_7_and_preflight_fsync_probe() {
     use agy_switch_cli::domain::account::{
         PendingAuthFlow, PendingAuthRecord, STORE_SCHEMA_VERSION,
     };
@@ -2162,7 +2095,6 @@ async fn synthetic_v120_round3_r304_pending_resume_short_circuits_on_exit_7_and_
         bootstrap_and_persist_refresh_token, resume_pending_auth_records,
     };
     use std::os::unix::fs::PermissionsExt;
-    use std::process::Command;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
@@ -2292,59 +2224,24 @@ async fn synthetic_v120_round3_r304_pending_resume_short_circuits_on_exit_7_and_
     }
 
     let tmp = tempfile::tempdir().unwrap();
-    let out1 = Command::new(std::env::current_exe().unwrap())
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("TMPDIR", tmp.path())
-        .env("AGY_SUBTEST_R304_PREFLIGHT_FSYNC", "1")
-        .env(
-            "AGY_SWITCH_CLI_FAULT_SPEC",
-            "sync_parent_dir:.write-probe:io",
-        )
-        .args([
-            "--exact",
-            "synthetic_v120_round3_r304_pending_resume_short_circuits_on_exit_7_and_preflight_fsync_probe",
-            "--nocapture",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        out1.status.success(),
-        "Preflight fsync probe subtest failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&out1.stdout),
-        String::from_utf8_lossy(&out1.stderr)
+    run_fault_subtest(
+        "pending_resume_short_circuits_on_exit_7_and_preflight_fsync_probe",
+        "AGY_SUBTEST_R304_PREFLIGHT_FSYNC",
+        "sync_parent_dir:.write-probe:io",
+        tmp.path(),
     );
-
-    let out2 = Command::new(std::env::current_exe().unwrap())
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("TMPDIR", tmp.path())
-        .env("AGY_SUBTEST_R304_PENDING_SHORT_CIRCUIT", "1")
-        .env(
-            "AGY_SWITCH_CLI_FAULT_SPEC",
-            "before_fsync:pend-01-enospc:enospc",
-        )
-        .args([
-            "--exact",
-            "synthetic_v120_round3_r304_pending_resume_short_circuits_on_exit_7_and_preflight_fsync_probe",
-            "--nocapture",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        out2.status.success(),
-        "Pending resume short-circuit subtest failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&out2.stdout),
-        String::from_utf8_lossy(&out2.stderr)
+    run_fault_subtest(
+        "pending_resume_short_circuits_on_exit_7_and_preflight_fsync_probe",
+        "AGY_SUBTEST_R304_PENDING_SHORT_CIRCUIT",
+        "before_fsync:pend-01-enospc:enospc",
+        tmp.path(),
     );
 }
 
 #[tokio::test]
-async fn synthetic_v120_a02a_reauthorize_preflight_blocks_unwritable_dirs_and_preserves_staging_exit_7(
-) {
+async fn reauthorize_preflight_blocks_unwritable_dirs_and_preserves_staging_exit_7() {
     use agy_switch_cli::oauth::flow::PreparedAuthSession;
     use std::os::unix::fs::PermissionsExt;
-    use std::process::Command;
 
     let seed_acc = |repo: &StoreRepository,
                     now: i64|
@@ -2511,24 +2408,11 @@ async fn synthetic_v120_a02a_reauthorize_preflight_blocks_unwritable_dirs_and_pr
         "sync_parent_dir:pending_lineage/.write-probe:io",
         "sync_parent_dir:token_lineage/.write-probe:io",
     ] {
-        let out = Command::new(std::env::current_exe().unwrap())
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("TMPDIR", tmp.path())
-            .env("AGY_SUBTEST_A02A_DIR_PROBE", "1")
-            .env("AGY_SWITCH_CLI_FAULT_SPEC", fault)
-            .args([
-                "--exact",
-                "synthetic_v120_a02a_reauthorize_preflight_blocks_unwritable_dirs_and_preserves_staging_exit_7",
-                "--nocapture",
-            ])
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "Subtest for {fault} failed: stdout={} stderr={}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
+        run_fault_subtest(
+            "reauthorize_preflight_blocks_unwritable_dirs_and_preserves_staging_exit_7",
+            "AGY_SUBTEST_A02A_DIR_PROBE",
+            fault,
+            tmp.path(),
         );
     }
 
@@ -2600,23 +2484,10 @@ async fn synthetic_v120_a02a_reauthorize_preflight_blocks_unwritable_dirs_and_pr
     }
 
     // 5. Subprocess testing post-exchange staging failure returns exit 7 (`issued_token_unpersisted`).
-    let out_enospc = Command::new(std::env::current_exe().unwrap())
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("TMPDIR", tmp.path())
-        .env("AGY_SUBTEST_A02A_STAGE_ENOSP", "1")
-        .env("AGY_SWITCH_CLI_FAULT_SPEC", "before_fsync:pend-:enospc")
-        .args([
-            "--exact",
-            "synthetic_v120_a02a_reauthorize_preflight_blocks_unwritable_dirs_and_preserves_staging_exit_7",
-            "--nocapture",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        out_enospc.status.success(),
-        "Post-exchange staging exit-7 subtest failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&out_enospc.stdout),
-        String::from_utf8_lossy(&out_enospc.stderr)
+    run_fault_subtest(
+        "reauthorize_preflight_blocks_unwritable_dirs_and_preserves_staging_exit_7",
+        "AGY_SUBTEST_A02A_STAGE_ENOSP",
+        "before_fsync:pend-:enospc",
+        tmp.path(),
     );
 }

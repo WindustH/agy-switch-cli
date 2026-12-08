@@ -1127,7 +1127,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn synthetic_v127_official_cli_handles_rotated_rt_aba_switch_and_slot_wipe() {
+    async fn official_cli_handles_rotated_rt_aba_switch_and_slot_wipe() {
         use crate::domain::token::TokenRecord;
         use crate::session::backend::FileSessionBackend;
         use crate::session::payload::serialize_session_payload;

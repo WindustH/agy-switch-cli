@@ -30,9 +30,6 @@ use common::{
 use std::collections::HashMap;
 use std::fs;
 use std::sync::{Arc, Mutex};
-use tokio::sync::Mutex as AsyncMutex;
-
-static PROC_ENV_MUTEX: AsyncMutex<()> = AsyncMutex::const_new(());
 
 fn build_quota(
     now: i64,
@@ -92,7 +89,6 @@ fn build_quota(
 
 #[test]
 fn quota_eval_enforces_min_triad_direct_weekly_only_argon_8hop_forwarding_and_reset_staleness() {
-    let _guard = PROC_ENV_MUTEX.blocking_lock();
     let now = 1_800_000_000i64;
     let future_reset = "2099-01-01T00:00:00Z";
     let past_reset = "2020-01-01T00:00:00Z";
@@ -187,7 +183,6 @@ fn quota_eval_enforces_min_triad_direct_weekly_only_argon_8hop_forwarding_and_re
 
 #[tokio::test]
 async fn managed_run_keeps_selected_supports_explicit_account_and_forwards_exit_code() {
-    let _guard = PROC_ENV_MUTEX.lock().await;
     let env = IsolatedEnv::new();
     env.init_agy_slot_dir();
     let bin_dir = env.tmp_path().join("bin");
@@ -322,7 +317,6 @@ async fn managed_run_keeps_selected_supports_explicit_account_and_forwards_exit_
 
 #[tokio::test]
 async fn managed_run_keeps_expired_slot_offline_and_isolates_dbus_on_explicit_file() {
-    let _guard = PROC_ENV_MUTEX.lock().await;
     let env = IsolatedEnv::new();
     env.init_agy_slot_dir();
     let bin_dir = env.tmp_path().join("bin");
@@ -394,7 +388,6 @@ async fn managed_run_keeps_expired_slot_offline_and_isolates_dbus_on_explicit_fi
 
 #[tokio::test]
 async fn quota_and_quota_all_evaluate_all_pools_without_policy_and_render_four_state_eval() {
-    let _guard = PROC_ENV_MUTEX.lock().await;
     let env = IsolatedEnv::new();
     let now = jiff::Timestamp::now().as_second();
     let repo = env.repo();
@@ -655,7 +648,6 @@ async fn quota_and_quota_all_evaluate_all_pools_without_policy_and_render_four_s
 
 #[tokio::test]
 async fn managed_run_rejects_disabled_or_unscoped_synced_slot() {
-    let _guard = PROC_ENV_MUTEX.lock().await;
     let env = IsolatedEnv::new();
     env.init_agy_slot_dir();
     let bin_dir = env.tmp_path().join("bin");
@@ -731,17 +723,16 @@ async fn managed_run_rejects_disabled_or_unscoped_synced_slot() {
 }
 
 #[tokio::test]
-async fn v122_validation_blocked_manual_switch_run_dry_run_and_refresh_unlock() {
+async fn validation_blocked_manual_switch_run_dry_run_and_refresh_unlock() {
     if std::env::var_os("AGY_SUBTEST_V122_PROC").is_none() {
         let tmp_proc = tempfile::tempdir().unwrap();
         run_isolated_subtest(
-            "v122_validation_blocked_manual_switch_run_dry_run_and_refresh_unlock",
+            "validation_blocked_manual_switch_run_dry_run_and_refresh_unlock",
             "AGY_SUBTEST_V122_PROC",
             &[("AGY_SWITCH_CLI_PROC_ROOT", tmp_proc.path().as_os_str())],
         );
         return;
     }
-    let _guard = PROC_ENV_MUTEX.lock().await;
     let env = IsolatedEnv::new();
     let paths = env.paths();
     ensure_private_dir(&paths.active_slot_dir).unwrap();
@@ -962,17 +953,16 @@ async fn v122_validation_blocked_manual_switch_run_dry_run_and_refresh_unlock() 
 }
 
 #[tokio::test]
-async fn v127_dual_f01_symmetric_sync_back_and_superseded_rt_guard_for_refresh_and_manual_switch() {
+async fn dual_symmetric_sync_back_and_superseded_rt_guard_for_refresh_and_switch() {
     if std::env::var_os("AGY_SUBTEST_V127_F01").is_none() {
         let tmp_proc = tempfile::tempdir().unwrap();
         run_isolated_subtest(
-            "v127_dual_f01_symmetric_sync_back_and_superseded_rt_guard_for_refresh_and_manual_switch",
+            "dual_symmetric_sync_back_and_superseded_rt_guard_for_refresh_and_switch",
             "AGY_SUBTEST_V127_F01",
             &[("AGY_SWITCH_CLI_PROC_ROOT", tmp_proc.path().as_os_str())],
         );
         return;
     }
-    let _guard = PROC_ENV_MUTEX.lock().await;
     let env = IsolatedEnv::new();
     env.init_agy_slot_dir();
 
