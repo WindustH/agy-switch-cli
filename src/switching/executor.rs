@@ -342,7 +342,7 @@ fn read_sync_back_replica_tokens(
         None
     };
     let file_extracted = if backend.uses_file() {
-        if ensure_no_symlink_components_under(&paths.home_dir, &paths.active_slot_file).is_ok() {
+        if ensure_no_symlink_components_under(&paths.slot_root, &paths.active_slot_file).is_ok() {
             read_regular_file_opt_bounded(
                 &paths.active_slot_file,
                 MAX_STORE_FILE_BYTES,

@@ -483,7 +483,7 @@ fn confirm_existing_slot_file_and_parent_durable(
     expected_bytes: &[u8],
 ) -> bool {
     confirm_regular_file_and_parent_durable_under(
-        &paths.home_dir,
+        &paths.slot_root,
         &paths.active_slot_file,
         MAX_STORE_FILE_BYTES,
         "active session file",
@@ -493,7 +493,7 @@ fn confirm_existing_slot_file_and_parent_durable(
 
 impl FileSessionBackend {
     fn ensure_slot_dir_initialized(paths: &HeadlessPaths) -> CliResult<()> {
-        ensure_no_symlink_components_under(&paths.home_dir, &paths.active_slot_dir)?;
+        ensure_no_symlink_components_under(&paths.slot_root, &paths.active_slot_dir)?;
         let slot_label = paths.slot_kind.display_name();
         match fs::symlink_metadata(&paths.active_slot_dir) {
             Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_dir() => Ok(()),
@@ -540,7 +540,7 @@ impl CredentialBackend for FileSessionBackend {
     }
 
     fn inspect_slot(&self, paths: &HeadlessPaths) -> SlotInspectState {
-        if let Err(e) = ensure_no_symlink_components_under(&paths.home_dir, &paths.active_slot_dir)
+        if let Err(e) = ensure_no_symlink_components_under(&paths.slot_root, &paths.active_slot_dir)
         {
             return if e.error_code == "data_error" {
                 SlotInspectState::Corrupt(e.message)
@@ -594,7 +594,7 @@ impl CredentialBackend for FileSessionBackend {
     fn write_slot(&self, paths: &HeadlessPaths, payload: &str) -> CliResult<()> {
         Self::ensure_slot_dir_initialized(paths)?;
         write_atomic_durable_pinned_under(
-            &paths.home_dir,
+            &paths.slot_root,
             &paths.active_slot_file,
             payload.as_bytes(),
         )
@@ -602,7 +602,7 @@ impl CredentialBackend for FileSessionBackend {
 
     fn remove_slot(&self, paths: &HeadlessPaths) -> CliResult<()> {
         let _ = remove_regular_file_durable_under(
-            &paths.home_dir,
+            &paths.slot_root,
             &paths.active_slot_file,
             "active session file",
         )?;
@@ -1098,7 +1098,7 @@ pub fn read_local_active_session_token(
         }
     }
 
-    ensure_no_symlink_components_under(&paths.home_dir, &paths.active_slot_file)?;
+    ensure_no_symlink_components_under(&paths.slot_root, &paths.active_slot_file)?;
     let source_desc = if paths.slot_kind.is_app() {
         "Local Antigravity App session file"
     } else {
@@ -2141,8 +2141,12 @@ mod keyring_impl {
                     if gate.is_timed_out() {
                         return false;
                     }
-                    write_atomic_durable_pinned_under(&paths.home_dir, &paths.active_slot_file, old)
-                        .is_ok()
+                    write_atomic_durable_pinned_under(
+                        &paths.slot_root,
+                        &paths.active_slot_file,
+                        old,
+                    )
+                    .is_ok()
                 }
             }
             None => FileSessionBackend.remove_slot(paths).is_ok(),

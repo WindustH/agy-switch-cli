@@ -12,7 +12,8 @@ use crate::stats::readonly_vfs::{
     is_transient_sqlite_err, open_pinned_readonly_sqlite, PinnedSqliteConnection, PinnedSqliteOpen,
 };
 use crate::store::fs_atomic::{
-    is_single_normal_filename, open_child_dir_nofollow, open_existing_dir_nofollow, ChildDirOpen,
+    is_single_normal_filename, map_io_error, open_child_dir_nofollow, open_existing_dir_nofollow,
+    ChildDirOpen,
 };
 use rusqlite::Connection;
 use serde::Serialize;
@@ -902,18 +903,66 @@ fn is_strict_normalized_abs_path(path: &Path) -> bool {
 fn verify_stats_root_dir_no_path_echo(dir: &Path, category: &str) -> CliResult<()> {
     if !is_strict_normalized_abs_path(dir) {
         return Err(CliError::data(format!(
-            "{category} path must be a normalized absolute directory without symlink components."
+            "{category} path must be a normalized absolute directory."
         )));
     }
-    match open_existing_dir_nofollow(dir) {
-        Ok(_) => Ok(()),
-        Err(e) if e.error_code == "data_error" => Err(CliError::data(format!(
-            "{category} path must be a real directory without symlink components."
-        ))),
+    match std::fs::canonicalize(dir) {
+        Ok(canon) => match open_existing_dir_nofollow(&canon) {
+            Ok(_) => Ok(()),
+            Err(e) if e.error_code == "data_error" => Err(CliError::data(format!(
+                "{category} path must resolve to an accessible real directory."
+            ))),
+            Err(e) => Err(CliError::io(
+                e.error_code,
+                format!("Cannot inspect {category} directory hierarchy for local statistics."),
+            )),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::symlink_metadata(dir) {
+                Ok(_) => Err(CliError::data(format!(
+                    "{category} path must resolve to an accessible real directory."
+                ))),
+                Err(me) if me.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(me) => Err(CliError::io(
+                    map_io_error(me, "").error_code,
+                    format!("Cannot inspect {category} directory hierarchy for local statistics."),
+                )),
+            }
+        }
+        Err(e)
+            if e.raw_os_error() == Some(libc::ENOTDIR) || e.raw_os_error() == Some(libc::ELOOP) =>
+        {
+            Err(CliError::data(format!(
+                "{category} path must resolve to an accessible real directory."
+            )))
+        }
         Err(e) => Err(CliError::io(
-            e.error_code,
+            map_io_error(e, "").error_code,
             format!("Cannot inspect {category} directory hierarchy for local statistics."),
         )),
+    }
+}
+
+pub(super) fn open_trusted_stats_gemini_dir(home_dir: &Path) -> ChildDirOpen {
+    if !is_strict_normalized_abs_path(home_dir) {
+        return ChildDirOpen::Unsafe;
+    }
+    let raw_gemini = home_dir.join(GEMINI_DIR);
+    let canon_gemini = match std::fs::canonicalize(&raw_gemini) {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ChildDirOpen::Absent,
+        Err(e)
+            if e.raw_os_error() == Some(libc::ENOTDIR) || e.raw_os_error() == Some(libc::ELOOP) =>
+        {
+            return ChildDirOpen::Unsafe;
+        }
+        Err(_) => return ChildDirOpen::IoError,
+    };
+    match open_existing_dir_nofollow(&canon_gemini) {
+        Ok(Some(fd)) => ChildDirOpen::Opened(fd),
+        Ok(None) => ChildDirOpen::Absent,
+        Err(e) if e.error_code == "data_error" => ChildDirOpen::Unsafe,
+        Err(_) => ChildDirOpen::IoError,
     }
 }
 
@@ -1611,32 +1660,7 @@ fn execute_stats_scan_core(
     let mut unreadable_databases = 0_u64;
     let mut app_dir_fd_opt: Option<OwnedFd> = None;
 
-    if !is_strict_normalized_abs_path(home_dir) {
-        return RawScanEarly::Empty {
-            unreadable_databases: 0,
-        };
-    }
-
-    let home_fd = match open_existing_dir_nofollow(home_dir) {
-        Ok(Some(fd)) => fd,
-        Ok(None) => {
-            return RawScanEarly::Empty {
-                unreadable_databases: 0,
-            }
-        }
-        Err(e) if e.error_code == "data_error" => {
-            return RawScanEarly::Empty {
-                unreadable_databases: 0,
-            }
-        }
-        Err(_) => {
-            return RawScanEarly::Empty {
-                unreadable_databases: 1,
-            }
-        }
-    };
-
-    let gemini_fd = match open_child_dir_nofollow(&home_fd, GEMINI_DIR, false) {
+    let gemini_fd = match open_trusted_stats_gemini_dir(home_dir) {
         ChildDirOpen::Opened(fd) => fd,
         ChildDirOpen::Absent | ChildDirOpen::Unsafe => {
             return RawScanEarly::Empty {
@@ -1649,7 +1673,6 @@ fn execute_stats_scan_core(
             };
         }
     };
-    drop(home_fd);
 
     if matches!(source, StatsSource::Cli | StatsSource::All) {
         if let Some(cli_fd) = open_client_dir(&gemini_fd, CLI_DIR_NAME, &mut unreadable_databases) {
@@ -5445,37 +5468,73 @@ mod tests {
             );
         }
 
-        // 5. `collect_token_stats` error on symlinked home_dir MUST NOT echo local filesystem path
+        // 5. Symlinked `home_dir` succeeds with identical stats, while invalid `home_dir` errors MUST NOT echo local paths
         let tmp = tempfile::tempdir().unwrap();
         let real_home = tmp.path().join("real_secret_home_dir_name");
-        fs::create_dir_all(&real_home).unwrap();
+        let real_conv = real_home.join(".gemini/antigravity-cli/conversations");
+        fs::create_dir_all(&real_conv).unwrap();
+        let db_conn = Connection::open(real_conv.join("session.db")).unwrap();
+        db_conn
+            .execute_batch("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);")
+            .unwrap();
+        let sample_blob = make_gen_blob(10, 20, 30, 0, Some(ts), "gemini-2.5-pro", None);
+        db_conn
+            .execute(
+                "INSERT INTO gen_metadata (idx, data) VALUES (1, ?1)",
+                rusqlite::params![sample_blob],
+            )
+            .unwrap();
+        drop(db_conn);
+
         let sym_home = tmp.path().join("sym_home_secret_name");
         std::os::unix::fs::symlink(&real_home, &sym_home).unwrap();
-        let paths = HeadlessPaths::with_explicit(
+        let stats_args = StatsArgs {
+            source: Some(CliStatsSource::Cli),
+            range: Some(CliStatsRange::All),
+            date: None,
+            from: None,
+            to: None,
+            recent: None,
+            watch: None,
+        };
+        let real_paths = HeadlessPaths::with_explicit(
+            real_home,
+            tmp.path().join("data"),
+            tmp.path().join("cache"),
+        );
+        let sym_paths = HeadlessPaths::with_explicit(
             sym_home,
             tmp.path().join("data"),
             tmp.path().join("cache"),
         );
-        let err = collect_token_stats(
-            &paths,
-            &StatsArgs {
-                source: Some(CliStatsSource::Cli),
-                range: None,
-                date: None,
-                from: None,
-                to: None,
-                recent: None,
-                watch: None,
-            },
+        let real_stats = collect_token_stats(&real_paths, &stats_args).unwrap();
+        let sym_stats = collect_token_stats(&sym_paths, &stats_args).unwrap();
+        assert_eq!(sym_stats.databases_scanned, 1);
+        assert_eq!(sym_stats.summary.request_count, 1);
+        assert_eq!(
+            serde_json::to_value(&sym_stats.summary).unwrap(),
+            serde_json::to_value(&real_stats.summary).unwrap()
+        );
+
+        let dangling_home = tmp.path().join("dangling_home_secret_name");
+        std::os::unix::fs::symlink(
+            tmp.path().join("missing_secret_home_target"),
+            &dangling_home,
         )
-        .unwrap_err();
+        .unwrap();
+        let bad_paths = HeadlessPaths::with_explicit(
+            dangling_home,
+            tmp.path().join("data"),
+            tmp.path().join("cache"),
+        );
+        let err = collect_token_stats(&bad_paths, &stats_args).unwrap_err();
         assert!(
-            !err.message.contains("sym_home_secret_name"),
+            !err.message.contains("dangling_home_secret_name"),
             "{}",
             err.message
         );
         assert!(
-            !err.message.contains("real_secret_home_dir_name"),
+            !err.message.contains("missing_secret_home_target"),
             "{}",
             err.message
         );

@@ -3864,3 +3864,142 @@ fn synthetic_v131_app_slot_end_to_end_policy_3a_switch_sync_back_process_and_gua
     assert!(!app_slot_file.exists());
     assert!(cli_slot_file.exists());
 }
+
+fn seed_file_slot(slot_dir: &Path, paths: &HeadlessPaths) -> (PathBuf, String, String) {
+    fs::create_dir_all(slot_dir).unwrap();
+    fs::set_permissions(slot_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let now = jiff::Timestamp::now().as_second();
+    let (a, b) = (
+        sample_account("acc-0001", "alice@example.com", now),
+        sample_account("acc-0002", "bob@example.com", now),
+    );
+    StoreRepository::new(paths.clone())
+        .with_write_lock(|tx| {
+            tx.upsert_account(a.clone(), true, now)?;
+            tx.upsert_account(b.clone(), false, now)
+        })
+        .unwrap();
+    let f = slot_dir.join("antigravity-oauth-token");
+    fs::write(&f, serialize_session_payload(&a.token).unwrap()).unwrap();
+    fs::set_permissions(&f, fs::Permissions::from_mode(0o600)).unwrap();
+    (f, a.token.refresh_token, b.token.refresh_token)
+}
+
+fn run_file_sw(
+    env: &IsolatedEnv,
+    home: &Path,
+    extra: &[(&str, &Path)],
+    data_flag: Option<&Path>,
+    who: &str,
+) -> std::process::Output {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_agy-switch-cli"));
+    let dbus = format!("unix:path={}/no-dbus", env.runtime_dir.display());
+    cmd.env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", home)
+        .env("XDG_RUNTIME_DIR", &env.runtime_dir)
+        .env("DBUS_SESSION_BUS_ADDRESS", dbus)
+        .env("AGY_SWITCH_CLI_PROC_ROOT", &env.proc_dir)
+        .env("AGY_SWITCH_CLI_AGY_BIN", env.tmp_path().join("no-host-agy"))
+        .env("NO_PROXY", "*")
+        .env("AGY_SWITCH_CLI_PROXY", "direct")
+        .envs(extra.iter().copied());
+    if let Some(d) = data_flag {
+        cmd.arg("--data-dir").arg(d);
+    }
+    cmd.args("--slot cli --backend file --json switch".split(' '))
+        .arg(who)
+        .output()
+        .unwrap()
+}
+
+fn check_sw_ok(out: std::process::Output, slot: &Path, rt: &str, paths: &HeadlessPaths) {
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr={err}");
+    assert!(fs::read_to_string(slot).unwrap().contains(rt));
+    assert!(!paths.switch_journal_file().exists());
+}
+
+#[test]
+fn switch_succeeds_when_gemini_dir_is_symlink() {
+    let env = IsolatedEnv::new();
+    let real_home = env.tmp_path().join("real_home");
+    let (slot, a_rt, b_rt) =
+        seed_file_slot(&real_home.join(".gemini/antigravity-cli"), &env.paths());
+    std::os::unix::fs::symlink(real_home.join(".gemini"), env.home.join(".gemini")).unwrap();
+    let cache = env.cache_dir.join("agy-switch-cli");
+    let (sp, dp) = (
+        env.paths(),
+        HeadlessPaths::with_explicit(real_home.clone(), env.data_dir.clone(), cache),
+    );
+    assert_eq!(sp.active_slot_lock_file(), dp.active_slot_lock_file());
+    let xdg = [("XDG_CACHE_HOME", env.cache_dir.as_path())];
+    let d = Some(env.data_dir.as_path());
+    check_sw_ok(
+        run_file_sw(&env, &env.home, &xdg, d, "bob@example.com"),
+        &slot,
+        &b_rt,
+        &sp,
+    );
+    check_sw_ok(
+        run_file_sw(&env, &real_home, &xdg, d, "alice@example.com"),
+        &slot,
+        &a_rt,
+        &dp,
+    );
+}
+
+#[test]
+fn switch_succeeds_when_home_dir_is_symlink() {
+    let env = IsolatedEnv::new();
+    let real_home = env.tmp_path().join("real_home");
+    let sym_home = env.tmp_path().join("sym_home");
+    let (share, cache) = (real_home.join(".local/share"), real_home.join(".cache"));
+    let p = HeadlessPaths::with_explicit(
+        real_home.clone(),
+        share.join("agy-switch-cli"),
+        cache.join("agy-switch-cli"),
+    );
+    let (slot, a_rt, b_rt) = seed_file_slot(&real_home.join(".gemini/antigravity-cli"), &p);
+    std::os::unix::fs::symlink(&real_home, &sym_home).unwrap();
+
+    // Symlinked HOME with unset XDG_* uses canonical default data/cache dirs; direct HOME matches.
+    check_sw_ok(
+        run_file_sw(&env, &sym_home, &[], None, "bob@example.com"),
+        &slot,
+        &b_rt,
+        &p,
+    );
+    check_sw_ok(
+        run_file_sw(&env, &real_home, &[], None, "alice@example.com"),
+        &slot,
+        &a_rt,
+        &p,
+    );
+
+    // Symlinked XDG_* share the same store and L1 lock; explicit AGY_SWITCH_CLI_DATA_DIR fails closed.
+    let sym_d = env.tmp_path().join("sym_data");
+    let sym_c = env.tmp_path().join("sym_cache");
+    std::os::unix::fs::symlink(&share, &sym_d).unwrap();
+    std::os::unix::fs::symlink(&cache, &sym_c).unwrap();
+    let xdg = [
+        ("XDG_DATA_HOME", sym_d.as_path()),
+        ("XDG_CACHE_HOME", sym_c.as_path()),
+    ];
+    check_sw_ok(
+        run_file_sw(&env, &real_home, &xdg, None, "bob@example.com"),
+        &slot,
+        &b_rt,
+        &p,
+    );
+    let sym_env = sym_d.join("agy-switch-cli");
+    let rej = run_file_sw(
+        &env,
+        &real_home,
+        &[("AGY_SWITCH_CLI_DATA_DIR", &sym_env)],
+        None,
+        "alice@example.com",
+    );
+    assert_eq!(rej.status.code(), Some(1));
+    assert_eq!(fs::read_dir(p.global_locks_dir()).unwrap().count(), 1);
+}

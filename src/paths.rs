@@ -91,6 +91,35 @@ fn path_entry_exists_nofollow(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
 }
 
+/// Canonicalize an existing directory once; fall back to its lexically normalized path when missing,
+/// non-directory, dangling symlink, or unreadable so downstream validation preserves existing errors.
+fn resolve_trusted_base_dir(path: &Path) -> PathBuf {
+    let normalized = normalize_components(path);
+    if let Ok(canon) = std::fs::canonicalize(&normalized) {
+        if std::fs::metadata(&canon).is_ok_and(|m| m.is_dir()) {
+            return canon;
+        }
+    }
+    normalized
+}
+
+/// Resolve the trusted `.gemini` root once:
+/// - When `<home_dir>/.gemini` resolves to an existing directory (including via a legal symlink),
+///   return its canonical path so symlinked `~/.gemini` or symlinked `HOME` ancestors share one
+///   real root and one L1 slot lock while keeping strict no-follow checks below the root.
+/// - Otherwise anchor `.gemini` under canonicalized `<home_dir>` (when `<home_dir>` is an
+///   existing directory) so missing `.gemini` preserves `agy_uninitialized` and broken/file
+///   `.gemini` fails closed downstream.
+pub(crate) fn resolve_trusted_gemini_root(home_dir: &Path) -> PathBuf {
+    let raw_gemini = home_dir.join(".gemini");
+    if let Ok(canon) = std::fs::canonicalize(&raw_gemini) {
+        if std::fs::metadata(&canon).is_ok_and(|m| m.is_dir()) {
+            return canon;
+        }
+    }
+    resolve_trusted_base_dir(home_dir).join(".gemini")
+}
+
 /// Resolve `SlotChoice` into a concrete `SlotKind` purely read-only (never creating directories).
 /// Under `SlotChoice::Auto` (Policy 3A):
 /// - only `cli` slot file exists -> `Cli`;
@@ -106,13 +135,11 @@ pub fn resolve_slot_kind_for_home(
         SlotChoice::Cli => Ok(SlotKind::Cli),
         SlotChoice::App => Ok(SlotKind::App),
         SlotChoice::Auto => {
-            let cli_file = home_dir
-                .join(".gemini")
+            let gemini_root = resolve_trusted_gemini_root(home_dir);
+            let cli_file = gemini_root
                 .join("antigravity-cli")
                 .join("antigravity-oauth-token");
-            let app_file = home_dir
-                .join(".gemini")
-                .join("jetski-standalone-oauth-token");
+            let app_file = gemini_root.join("jetski-standalone-oauth-token");
             let cli_exists = path_entry_exists_nofollow(&cli_file);
             let app_exists = path_entry_exists_nofollow(&app_file);
             match (cli_exists, app_exists) {
@@ -129,7 +156,7 @@ pub fn resolve_slot_kind_for_home(
                 )),
                 (false, false) => {
                     let has_app_markers =
-                        path_entry_exists_nofollow(&home_dir.join(".gemini").join("antigravity"))
+                        path_entry_exists_nofollow(&gemini_root.join("antigravity"))
                             || path_entry_exists_nofollow(&home_dir.join(".antigravity-server"));
                     if has_app_markers && !has_local_agy_bin {
                         Ok(SlotKind::App)
@@ -151,9 +178,11 @@ pub struct HeadlessPaths {
     pub data_dir: PathBuf,
     /// User-global lock and cache scope (`~/.cache/agy-switch-cli`, 0700), never overridden by `--data-dir`
     pub cache_dir: PathBuf,
+    /// Trusted canonical `.gemini` slot root (or `<canonical_home>/.gemini` before initialization)
+    pub slot_root: PathBuf,
     /// Active credential slot kind (`Cli` or `App`)
     pub slot_kind: SlotKind,
-    /// Active slot parent directory (`$HOME/.gemini/antigravity-cli` for `Cli`, `$HOME/.gemini` for `App`)
+    /// Active slot parent directory (`<slot_root>/antigravity-cli` for `Cli`, `<slot_root>` for `App`)
     pub active_slot_dir: PathBuf,
     /// Active slot token file (`.../antigravity-oauth-token` for `Cli`, `.../jetski-standalone-oauth-token` for `App`)
     pub active_slot_file: PathBuf,
@@ -162,6 +191,7 @@ pub struct HeadlessPaths {
 impl HeadlessPaths {
     pub fn resolve(explicit_data_dir: Option<&Path>) -> CliResult<Self> {
         let home_dir = resolve_home_dir()?;
+        let trusted_home = resolve_trusted_base_dir(&home_dir);
         let data_dir = if let Some(explicit) = explicit_data_dir {
             if crate::error::path_looks_like_accidental_secret(explicit) {
                 return Err(CliError::usage(
@@ -172,27 +202,34 @@ impl HeadlessPaths {
         } else if let Some(env_dir) = non_empty_env_path("AGY_SWITCH_CLI_DATA_DIR") {
             normalize_lexical(&env_dir, &home_dir)
         } else if let Some(xdg_data) = non_empty_env_path("XDG_DATA_HOME") {
-            normalize_lexical(&xdg_data, &home_dir).join("agy-switch-cli")
+            resolve_trusted_base_dir(&normalize_lexical(&xdg_data, &home_dir))
+                .join("agy-switch-cli")
         } else {
-            home_dir.join(".local").join("share").join("agy-switch-cli")
+            trusted_home
+                .join(".local")
+                .join("share")
+                .join("agy-switch-cli")
         };
 
         let cache_dir = if let Some(xdg_cache) = non_empty_env_path("XDG_CACHE_HOME") {
-            normalize_lexical(&xdg_cache, &home_dir).join("agy-switch-cli")
+            resolve_trusted_base_dir(&normalize_lexical(&xdg_cache, &home_dir))
+                .join("agy-switch-cli")
         } else {
-            home_dir.join(".cache").join("agy-switch-cli")
+            trusted_home.join(".cache").join("agy-switch-cli")
         };
 
         Ok(Self::with_explicit(home_dir, data_dir, cache_dir))
     }
 
     pub fn with_explicit(home_dir: PathBuf, data_dir: PathBuf, cache_dir: PathBuf) -> Self {
-        let active_slot_dir = home_dir.join(".gemini").join("antigravity-cli");
+        let slot_root = resolve_trusted_gemini_root(&home_dir);
+        let active_slot_dir = slot_root.join("antigravity-cli");
         let active_slot_file = active_slot_dir.join("antigravity-oauth-token");
         Self {
             home_dir,
             data_dir,
             cache_dir,
+            slot_root,
             slot_kind: SlotKind::Cli,
             active_slot_dir,
             active_slot_file,
@@ -215,7 +252,7 @@ impl HeadlessPaths {
     }
 
     pub fn cli_slot_dir(&self) -> PathBuf {
-        self.home_dir.join(".gemini").join("antigravity-cli")
+        self.slot_root.join("antigravity-cli")
     }
 
     pub fn cli_slot_file(&self) -> PathBuf {
@@ -223,7 +260,7 @@ impl HeadlessPaths {
     }
 
     pub fn app_slot_dir(&self) -> PathBuf {
-        self.home_dir.join(".gemini")
+        self.slot_root.clone()
     }
 
     pub fn app_slot_file(&self) -> PathBuf {
@@ -317,24 +354,16 @@ impl HeadlessPaths {
     }
 
     /// Derive the unified L1 `ActiveSlotLock` path in `~/.cache/agy-switch-cli/locks/slot-<sha256>.lock`.
-    /// Canonicalizes the home directory base (without requiring `.gemini` subdirectories to exist yet)
-    /// and hashes the resolved target slot path (`cli` vs `app`) so concurrent processes targeting the
-    /// same slot collide on the exact same lock file while `cli` and `app` slots isolate cleanly.
+    /// Hashes the slot path derived from the trusted canonical `slot_root` so symlinked `~/.gemini`
+    /// and direct directory access collide on the exact same lock file while `cli` and `app` isolate cleanly.
     pub fn active_slot_lock_file(&self) -> PathBuf {
         self.active_slot_lock_file_for(self.slot_kind)
     }
 
     pub fn active_slot_lock_file_for(&self, slot_kind: SlotKind) -> PathBuf {
-        let canonical_home = std::fs::canonicalize(&self.home_dir)
-            .unwrap_or_else(|_| normalize_components(&self.home_dir));
         let normalized_slot = match slot_kind {
-            SlotKind::Cli => canonical_home
-                .join(".gemini")
-                .join("antigravity-cli")
-                .join("antigravity-oauth-token"),
-            SlotKind::App => canonical_home
-                .join(".gemini")
-                .join("jetski-standalone-oauth-token"),
+            SlotKind::Cli => self.cli_slot_file(),
+            SlotKind::App => self.app_slot_file(),
         };
         let mut hasher = Sha256::new();
         hasher.update(normalized_slot.to_string_lossy().as_bytes());

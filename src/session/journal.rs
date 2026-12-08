@@ -1374,7 +1374,7 @@ fn confirm_slot_file_digest_and_parent_durable(
     expected_digest: &str,
 ) -> CliResult<()> {
     let bytes = confirm_regular_file_and_parent_durable_under(
-        &paths.home_dir,
+        &paths.slot_root,
         &paths.active_slot_file,
         MAX_STORE_FILE_BYTES,
         "active session file",
@@ -1536,7 +1536,7 @@ pub fn reconcile_journal_locked(
                         confirm_slot_file_digest_and_parent_durable(paths, prev_dig)?;
                     } else if live_rep.file.is_absent_clean() {
                         confirm_file_absent_and_parent_durable_under(
-                            &paths.home_dir,
+                            &paths.slot_root,
                             &paths.active_slot_file,
                             "active session file",
                         )
@@ -1582,7 +1582,7 @@ pub fn reconcile_journal_locked(
                     }
                     if check_file {
                         confirm_file_absent_and_parent_durable_under(
-                            &paths.home_dir,
+                            &paths.slot_root,
                             &paths.active_slot_file,
                             "active session file",
                         )
@@ -2153,7 +2153,7 @@ pub fn reconcile_journal_locked(
                 if already_all_absent {
                     if replicas.uses_file {
                         confirm_file_absent_and_parent_durable_under(
-                            &paths.home_dir,
+                            &paths.slot_root,
                             &paths.active_slot_file,
                             "active session file",
                         )

@@ -3,13 +3,11 @@ use crate::cli::dto::terminal_text;
 use crate::error::{CliError, CliResult};
 use crate::paths::HeadlessPaths;
 use crate::stats::{
-    collect_token_stats_list_with_now, collect_token_stats_with_now, is_strict_normalized_abs_path,
+    collect_token_stats_list_with_now, collect_token_stats_with_now, open_trusted_stats_gemini_dir,
     resolve_stats_range_spec, truncate_display_width, StatsListViewDto, StatsSource, StatsViewDto,
     APP_DIR_NAME, CLI_DIR_NAME, CONVERSATIONS_DIR, GEMINI_DIR, TOKEN_ARCHIVE_FILE,
 };
-use crate::store::fs_atomic::{
-    is_single_normal_filename, open_child_dir_nofollow, open_existing_dir_nofollow, ChildDirOpen,
-};
+use crate::store::fs_atomic::{is_single_normal_filename, open_child_dir_nofollow, ChildDirOpen};
 use std::ffi::{CStr, CString, OsStr};
 use std::io::{self, IsTerminal, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -564,32 +562,13 @@ fn scan_client_dir_fingerprint(
     scan_opened_client_dir_fingerprint(&client_fd, client_dir_name, include_archive, entries)
 }
 
-/// Pure read-only, zero-symlink-following metadata fingerprint of watched SQLite sources.
+/// Pure read-only metadata fingerprint of watched SQLite sources below the trusted `.gemini` root.
 /// Returns `None` on transient I/O errors so callers conservatively force a full scan.
 pub(crate) fn compute_stats_watch_fingerprint(
     home_dir: &Path,
     source: StatsSource,
 ) -> Option<StatsWatchFingerprint> {
-    if !is_strict_normalized_abs_path(home_dir) {
-        return Some(StatsWatchFingerprint {
-            entries: Vec::new(),
-        });
-    }
-    let home_fd = match open_existing_dir_nofollow(home_dir) {
-        Ok(Some(fd)) => fd,
-        Ok(None) => {
-            return Some(StatsWatchFingerprint {
-                entries: Vec::new(),
-            })
-        }
-        Err(e) if e.error_code == "data_error" => {
-            return Some(StatsWatchFingerprint {
-                entries: Vec::new(),
-            })
-        }
-        Err(_) => return None,
-    };
-    let gemini_fd = match open_child_dir_nofollow(&home_fd, GEMINI_DIR, false) {
+    let gemini_fd = match open_trusted_stats_gemini_dir(home_dir) {
         ChildDirOpen::Opened(fd) => fd,
         ChildDirOpen::Absent | ChildDirOpen::Unsafe => {
             return Some(StatsWatchFingerprint {
@@ -1115,11 +1094,27 @@ mod tests {
         let fp2_app = compute_stats_watch_fingerprint(home, StatsSource::App).unwrap();
         assert_ne!(fp2_app, fp1_app);
 
-        // Symlinked `.gemini` directory is treated safely (empty fingerprint, never followed)
+        // Symlinked `.gemini` root matches direct access, while symlinks below `.gemini` remain ignored
         let sym_tmp = tempfile::tempdir().unwrap();
         symlink(home.join(".gemini"), sym_tmp.path().join(".gemini")).unwrap();
         let sym_fp = compute_stats_watch_fingerprint(sym_tmp.path(), StatsSource::All).unwrap();
-        assert!(sym_fp.entries.is_empty());
+        assert!(!sym_fp.entries.is_empty());
+        assert_eq!(
+            sym_fp,
+            compute_stats_watch_fingerprint(home, StatsSource::All).unwrap()
+        );
+
+        let child_sym_tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(child_sym_tmp.path().join(".gemini")).unwrap();
+        symlink(
+            home.join(".gemini/antigravity-cli"),
+            child_sym_tmp.path().join(".gemini/antigravity-cli"),
+        )
+        .unwrap();
+        let child_sym_fp =
+            compute_stats_watch_fingerprint(child_sym_tmp.path(), StatsSource::Cli).unwrap();
+        assert_eq!(child_sym_fp.entries.len(), 1);
+        assert_eq!(child_sym_fp.entries[0].0, "dir:.gemini");
     }
 
     #[test]
