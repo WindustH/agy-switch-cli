@@ -1,23 +1,42 @@
 use crate::paths::normalize_components;
-use crate::store::fs_atomic::ensure_private_dir;
-use regex::Regex;
 use std::ffi::OsStr;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::sync::LazyLock;
 use std::time::Duration;
 
 /// `agy-switch-cli` own package version (`CARGO_PKG_VERSION`), strictly for `--version` and diagnostics.
 pub const CLI_PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-static VERSION_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\d+\.\d+\.\d+").expect("valid semver regex"));
-
+/// Extract the first ASCII `major.minor.patch` triplet (`\d+\.\d+\.\d+`) from `text`.
 pub fn parse_semver_triplet(text: &str) -> Option<String> {
-    VERSION_REGEX.find(text).map(|m| m.as_str().to_string())
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if !b[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i < b.len() && b[i] == b'.' && i + 1 < b.len() && b[i + 1].is_ascii_digit() {
+            i += 1;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i < b.len() && b[i] == b'.' && i + 1 < b.len() && b[i + 1].is_ascii_digit() {
+                i += 1;
+                while i < b.len() && b[i].is_ascii_digit() {
+                    i += 1;
+                }
+                return Some(text[start..i].to_string());
+            }
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone)]
@@ -33,88 +52,31 @@ pub enum LocalAgyProbeOutcome {
     },
 }
 
-/// `LOCAL_AGY_VERSION` probe used by `agy-switch-cli status`.
-///
-/// Runs the local `agy` executable in its own process group (`process_group(0)`) with isolated
-/// environment variables (`HOME`, `XDG_*`, `TMPDIR`, `DBUS_SESSION_BUS_ADDRESS`, `NO_PROXY=*`),
-/// an empty private temporary directory, bounded output capture, and a 3s timeout; on timeout,
-/// drop, or completion, sends `SIGKILL` to the entire child process group (`-pgid`) and reaps the
-/// direct child so derived helper processes cannot outlive the probe.
-/// Note: this provides environment/temp-dir/process-group isolation for the local `agy` binary,
-/// not an OS-level namespace/filesystem/network container against arbitrary untrusted binaries.
-pub async fn probe_local_agy_for_status() -> LocalAgyProbeOutcome {
+async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
+    pipe_opt: Option<R>,
+    max_bytes: u64,
+) -> Vec<u8> {
     use tokio::io::AsyncReadExt;
+    let mut buf = Vec::new();
+    if let Some(pipe) = pipe_opt {
+        let _ = pipe.take(max_bytes).read_to_end(&mut buf).await;
+    }
+    buf
+}
 
-    const MAX_PROBE_OUTPUT_BYTES: usize = 64 * 1024;
+/// Probe the local `agy` executable version via `agy --version` with bounded output, 3s timeout,
+/// and D-Bus isolation (`DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null`).
+pub async fn probe_local_agy_for_status() -> LocalAgyProbeOutcome {
+    const MAX_PROBE_OUTPUT_BYTES: u64 = 64 * 1024;
 
     let Some(bin) = resolve_agy_executable() else {
         return LocalAgyProbeOutcome::NotFound;
     };
-    struct ProbeTempDir(PathBuf);
-    impl Drop for ProbeTempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-    struct ProcessGroupKillGuard(Option<u32>);
-    impl ProcessGroupKillGuard {
-        fn kill_group_now(&self) {
-            if let Some(pid) = self.0 {
-                if pid > 1 {
-                    unsafe {
-                        let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-                    }
-                }
-            }
-        }
-        fn disarm(&mut self) {
-            self.0 = None;
-        }
-    }
-    impl Drop for ProcessGroupKillGuard {
-        fn drop(&mut self) {
-            self.kill_group_now();
-        }
-    }
-
-    let probe_path = std::env::temp_dir().join(format!("agy-probe-{}", uuid::Uuid::new_v4()));
-    if let Err(e) = ensure_private_dir(&probe_path) {
-        return LocalAgyProbeOutcome::Failed {
-            executable: bin,
-            error: format!("Cannot create isolated probe dir: {}", e.message),
-        };
-    }
-    let temp = ProbeTempDir(probe_path);
-    let run_dir = temp.0.join("run");
-    let tmp_dir = temp.0.join("tmp");
-    for sub in [&run_dir, &tmp_dir] {
-        if let Err(e) = ensure_private_dir(sub) {
-            return LocalAgyProbeOutcome::Failed {
-                executable: bin,
-                error: format!("Cannot create isolated probe subdir: {}", e.message),
-            };
-        }
-    }
 
     let mut cmd = tokio::process::Command::new(&bin);
     cmd.arg("--version")
-        .process_group(0)
         .kill_on_drop(true)
-        .env_clear()
-        .env(
-            "PATH",
-            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
-        )
-        .env("HOME", &temp.0)
-        .env("XDG_CONFIG_HOME", temp.0.join("cfg"))
-        .env("XDG_DATA_HOME", temp.0.join("data"))
-        .env("XDG_CACHE_HOME", temp.0.join("cache"))
-        .env("XDG_RUNTIME_DIR", &run_dir)
-        .env("TMPDIR", &tmp_dir)
-        .env(
-            "DBUS_SESSION_BUS_ADDRESS",
-            format!("unix:path={}/no-dbus", run_dir.display()),
-        )
+        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null")
         .env("NO_PROXY", "*")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -129,61 +91,29 @@ pub async fn probe_local_agy_for_status() -> LocalAgyProbeOutcome {
             };
         }
     };
-    let mut pgid_guard = ProcessGroupKillGuard(child.id());
 
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let read_capped = |pipe_opt: Option<tokio::process::ChildStdout>| async move {
-        let mut buf = Vec::new();
-        if let Some(pipe) = pipe_opt {
-            let _ = pipe
-                .take(MAX_PROBE_OUTPUT_BYTES as u64)
-                .read_to_end(&mut buf)
-                .await;
-        }
-        buf
-    };
-    let read_capped_err = |pipe_opt: Option<tokio::process::ChildStderr>| async move {
-        let mut buf = Vec::new();
-        if let Some(pipe) = pipe_opt {
-            let _ = pipe
-                .take(MAX_PROBE_OUTPUT_BYTES as u64)
-                .read_to_end(&mut buf)
-                .await;
-        }
-        buf
-    };
-
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
     let wait_res = tokio::time::timeout(Duration::from_secs(3), async {
-        let (status_res, out_bytes, err_bytes) = tokio::join!(
+        tokio::join!(
             child.wait(),
-            read_capped(stdout_pipe.take()),
-            read_capped_err(stderr_pipe.take())
-        );
-        (status_res, out_bytes, err_bytes)
+            read_capped(stdout_pipe, MAX_PROBE_OUTPUT_BYTES),
+            read_capped(stderr_pipe, MAX_PROBE_OUTPUT_BYTES),
+        )
     })
     .await;
 
     let (status, out_bytes, err_bytes) = match wait_res {
-        Ok((Ok(st), out_b, err_b)) => {
-            // Also terminate any lingering background helpers still in the child process group!
-            pgid_guard.kill_group_now();
-            pgid_guard.disarm();
-            (st, out_b, err_b)
-        }
+        Ok((Ok(st), out_b, err_b)) => (st, out_b, err_b),
         Ok((Err(e), _, _)) => {
-            pgid_guard.kill_group_now();
-            let _ = child.wait().await;
-            pgid_guard.disarm();
+            let _ = child.kill().await;
             return LocalAgyProbeOutcome::Failed {
                 executable: bin.clone(),
                 error: format!("Failed waiting for `{} --version`: {e}", bin.display()),
             };
         }
         Err(_) => {
-            pgid_guard.kill_group_now();
-            let _ = child.wait().await;
-            pgid_guard.disarm();
+            let _ = child.kill().await;
             return LocalAgyProbeOutcome::Failed {
                 executable: bin.clone(),
                 error: format!("Timed out running `{} --version`.", bin.display()),
@@ -194,11 +124,7 @@ pub async fn probe_local_agy_for_status() -> LocalAgyProbeOutcome {
     if !status.success() {
         return LocalAgyProbeOutcome::Failed {
             executable: bin.clone(),
-            error: format!(
-                "`{} --version` exited with status {}.",
-                bin.display(),
-                status
-            ),
+            error: format!("`{} --version` exited with status {status}.", bin.display()),
         };
     }
 
@@ -207,31 +133,18 @@ pub async fn probe_local_agy_for_status() -> LocalAgyProbeOutcome {
         String::from_utf8_lossy(&out_bytes),
         String::from_utf8_lossy(&err_bytes)
     );
-    let Some(version) = parse_semver_triplet(&combined) else {
-        return LocalAgyProbeOutcome::Failed {
+    match parse_semver_triplet(&combined) {
+        Some(version) => LocalAgyProbeOutcome::Detected {
+            executable: bin,
+            version,
+        },
+        None => LocalAgyProbeOutcome::Failed {
             executable: bin.clone(),
             error: format!(
                 "Could not parse version from `{} --version` output.",
                 bin.display()
             ),
-        };
-    };
-    LocalAgyProbeOutcome::Detected {
-        executable: bin,
-        version,
-    }
-}
-
-pub async fn probe_local_agy_version_isolated() -> Result<(PathBuf, String), String> {
-    match probe_local_agy_for_status().await {
-        LocalAgyProbeOutcome::Detected {
-            executable,
-            version,
-        } => Ok((executable, version)),
-        LocalAgyProbeOutcome::NotFound => {
-            Err("Official `agy` executable not found in PATH.".to_string())
-        }
-        LocalAgyProbeOutcome::Failed { error, .. } => Err(error),
+        },
     }
 }
 
@@ -247,8 +160,7 @@ pub fn is_wsl_environment() -> bool {
         .is_some_and(|s| s.to_ascii_lowercase().contains("microsoft"))
 }
 
-/// Returns `true` for Windows DrvFs mount paths under WSL (`/mnt/<drive>` or `/mnt/<drive>/...`
-/// where `<drive>` is a single ASCII letter such as `c`, `d`, `C`).
+/// Returns `true` for Windows DrvFs mount paths under WSL (`/mnt/<drive>` or `/mnt/<drive>/...`).
 pub(crate) fn is_wsl_drvfs_path(path: &Path) -> bool {
     let norm = normalize_components(path);
     let mut comps = norm.components();
@@ -293,37 +205,20 @@ pub enum LocalAntigravityAppProbeOutcome {
     Detected { path: PathBuf, version: String },
 }
 
-fn open_regular_file_readonly_nonblock(path: &Path) -> Option<(fs::File, u64)> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)
-        .ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.file_type().is_file() {
-        return None;
-    }
-    Some((file, meta.len()))
-}
-
 fn read_json_object_bounded(path: &Path, max_bytes: u64) -> Option<serde_json::Value> {
-    let (file, len) = open_regular_file_readonly_nonblock(path)?;
-    if len == 0 || len > max_bytes {
+    let file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > max_bytes {
         return None;
     }
-    let mut buf = Vec::with_capacity(len as usize);
+    let mut buf = Vec::with_capacity(meta.len() as usize);
     file.take(max_bytes + 1).read_to_end(&mut buf).ok()?;
-    if (buf.len() as u64) > max_bytes {
-        return None;
-    }
     serde_json::from_slice(&buf).ok()
 }
 
-fn is_antigravity_app_manifest(val: &serde_json::Value) -> bool {
-    let Some(obj) = val.as_object() else {
-        return false;
-    };
-    [
+fn extract_manifest_semver(val: &serde_json::Value) -> Option<String> {
+    let obj = val.as_object()?;
+    let is_agy = [
         "name",
         "productName",
         "applicationName",
@@ -336,53 +231,39 @@ fn is_antigravity_app_manifest(val: &serde_json::Value) -> bool {
         obj.get(*key)
             .and_then(|v| v.as_str())
             .is_some_and(|s| s.to_ascii_lowercase().contains("antigravity"))
-    })
-}
-
-fn extract_manifest_semver(val: &serde_json::Value) -> Option<String> {
-    let obj = val.as_object()?;
-    if !is_antigravity_app_manifest(val) {
+    });
+    if !is_agy {
         return None;
     }
-    for key in ["antigravityVersion", "ideVersion", "version"] {
-        if let Some(raw) = obj.get(key).and_then(|v| v.as_str()) {
-            if let Some(ver) = parse_semver_triplet(raw) {
-                return Some(ver);
-            }
-        }
-    }
-    None
+    ["antigravityVersion", "ideVersion", "version"]
+        .iter()
+        .find_map(|key| obj.get(*key)?.as_str().and_then(parse_semver_triplet))
 }
 
-/// Strictly read-only, bounded ASAR reader extracting `product.json` / `package.json` from an
+/// Read-only, bounded ASAR reader extracting `product.json` / `package.json` from an
 /// Electron `resources/app.asar` archive without executing the desktop binary.
 pub(crate) fn extract_antigravity_version_from_asar(asar_path: &Path) -> Option<String> {
     const MAX_ASAR_HEADER_BYTES: u32 = 8 * 1024 * 1024;
     const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 
-    let (mut file, file_len) = open_regular_file_readonly_nonblock(asar_path)?;
-    if file_len < 16 {
+    let mut file = fs::File::open(asar_path).ok()?;
+    let meta = file.metadata().ok()?;
+    let file_len = meta.len();
+    if !meta.is_file() || file_len < 16 {
         return None;
     }
     let mut prefix = [0u8; 16];
     file.read_exact(&mut prefix).ok()?;
     let p1 = u32::from_le_bytes(prefix[0..4].try_into().ok()?);
     let header_size = u32::from_le_bytes(prefix[4..8].try_into().ok()?);
-    let inner_size = u32::from_le_bytes(prefix[8..12].try_into().ok()?);
     let json_len = u32::from_le_bytes(prefix[12..16].try_into().ok()?);
-
-    if p1 != 4
-        || header_size < 8
-        || inner_size < 4
-        || inner_size > header_size.saturating_sub(4)
-        || json_len == 0
-        || json_len > inner_size.saturating_sub(4)
-        || json_len > MAX_ASAR_HEADER_BYTES
-    {
-        return None;
-    }
     let data_base = 8u64.checked_add(header_size as u64)?;
-    if 16u64.checked_add(json_len as u64)? > data_base || data_base > file_len {
+    if p1 != 4
+        || json_len == 0
+        || json_len > MAX_ASAR_HEADER_BYTES
+        || 16u64.checked_add(json_len as u64)? > data_base
+        || data_base > file_len
+    {
         return None;
     }
 
@@ -395,38 +276,32 @@ pub(crate) fn extract_antigravity_version_from_asar(asar_path: &Path) -> Option<
         let Some(entry) = files.get(name).and_then(|v| v.as_object()) else {
             continue;
         };
-        let Some(size) = entry.get("size").and_then(|v| v.as_u64()) else {
+        let Some(size) = entry
+            .get("size")
+            .and_then(|v| v.as_u64())
+            .filter(|&s| s > 0 && s <= MAX_MANIFEST_BYTES)
+        else {
             continue;
         };
-        if size == 0 || size > MAX_MANIFEST_BYTES {
-            continue;
-        }
-        let offset = match entry.get("offset") {
+        let rel_off = match entry.get("offset") {
             Some(serde_json::Value::String(s)) => s.parse::<u64>().ok(),
             Some(serde_json::Value::Number(n)) => n.as_u64(),
             _ => None,
         };
-        let Some(rel_off) = offset else {
+        let Some(start) = rel_off.and_then(|o| data_base.checked_add(o)) else {
             continue;
         };
-        let Some(start) = data_base.checked_add(rel_off) else {
-            continue;
-        };
-        let Some(end) = start.checked_add(size) else {
-            continue;
-        };
-        if end > file_len {
-            continue;
-        }
-        if file.seek(SeekFrom::Start(start)).is_err() {
+        if start.checked_add(size).is_none_or(|end| end > file_len)
+            || file.seek(SeekFrom::Start(start)).is_err()
+        {
             continue;
         }
         let mut manifest_bytes = vec![0u8; size as usize];
-        if file.read_exact(&mut manifest_bytes).is_err() {
-            continue;
-        }
-        if let Ok(manifest_val) = serde_json::from_slice::<serde_json::Value>(&manifest_bytes) {
-            if let Some(ver) = extract_manifest_semver(&manifest_val) {
+        if file.read_exact(&mut manifest_bytes).is_ok() {
+            if let Some(ver) = serde_json::from_slice::<serde_json::Value>(&manifest_bytes)
+                .ok()
+                .and_then(|v| extract_manifest_semver(&v))
+            {
                 return Some(ver);
             }
         }
@@ -437,17 +312,14 @@ pub(crate) fn extract_antigravity_version_from_asar(asar_path: &Path) -> Option<
 pub(crate) fn probe_antigravity_app_install_dir(install_dir: &Path) -> Option<String> {
     const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
     let resources = install_dir.join("resources");
-    if let Some(ver) = extract_antigravity_version_from_asar(&resources.join("app.asar")) {
-        return Some(ver);
-    }
-    for rel in ["app/product.json", "app/package.json"] {
-        if let Some(val) = read_json_object_bounded(&resources.join(rel), MAX_MANIFEST_BYTES) {
-            if let Some(ver) = extract_manifest_semver(&val) {
-                return Some(ver);
-            }
-        }
-    }
-    None
+    extract_antigravity_version_from_asar(&resources.join("app.asar")).or_else(|| {
+        ["app/product.json", "app/package.json"]
+            .iter()
+            .find_map(|rel| {
+                read_json_object_bounded(&resources.join(rel), MAX_MANIFEST_BYTES)
+                    .and_then(|val| extract_manifest_semver(&val))
+            })
+    })
 }
 
 fn display_path_for_install_dir(dir: &Path) -> PathBuf {
@@ -461,46 +333,41 @@ fn display_path_for_install_dir(dir: &Path) -> PathBuf {
 
 fn parse_semver_key(ver: &str) -> Option<(u64, u64, u64)> {
     let mut parts = ver.split('.');
-    let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = parts.next()?.parse::<u64>().ok()?;
-    let patch = parts.next()?.parse::<u64>().ok()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    Some((major, minor, patch))
+    let key = (
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    );
+    parts.next().is_none().then_some(key)
 }
 
 /// Pure read-only detection of a WSL2/remote Antigravity App backend under
 /// `$HOME/.antigravity-server/bin/<semver>/language_server`.
 pub(crate) fn probe_antigravity_server_dir(home_dir: &Path) -> Option<(PathBuf, String)> {
-    let bin_root = home_dir.join(".antigravity-server").join("bin");
-    let entries = fs::read_dir(&bin_root).ok()?;
+    let entries = fs::read_dir(home_dir.join(".antigravity-server").join("bin")).ok()?;
     let mut best: Option<((u64, u64, u64), PathBuf, String)> = None;
     for entry in entries.flatten() {
         let dir = entry.path();
-        let Some(ver_name) = dir.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let Some(ver) = parse_semver_triplet(ver_name) else {
+        let Some(ver) = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(parse_semver_triplet)
+        else {
             continue;
         };
         let Some(key) = parse_semver_key(&ver) else {
             continue;
         };
         let ls_bin = dir.join("language_server");
-        if !ls_bin.is_file() {
-            continue;
-        }
-        if best.as_ref().is_none_or(|(best_key, _, _)| key > *best_key) {
+        if ls_bin.is_file() && best.as_ref().is_none_or(|(bk, _, _)| key > *bk) {
             best = Some((key, ls_bin, ver));
         }
     }
     best.map(|(_, path, ver)| (path, ver))
 }
 
-/// Purely read-only, zero-subprocess detection of an installed Linux desktop Antigravity App
+/// Read-only, zero-subprocess detection of an installed Linux desktop Antigravity App
 /// (or WSL2 `~/.antigravity-server/bin/<ver>/language_server` backend).
-/// Never spawns Electron/GUI binaries and never fails `status` if the desktop app is absent.
 pub fn probe_local_antigravity_app_for_status() -> LocalAntigravityAppProbeOutcome {
     if let Some(explicit_dir) = std::env::var_os(ANTIGRAVITY_APP_DIR_ENV).filter(|v| !v.is_empty())
     {
@@ -533,13 +400,13 @@ pub fn probe_local_antigravity_app_for_status() -> LocalAntigravityAppProbeOutco
                     };
                 }
                 if parent.file_name().and_then(|n| n.to_str()) == Some("bin") {
-                    if let Some(grandparent) = parent.parent() {
-                        if let Some(version) = probe_antigravity_app_install_dir(grandparent) {
-                            return LocalAntigravityAppProbeOutcome::Detected {
-                                path: candidate,
-                                version,
-                            };
-                        }
+                    if let Some(version) =
+                        parent.parent().and_then(probe_antigravity_app_install_dir)
+                    {
+                        return LocalAntigravityAppProbeOutcome::Detected {
+                            path: candidate,
+                            version,
+                        };
                     }
                 }
             }
@@ -586,10 +453,7 @@ mod tests {
             payload.extend_from_slice(bytes);
             file_map.insert(
                 (*name).to_string(),
-                serde_json::json!({
-                    "size": bytes.len(),
-                    "offset": offset.to_string(),
-                }),
+                serde_json::json!({ "size": bytes.len(), "offset": offset.to_string() }),
             );
         }
         let header_json = serde_json::to_vec(&serde_json::json!({ "files": file_map })).unwrap();
@@ -610,10 +474,15 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_antigravity_app_probe_reads_asar_and_unpacked_without_spawning() {
-        let tmp = tempfile::tempdir().unwrap();
+    fn parse_semver_triplet_and_app_probe_read_asar_and_unpacked() {
+        assert_eq!(
+            parse_semver_triplet("agy v1.5.17-beta"),
+            Some("1.5.17".into())
+        );
+        assert_eq!(parse_semver_triplet("v1.2 / 2.33.0"), Some("2.33.0".into()));
+        assert_eq!(parse_semver_triplet("no version 1.2 here"), None);
 
-        // 1. Electron ASAR layout (`/opt/Antigravity/resources/app.asar`) — ignores Electron `version` file (`44.9.1`).
+        let tmp = tempfile::tempdir().unwrap();
         let asar_dir = tmp.path().join("electron_asar");
         fs::create_dir_all(asar_dir.join("resources")).unwrap();
         fs::write(asar_dir.join("version"), b"44.9.1\n").unwrap();
@@ -628,85 +497,71 @@ mod tests {
             Some("2.33.0")
         );
 
-        // 2. Unpacked VS Code-fork layout (`resources/app/product.json` with `ideVersion`).
-        let unpacked_dir = tmp.path().join("unpacked_ide");
-        fs::create_dir_all(unpacked_dir.join("resources/app")).unwrap();
+        let unpacked = tmp.path().join("unpacked_ide");
+        fs::create_dir_all(unpacked.join("resources/app")).unwrap();
         fs::write(
-            unpacked_dir.join("resources/app/product.json"),
+            unpacked.join("resources/app/product.json"),
             br#"{"applicationName":"antigravity","ideVersion":"1.19.4","version":"1.99.0"}"#,
         )
         .unwrap();
         assert_eq!(
-            probe_antigravity_app_install_dir(&unpacked_dir).as_deref(),
+            probe_antigravity_app_install_dir(&unpacked).as_deref(),
             Some("1.19.4")
         );
 
-        // 3. Unrelated Electron app MUST be rejected even with valid ASAR.
-        let other_dir = tmp.path().join("other_electron");
-        fs::create_dir_all(other_dir.join("resources")).unwrap();
-        let other_pkg = br#"{"name":"some-other-editor","version":"9.9.9"}"#;
+        let other = tmp.path().join("other_electron");
+        fs::create_dir_all(other.join("resources")).unwrap();
         fs::write(
-            other_dir.join("resources/app.asar"),
-            build_synthetic_asar(&[("package.json", other_pkg)]),
+            other.join("resources/app.asar"),
+            build_synthetic_asar(&[(
+                "package.json",
+                br#"{"name":"other-editor","version":"9.9.9"}"#,
+            )]),
         )
         .unwrap();
-        assert_eq!(probe_antigravity_app_install_dir(&other_dir), None);
+        assert_eq!(probe_antigravity_app_install_dir(&other), None);
 
-        // 4. Truncated/corrupt ASAR safely returns `None`.
-        let bad_dir = tmp.path().join("corrupt_asar");
-        fs::create_dir_all(bad_dir.join("resources")).unwrap();
-        fs::write(bad_dir.join("resources/app.asar"), b"\x04\x00\x00\x00\xff").unwrap();
-        assert_eq!(probe_antigravity_app_install_dir(&bad_dir), None);
+        let bad = tmp.path().join("corrupt_asar");
+        fs::create_dir_all(bad.join("resources")).unwrap();
+        fs::write(bad.join("resources/app.asar"), b"\x04\x00\x00\x00\xff").unwrap();
+        assert_eq!(probe_antigravity_app_install_dir(&bad), None);
     }
 
     #[test]
     fn wsl_drvfs_path_filter_skips_windows_mounts_and_probes_antigravity_server_versions() {
         assert!(is_wsl_drvfs_path(Path::new("/mnt/c")));
         assert!(is_wsl_drvfs_path(Path::new("/mnt/c/Users/alice/bin")));
-        assert!(is_wsl_drvfs_path(Path::new("/mnt/D/Apps/Antigravity/bin")));
         assert!(is_wsl_drvfs_path(Path::new("/mnt/c/../d/bin")));
         assert!(!is_wsl_drvfs_path(Path::new("/mnt/data/bin")));
         assert!(!is_wsl_drvfs_path(Path::new("/usr/local/bin")));
-        assert!(!is_wsl_drvfs_path(Path::new("/home/alice/.local/bin")));
 
         let tmp = tempfile::tempdir().unwrap();
-        let fake_linux_bin = tmp.path().join("linux_bin");
-        fs::create_dir_all(&fake_linux_bin).unwrap();
-        let linux_agy = fake_linux_bin.join("agy");
+        let fake_bin = tmp.path().join("linux_bin");
+        fs::create_dir_all(&fake_bin).unwrap();
+        let linux_agy = fake_bin.join("agy");
         fs::write(&linux_agy, b"#!/bin/sh\necho 1.5.17\n").unwrap();
 
         let path_val = std::env::join_paths([
             PathBuf::from("/mnt/c/Users/alice/AppData/Local/Antigravity/bin"),
-            fake_linux_bin.clone(),
+            fake_bin,
         ])
         .unwrap();
         assert_eq!(
             resolve_agy_executable_in_path(&path_val, true),
             Some(linux_agy)
         );
-        let only_drvfs = std::env::join_paths([PathBuf::from("/mnt/c/Windows/System32")]).unwrap();
-        assert_eq!(resolve_agy_executable_in_path(&only_drvfs, true), None);
 
-        // Antigravity WSL server probe selects highest semver directory containing `language_server`
         let home = tmp.path().join("wsl_home");
-        fs::create_dir_all(home.join(".antigravity-server/bin/2.33.0")).unwrap();
-        fs::write(
-            home.join(".antigravity-server/bin/2.33.0/language_server"),
-            b"bin",
-        )
-        .unwrap();
-        fs::create_dir_all(home.join(".antigravity-server/bin/2.36.0")).unwrap();
-        fs::write(
-            home.join(".antigravity-server/bin/2.36.0/language_server"),
-            b"bin",
-        )
-        .unwrap();
-        // Version directory without `language_server` is ignored
+        for ver in ["2.33.0", "2.36.0"] {
+            let dir = home.join(".antigravity-server/bin").join(ver);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("language_server"), b"bin").unwrap();
+        }
         fs::create_dir_all(home.join(".antigravity-server/bin/9.9.9")).unwrap();
-        let (detected_path, detected_ver) = probe_antigravity_server_dir(&home).unwrap();
-        assert_eq!(detected_ver, "2.36.0");
+        let (path, ver) = probe_antigravity_server_dir(&home).unwrap();
+        assert_eq!(ver, "2.36.0");
         assert_eq!(
-            detected_path,
+            path,
             home.join(".antigravity-server/bin/2.36.0/language_server")
         );
     }

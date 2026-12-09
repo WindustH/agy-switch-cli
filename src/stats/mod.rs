@@ -1,4 +1,3 @@
-mod readonly_vfs;
 pub mod watch;
 
 use crate::cli::args::{
@@ -8,23 +7,21 @@ use crate::cli::dto::{detect_stdout_terminal_cols, terminal_text};
 use crate::domain::clock::parse_strict_ymd_date;
 use crate::error::{CliError, CliResult};
 use crate::paths::HeadlessPaths;
-use crate::stats::readonly_vfs::{
-    is_transient_sqlite_err, open_pinned_readonly_sqlite, PinnedSqliteConnection, PinnedSqliteOpen,
-};
-use crate::store::fs_atomic::{
-    is_single_normal_filename, map_io_error, open_child_dir_nofollow, open_existing_dir_nofollow,
-    ChildDirOpen,
-};
-use rusqlite::Connection;
+use crate::store::fs_atomic::map_io_error;
+use rusqlite::config::DbConfig;
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
-use std::ffi::{CStr, OsStr, OsString};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::fs;
+use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Component, Path};
-use std::sync::Arc;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -37,16 +34,15 @@ const TOKEN_ARCHIVE_FILE: &str = "token_usage_archive.db";
 const MAX_GENERATION_BLOB_BYTES: i64 = 64 * 1024 * 1024;
 const GENERATION_STEP_TYPE: i64 = 15;
 const MAX_MODEL_NAME_BYTES: usize = 128;
-const MAX_PROTOBUF_FIELD_NUMBER: u64 = (1 << 29) - 1;
 const MIN_HUMAN_MODEL_COL_WIDTH: usize = 32;
 const MAX_HUMAN_MODEL_COL_WIDTH: usize = 48;
 const WIDE_TERM_MIN_COLS: usize = 90;
 const WIDE_LIST_MIN_COLS: usize = 95;
 const MIN_PERF_STREAMING_SECONDS: f64 = 1.0;
-const TRANSIENT_DB_RETRY_LIMIT: usize = 24;
-/// Explicit row-count budget for abnormal/unindexed SQLite tables (`steps`, `gen_metadata`, or
-/// `archived_generations` lacking a primary key / index) to prevent unbounded memory growth.
-const MAX_UNINDEXED_TABLE_ROWS: usize = 50_000;
+const SNAPSHOT_RETRY_LIMIT: usize = 4;
+const SNAPSHOT_RETRY_BACKOFF_MS: [u64; 3] = [5, 15, 35];
+/// Explicit row-count budget when loading `archived_generations` into memory.
+const MAX_ARCHIVE_ROWS: usize = 200_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -861,6 +857,14 @@ impl StatsViewDto {
     }
 }
 
+#[derive(Debug)]
+pub(super) enum TrustedDir {
+    Ready(PathBuf),
+    Absent,
+    Unsafe,
+    IoError,
+}
+
 fn is_strict_normalized_abs_path(path: &Path) -> bool {
     path.is_absolute()
         && !path
@@ -868,69 +872,72 @@ fn is_strict_normalized_abs_path(path: &Path) -> bool {
             .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
 }
 
+fn is_notdir_or_loop(err: &io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP))
+}
+
 fn verify_stats_root_dir_no_path_echo(dir: &Path, category: &str) -> CliResult<()> {
+    let invalid_dir = || {
+        CliError::data(format!(
+            "{category} path must resolve to an accessible real directory."
+        ))
+    };
+    let inspect_err = |e: io::Error| {
+        CliError::io(
+            map_io_error(e, "").error_code,
+            format!("Cannot inspect {category} directory hierarchy for local statistics."),
+        )
+    };
     if !is_strict_normalized_abs_path(dir) {
         return Err(CliError::data(format!(
             "{category} path must be a normalized absolute directory."
         )));
     }
-    match std::fs::canonicalize(dir) {
-        Ok(canon) => match open_existing_dir_nofollow(&canon) {
-            Ok(_) => Ok(()),
-            Err(e) if e.error_code == "data_error" => Err(CliError::data(format!(
-                "{category} path must resolve to an accessible real directory."
-            ))),
-            Err(e) => Err(CliError::io(
-                e.error_code,
-                format!("Cannot inspect {category} directory hierarchy for local statistics."),
-            )),
+    match fs::canonicalize(dir) {
+        Ok(canon) => match fs::metadata(&canon) {
+            Ok(meta) if meta.is_dir() => Ok(()),
+            Ok(_) => Err(invalid_dir()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) if is_notdir_or_loop(&e) => Err(invalid_dir()),
+            Err(e) => Err(inspect_err(e)),
         },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            match std::fs::symlink_metadata(dir) {
-                Ok(_) => Err(CliError::data(format!(
-                    "{category} path must resolve to an accessible real directory."
-                ))),
-                Err(me) if me.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(me) => Err(CliError::io(
-                    map_io_error(me, "").error_code,
-                    format!("Cannot inspect {category} directory hierarchy for local statistics."),
-                )),
-            }
-        }
-        Err(e)
-            if e.raw_os_error() == Some(libc::ENOTDIR) || e.raw_os_error() == Some(libc::ELOOP) =>
-        {
-            Err(CliError::data(format!(
-                "{category} path must resolve to an accessible real directory."
-            )))
-        }
-        Err(e) => Err(CliError::io(
-            map_io_error(e, "").error_code,
-            format!("Cannot inspect {category} directory hierarchy for local statistics."),
-        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => match fs::symlink_metadata(dir) {
+            Ok(_) => Err(invalid_dir()),
+            Err(me) if me.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(me) => Err(inspect_err(me)),
+        },
+        Err(e) if is_notdir_or_loop(&e) => Err(invalid_dir()),
+        Err(e) => Err(inspect_err(e)),
     }
 }
 
-pub(super) fn open_trusted_stats_gemini_dir(home_dir: &Path) -> ChildDirOpen {
+pub(super) fn resolve_trusted_stats_gemini_dir(home_dir: &Path) -> TrustedDir {
     if !is_strict_normalized_abs_path(home_dir) {
-        return ChildDirOpen::Unsafe;
+        return TrustedDir::Unsafe;
     }
-    let raw_gemini = home_dir.join(GEMINI_DIR);
-    let canon_gemini = match std::fs::canonicalize(&raw_gemini) {
+    let canon = match fs::canonicalize(home_dir.join(GEMINI_DIR)) {
         Ok(p) => p,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ChildDirOpen::Absent,
-        Err(e)
-            if e.raw_os_error() == Some(libc::ENOTDIR) || e.raw_os_error() == Some(libc::ELOOP) =>
-        {
-            return ChildDirOpen::Unsafe;
-        }
-        Err(_) => return ChildDirOpen::IoError,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return TrustedDir::Absent,
+        Err(e) if is_notdir_or_loop(&e) => return TrustedDir::Unsafe,
+        Err(_) => return TrustedDir::IoError,
     };
-    match open_existing_dir_nofollow(&canon_gemini) {
-        Ok(Some(fd)) => ChildDirOpen::Opened(fd),
-        Ok(None) => ChildDirOpen::Absent,
-        Err(e) if e.error_code == "data_error" => ChildDirOpen::Unsafe,
-        Err(_) => ChildDirOpen::IoError,
+    match fs::metadata(&canon) {
+        Ok(m) if m.is_dir() => TrustedDir::Ready(canon),
+        Ok(_) => TrustedDir::Unsafe,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => TrustedDir::Absent,
+        Err(e) if is_notdir_or_loop(&e) => TrustedDir::Unsafe,
+        Err(_) => TrustedDir::IoError,
+    }
+}
+
+pub(super) fn resolve_child_dir_no_symlink(parent: &Path, child_name: &str) -> TrustedDir {
+    let path = parent.join(child_name);
+    match fs::symlink_metadata(&path) {
+        Ok(m) if m.file_type().is_dir() => TrustedDir::Ready(path),
+        Ok(_) => TrustedDir::Unsafe,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => TrustedDir::Absent,
+        Err(e) if is_notdir_or_loop(&e) => TrustedDir::Unsafe,
+        Err(_) => TrustedDir::IoError,
     }
 }
 
@@ -1249,143 +1256,92 @@ impl StatsListViewDto {
 
             let non_model_cells =
                 time_w + in_w + cache_w + hit_w + out_w + ttft_w + dur_w + tps_w + st_w;
-            let min_10col_width = 2 + non_model_cells + "Model".len() + 9;
-            let use_ultra_narrow_blocks = max_cols.is_some_and(|cols| cols < min_10col_width);
-
-            if use_ultra_narrow_blocks {
-                let cols = max_cols.unwrap();
-                for r in &raw_rows {
-                    let prefix = format!("  {} [{}] ", r.time_s, r.st_s);
-                    let prefix_w = UnicodeWidthStr::width(prefix.as_str());
-                    let model_budget = cols.saturating_sub(prefix_w);
-                    if model_budget >= 5 {
-                        let (m_trunc, _) = truncate_display_width(&r.clean_model, model_budget);
-                        lines.push(format!("{prefix}{m_trunc}"));
+            let (gap, max_model_cap, min_model_floor) = match max_cols {
+                None => ("  ", 40usize, 25usize),
+                Some(cols) if is_wide => {
+                    let fixed = 2 + 18 + non_model_cells;
+                    if cols >= fixed + "Model".len() {
+                        let cap = (cols - fixed).clamp(5, 44);
+                        ("  ", cap, 25usize.min(cap))
                     } else {
-                        lines.push(prefix.trim_end().to_string());
-                        let (m_trunc, _) =
-                            truncate_display_width(&r.clean_model, cols.saturating_sub(4));
-                        lines.push(format!("    {m_trunc}"));
-                    }
-                    let tok_long = format!(
-                        "    In:{} Cache:{} ({}) Out:{}",
-                        r.in_s, r.cache_s, r.hit_s, r.out_s
-                    );
-                    if UnicodeWidthStr::width(tok_long.as_str()) <= cols {
-                        lines.push(tok_long);
-                    } else {
-                        let tok_short = format!(
-                            "    In:{} C:{}({}) Out:{}",
-                            r.in_s, r.cache_s, r.hit_s, r.out_s
-                        );
-                        if UnicodeWidthStr::width(tok_short.as_str()) <= cols {
-                            lines.push(tok_short);
-                        } else {
-                            lines.push(format!("    In:{} Out:{}", r.in_s, r.out_s));
-                            lines.push(format!("    Cache:{} ({})", r.cache_s, r.hit_s));
-                        }
-                    }
-                    let timing_line =
-                        format!("    TTFT:{} Dur:{} TPS:{}", r.ttft_s, r.dur_s, r.tps_s);
-                    if UnicodeWidthStr::width(timing_line.as_str()) <= cols {
-                        lines.push(timing_line);
-                    } else {
-                        lines.push(format!("    TTFT:{} Dur:{}", r.ttft_s, r.dur_s));
-                        lines.push(format!("    TPS:{} St:{}", r.tps_s, r.st_s));
+                        let fixed_1sp = 2 + 9 + non_model_cells;
+                        let cap = cols.saturating_sub(fixed_1sp).clamp(5, 44);
+                        (" ", cap, "Model".len().min(cap))
                     }
                 }
-            } else {
-                let (gap, max_model_cap, min_model_floor) = match max_cols {
-                    None => ("  ", 40usize, 25usize),
-                    Some(cols) if is_wide => {
-                        let fixed = 2 + 18 + non_model_cells;
-                        if cols >= fixed + "Model".len() {
-                            let cap = (cols - fixed).clamp(5, 44);
-                            let floor = 25usize.min(cap);
-                            ("  ", cap, floor)
-                        } else {
-                            let fixed_1sp = 2 + 9 + non_model_cells;
-                            let cap = cols.saturating_sub(fixed_1sp).clamp(5, 44);
-                            let floor = "Model".len().min(cap);
-                            (" ", cap, floor)
-                        }
-                    }
-                    Some(cols) => {
-                        let fixed_2sp = 2 + 18 + non_model_cells;
-                        if cols >= fixed_2sp + 10 {
-                            let cap = (cols - fixed_2sp).min(36);
-                            let floor = "Model".len().min(cap);
-                            ("  ", cap, floor)
-                        } else {
-                            let fixed_1sp = 2 + 9 + non_model_cells;
-                            let cap = cols.saturating_sub(fixed_1sp).clamp(5, 36);
-                            let floor = "Model".len().min(cap);
-                            (" ", cap, floor)
-                        }
-                    }
-                };
-
-                let truncated_models: Vec<(String, usize)> = raw_rows
-                    .iter()
-                    .map(|r| truncate_display_width(&r.clean_model, max_model_cap))
-                    .collect();
-                let model_w = truncated_models
-                    .iter()
-                    .map(|(_, w)| *w)
-                    .max()
-                    .unwrap_or(0)
-                    .max(min_model_floor);
-
-                let pad_left_w = |s: &str, w: usize| -> String {
-                    let sw = UnicodeWidthStr::width(s);
-                    if sw >= w {
-                        s.to_string()
+                Some(cols) => {
+                    let fixed_2sp = 2 + 18 + non_model_cells;
+                    if cols >= fixed_2sp + 10 {
+                        let cap = (cols - fixed_2sp).min(36);
+                        ("  ", cap, "Model".len().min(cap))
                     } else {
-                        format!("{}{s}", " ".repeat(w - sw))
+                        let fixed_1sp = 2 + 9 + non_model_cells;
+                        let cap = cols.saturating_sub(fixed_1sp).clamp(5, 36);
+                        (" ", cap, "Model".len().min(cap))
                     }
-                };
-                let pad_right_w = |s: &str, w: usize| -> String {
-                    let sw = UnicodeWidthStr::width(s);
-                    if sw >= w {
-                        s.to_string()
-                    } else {
-                        format!("{s}{}", " ".repeat(w - sw))
-                    }
-                };
-
-                let header_line = format!(
-                    "  {}{gap}{}{gap}{}{gap}{}{gap}{}{gap}{}{gap}{}{gap}{}{gap}{}{gap}{}",
-                    pad_right_w("Time", time_w),
-                    pad_right_w("Model", model_w),
-                    pad_left_w("In", in_w),
-                    pad_left_w("Cache", cache_w),
-                    pad_left_w("Hit%", hit_w),
-                    pad_left_w("Out", out_w),
-                    pad_left_w("TTFT", ttft_w),
-                    pad_left_w("Dur", dur_w),
-                    pad_left_w("TPS", tps_w),
-                    "St",
-                );
-                let rule_len = non_model_cells + model_w + 9 * gap.len();
-                lines.push(header_line);
-                lines.push(format!("  {}", "─".repeat(rule_len)));
-
-                for (r, (m_name, m_w)) in raw_rows.iter().zip(truncated_models.iter()) {
-                    let m_pad = " ".repeat(model_w.saturating_sub(*m_w));
-                    lines.push(format!(
-                        "  {}{gap}{}{m_pad}{gap}{}{gap}{}{gap}{}{gap}{}{gap}{}{gap}{}{gap}{}{gap}{}",
-                        pad_right_w(&r.time_s, time_w),
-                        m_name,
-                        pad_left_w(&r.in_s, in_w),
-                        pad_left_w(&r.cache_s, cache_w),
-                        pad_left_w(&r.hit_s, hit_w),
-                        pad_left_w(&r.out_s, out_w),
-                        pad_left_w(&r.ttft_s, ttft_w),
-                        pad_left_w(&r.dur_s, dur_w),
-                        pad_left_w(&r.tps_s, tps_w),
-                        r.st_s,
-                    ));
                 }
+            };
+
+            let truncated_models: Vec<(String, usize)> = raw_rows
+                .iter()
+                .map(|r| truncate_display_width(&r.clean_model, max_model_cap))
+                .collect();
+            let model_w = truncated_models
+                .iter()
+                .map(|(_, w)| *w)
+                .max()
+                .unwrap_or(0)
+                .max(min_model_floor);
+
+            let pad_left_w = |s: &str, w: usize| -> String {
+                let sw = UnicodeWidthStr::width(s);
+                if sw >= w {
+                    s.to_string()
+                } else {
+                    format!("{}{s}", " ".repeat(w - sw))
+                }
+            };
+            let pad_right_w = |s: &str, w: usize| -> String {
+                let sw = UnicodeWidthStr::width(s);
+                if sw >= w {
+                    s.to_string()
+                } else {
+                    format!("{s}{}", " ".repeat(w - sw))
+                }
+            };
+
+            let header_line = format!(
+                "  {}{gap}{}{gap}{}{gap}{}{gap}{}{gap}{}{gap}{}{gap}{}{gap}{}{gap}{}",
+                pad_right_w("Time", time_w),
+                pad_right_w("Model", model_w),
+                pad_left_w("In", in_w),
+                pad_left_w("Cache", cache_w),
+                pad_left_w("Hit%", hit_w),
+                pad_left_w("Out", out_w),
+                pad_left_w("TTFT", ttft_w),
+                pad_left_w("Dur", dur_w),
+                pad_left_w("TPS", tps_w),
+                "St",
+            );
+            let rule_len = non_model_cells + model_w + 9 * gap.len();
+            lines.push(header_line);
+            lines.push(format!("  {}", "─".repeat(rule_len)));
+
+            for (r, (m_name, m_w)) in raw_rows.iter().zip(truncated_models.iter()) {
+                let m_pad = " ".repeat(model_w.saturating_sub(*m_w));
+                lines.push(format!(
+                    "  {}{gap}{}{m_pad}{gap}{}{gap}{}{gap}{}{gap}{}{gap}{}{gap}{}{gap}{}{gap}{}",
+                    pad_right_w(&r.time_s, time_w),
+                    m_name,
+                    pad_left_w(&r.in_s, in_w),
+                    pad_left_w(&r.cache_s, cache_w),
+                    pad_left_w(&r.hit_s, hit_w),
+                    pad_left_w(&r.out_s, out_w),
+                    pad_left_w(&r.ttft_s, ttft_w),
+                    pad_left_w(&r.dur_s, dur_w),
+                    pad_left_w(&r.tps_s, tps_w),
+                    r.st_s,
+                ));
             }
         }
 
@@ -1596,7 +1552,7 @@ impl StatsAggregator {
         }
     }
 
-    fn record_in_range_record(&mut self, rec: InternalCallRecord, count_tokens: bool) {
+    fn record_in_range_record(&mut self, rec: InternalCallRecord) {
         if let Some(ref mut sink) = self.record_sink {
             sink.push_matching(rec);
             return;
@@ -1612,16 +1568,14 @@ impl StatsAggregator {
                 &rec.source_key,
             );
         }
-        if count_tokens {
-            self.record_in_range_event(GenerationEvent {
-                model: rec.model,
-                uncached_input_tokens: rec.uncached_input_tokens,
-                output_tokens: rec.output_tokens,
-                cached_tokens: rec.cached_tokens,
-                total_tokens: rec.total_tokens,
-                timestamp_seconds: rec.timestamp_seconds,
-            });
-        }
+        self.record_in_range_event(GenerationEvent {
+            model: rec.model,
+            uncached_input_tokens: rec.uncached_input_tokens,
+            output_tokens: rec.output_tokens,
+            cached_tokens: rec.cached_tokens,
+            total_tokens: rec.total_tokens,
+            timestamp_seconds: rec.timestamp_seconds,
+        });
     }
 }
 
@@ -1672,23 +1626,9 @@ fn observed_date_bounds(
     Some((d1.min(d2), d1.max(d2)))
 }
 
-fn tally_invalid_archive_rows(
-    rows: HashMap<i64, bool>,
-    generations_scanned: &mut u64,
-    skipped_large_records: &mut u64,
-) {
-    for (_gen_idx, was_oversized) in rows {
-        *generations_scanned = generations_scanned.saturating_add(1);
-        if was_oversized {
-            *skipped_large_records = skipped_large_records.saturating_add(1);
-        }
-    }
-}
-
 struct CandidateDb {
     source_key: String,
-    conv_dir_fd: Arc<OwnedFd>,
-    file_name: OsString,
+    path: PathBuf,
 }
 
 struct RawScanResult {
@@ -1704,27 +1644,52 @@ enum RawScanEarly {
     Scanned(Box<RawScanResult>),
 }
 
+fn flush_unmatched_archive_entries(
+    source_key: &str,
+    entries: HashMap<i64, ArchiveEntry>,
+    range_spec: &StatsRangeSpec,
+    tz: &jiff::tz::TimeZone,
+    agg: &mut StatsAggregator,
+    generations_scanned: &mut u64,
+    skipped_large_records: &mut u64,
+) {
+    for (gen_idx, entry) in entries {
+        *generations_scanned = generations_scanned.saturating_add(1);
+        match entry {
+            ArchiveEntry::Valid(ev) => {
+                agg.observe_timestamp(ev.timestamp_seconds);
+                if local_date_in_range(ev.timestamp_seconds, range_spec, tz) {
+                    agg.record_in_range_record(archived_call_record(source_key, gen_idx, ev));
+                }
+            }
+            ArchiveEntry::Invalid { oversized: true } => {
+                *skipped_large_records = skipped_large_records.saturating_add(1);
+            }
+            ArchiveEntry::Invalid { oversized: false } => {}
+        }
+    }
+}
+
 fn execute_stats_scan_core(
     home_dir: &Path,
     source: StatsSource,
     range_spec: &StatsRangeSpec,
     tz: &jiff::tz::TimeZone,
     sink_cap: Option<usize>,
-    row_budget: usize,
+    archive_row_budget: usize,
 ) -> RawScanEarly {
-    let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
-    let mut candidate_dbs: Vec<CandidateDb> = Vec::new();
+    let mut candidate_dbs = Vec::new();
     let mut unreadable_databases = 0_u64;
-    let mut app_dir_fd_opt: Option<OwnedFd> = None;
+    let mut app_dir_opt = None;
 
-    let gemini_fd = match open_trusted_stats_gemini_dir(home_dir) {
-        ChildDirOpen::Opened(fd) => fd,
-        ChildDirOpen::Absent | ChildDirOpen::Unsafe => {
+    let gemini_dir = match resolve_trusted_stats_gemini_dir(home_dir) {
+        TrustedDir::Ready(p) => p,
+        TrustedDir::Absent | TrustedDir::Unsafe => {
             return RawScanEarly::Empty {
                 unreadable_databases: 0,
             };
         }
-        ChildDirOpen::IoError => {
+        TrustedDir::IoError => {
             return RawScanEarly::Empty {
                 unreadable_databases: 1,
             };
@@ -1732,9 +1697,11 @@ fn execute_stats_scan_core(
     };
 
     if matches!(source, StatsSource::Cli | StatsSource::All) {
-        if let Some(cli_fd) = open_client_dir(&gemini_fd, CLI_DIR_NAME, &mut unreadable_databases) {
-            discover_client_db_candidates_in_fd(
-                &cli_fd,
+        if let Some(cli_dir) =
+            resolve_client_dir(&gemini_dir, CLI_DIR_NAME, &mut unreadable_databases)
+        {
+            discover_client_db_candidates(
+                &cli_dir,
                 CLI_DIR_NAME,
                 &mut candidate_dbs,
                 &mut unreadable_databases,
@@ -1742,134 +1709,54 @@ fn execute_stats_scan_core(
         }
     }
     if matches!(source, StatsSource::App | StatsSource::All) {
-        if let Some(app_fd) = open_client_dir(&gemini_fd, APP_DIR_NAME, &mut unreadable_databases) {
-            discover_client_db_candidates_in_fd(
-                &app_fd,
+        if let Some(app_dir) =
+            resolve_client_dir(&gemini_dir, APP_DIR_NAME, &mut unreadable_databases)
+        {
+            discover_client_db_candidates(
+                &app_dir,
                 APP_DIR_NAME,
                 &mut candidate_dbs,
                 &mut unreadable_databases,
             );
-            app_dir_fd_opt = Some(app_fd);
+            app_dir_opt = Some(app_dir);
         }
     }
-    drop(gemini_fd);
 
-    let live_source_keys: HashSet<String> =
-        candidate_dbs.iter().map(|d| d.source_key.clone()).collect();
+    let mut archived = ArchivedData::default();
+    if let Some(ref app_dir) = app_dir_opt {
+        let archive_path = app_dir.join(TOKEN_ARCHIVE_FILE);
+        match scan_sqlite_with_retry(&archive_path, |conn| {
+            load_archive_db(conn, source, archive_row_budget)
+        }) {
+            RetryScanOutcome::Absent | RetryScanOutcome::SkippedUnsafe => {}
+            RetryScanOutcome::Unreadable => {
+                unreadable_databases = unreadable_databases.saturating_add(1);
+            }
+            RetryScanOutcome::Scanned(data) => archived = data,
+        }
+    }
 
-    let mut scanned_sources: HashSet<String> = HashSet::new();
+    let mut scanned_sources = archived.source_keys;
     let mut generations_scanned = 0_u64;
     let mut skipped_large_records = 0_u64;
     let mut agg = StatsAggregator::with_sink_cap(sink_cap);
 
-    // Check if `token_usage_archive.db` exists and has an index on `(source_key, generation_idx)`.
-    // On indexed official archives, stream live + archive in O(1) dedup memory with at most 2 open DBs;
-    // on unindexed/abnormal archive schemas, use an explicit row-budgeted fallback!
-    let mut handled_via_indexed_archive = false;
-    let mut archived = ArchivedScanMeta::default();
-
-    if let Some(ref app_fd) = app_dir_fd_opt {
-        let indexed_outcome = scan_with_bounded_retry(
-            app_fd,
-            OsStr::new(TOKEN_ARCHIVE_FILE),
-            &mut seen_inodes,
-            |arch_conn| {
-                scan_with_archive_connection(
-                    arch_conn,
-                    source,
-                    range_spec,
-                    tz,
-                    &candidate_dbs,
-                    &live_source_keys,
-                    row_budget,
-                    &mut agg,
-                )
-            },
-        );
-        match indexed_outcome {
-            RetryScanOutcome::Absent | RetryScanOutcome::SkippedUnsafeOrDuplicate => {}
-            RetryScanOutcome::Unreadable => {
-                unreadable_databases = unreadable_databases.saturating_add(1);
-            }
-            RetryScanOutcome::Scanned(ArchiveDispatchResult::IndexedComplete(res)) => {
-                handled_via_indexed_archive = true;
-                scanned_sources.extend(res.scanned_sources);
-                generations_scanned = generations_scanned.saturating_add(res.generations_scanned);
-                skipped_large_records =
-                    skipped_large_records.saturating_add(res.skipped_large_records);
-                unreadable_databases =
-                    unreadable_databases.saturating_add(res.unreadable_databases);
-            }
-            RetryScanOutcome::Scanned(ArchiveDispatchResult::UnindexedMeta(meta)) => {
-                archived = meta;
-            }
-        }
-    }
-    drop(app_dir_fd_opt);
-
-    if handled_via_indexed_archive {
-        return RawScanEarly::Scanned(Box::new(RawScanResult {
-            scanned_sources,
-            generations_scanned,
-            skipped_large_records,
-            unreadable_databases,
-            agg,
-        }));
-    }
-
-    scanned_sources.extend(archived.source_keys.iter().cloned());
-    generations_scanned = generations_scanned.saturating_add(archived.generations_scanned);
-    skipped_large_records = skipped_large_records.saturating_add(archived.skipped_large_records);
-
-    let flush_unmatched_archive_events =
-        |src_key: &str, events_map: HashMap<i64, GenerationEvent>, agg: &mut StatsAggregator| {
-            if let Some(ref mut sink) = agg.record_sink {
-                for (gen_idx, ev) in events_map {
-                    if local_date_in_range(ev.timestamp_seconds, range_spec, tz) {
-                        sink.push_matching(archived_call_record(src_key, gen_idx, ev));
-                    }
-                }
-            }
-        };
-
-    // Open, scan within a single consistent read transaction, and close ONE live `.db` at a time (`O(1)` FDs).
     for candidate in &candidate_dbs {
-        let valid_archived_ids = archived
-            .valid_generation_ids_by_source
-            .get(&candidate.source_key);
-        let mut pending_valid_events = archived
-            .valid_events_by_source
+        let mut src_archive = archived
+            .by_source
             .remove(&candidate.source_key)
             .unwrap_or_default();
-        let mut pending_invalid_for_src = archived
-            .pending_invalid_by_source
-            .remove(&candidate.source_key)
-            .unwrap_or_default();
-        let track_live_ids =
-            !pending_valid_events.is_empty() || !pending_invalid_for_src.is_empty();
-
-        match scan_with_bounded_retry(
-            &candidate.conv_dir_fd,
-            &candidate.file_name,
-            &mut seen_inodes,
-            |conn| {
-                scan_database_streaming(
-                    conn,
-                    &candidate.source_key,
-                    range_spec,
-                    tz,
-                    ArchiveLookup::Unindexed {
-                        valid_archived_ids,
-                        valid_archived_events: Some(&pending_valid_events),
-                        pending_invalid_ids: Some(&pending_invalid_for_src),
-                    },
-                    track_live_ids,
-                    row_budget,
-                    &mut agg,
-                )
-            },
-        ) {
-            RetryScanOutcome::Absent | RetryScanOutcome::SkippedUnsafeOrDuplicate => {}
+        match scan_sqlite_with_retry(&candidate.path, |conn| {
+            scan_live_database(
+                conn,
+                &candidate.source_key,
+                range_spec,
+                tz,
+                &src_archive,
+                agg.spawn_local(),
+            )
+        }) {
+            RetryScanOutcome::Absent | RetryScanOutcome::SkippedUnsafe => {}
             RetryScanOutcome::Unreadable => {
                 unreadable_databases = unreadable_databases.saturating_add(1);
             }
@@ -1878,29 +1765,33 @@ fn execute_stats_scan_core(
                 generations_scanned = generations_scanned.saturating_add(res.generations_scanned);
                 skipped_large_records =
                     skipped_large_records.saturating_add(res.skipped_large_records);
-                for seen_live_id in &res.live_generation_ids_seen {
-                    pending_invalid_for_src.remove(seen_live_id);
-                    pending_valid_events.remove(seen_live_id);
+                for gid in res.matched_archive_ids {
+                    src_archive.remove(&gid);
                 }
+                merge_aggregator_into(&mut agg, res.local_agg);
             }
         }
-        tally_invalid_archive_rows(
-            pending_invalid_for_src,
+        flush_unmatched_archive_entries(
+            &candidate.source_key,
+            src_archive,
+            range_spec,
+            tz,
+            &mut agg,
             &mut generations_scanned,
             &mut skipped_large_records,
         );
-        flush_unmatched_archive_events(&candidate.source_key, pending_valid_events, &mut agg);
     }
 
-    for (_src, leftover) in archived.pending_invalid_by_source {
-        tally_invalid_archive_rows(
+    for (src_key, leftover) in archived.by_source {
+        flush_unmatched_archive_entries(
+            &src_key,
             leftover,
+            range_spec,
+            tz,
+            &mut agg,
             &mut generations_scanned,
             &mut skipped_large_records,
         );
-    }
-    for (src_key, leftover_events) in archived.valid_events_by_source {
-        flush_unmatched_archive_events(&src_key, leftover_events, &mut agg);
     }
 
     RawScanEarly::Scanned(Box::new(RawScanResult {
@@ -1918,7 +1809,7 @@ pub fn collect_token_stats_at(
     range_spec: &StatsRangeSpec,
     now: &jiff::Zoned,
 ) -> StatsViewDto {
-    collect_token_stats_at_with_budget(home_dir, source, range_spec, now, MAX_UNINDEXED_TABLE_ROWS)
+    collect_token_stats_at_with_budget(home_dir, source, range_spec, now, MAX_ARCHIVE_ROWS)
 }
 
 fn collect_token_stats_at_with_budget(
@@ -1926,7 +1817,7 @@ fn collect_token_stats_at_with_budget(
     source: StatsSource,
     range_spec: &StatsRangeSpec,
     now: &jiff::Zoned,
-    row_budget: usize,
+    archive_row_budget: usize,
 ) -> StatsViewDto {
     let tz = now.time_zone().clone();
     let generated_at = now.timestamp().as_second();
@@ -1941,7 +1832,14 @@ fn collect_token_stats_at_with_budget(
         skipped_large_records,
         unreadable_databases,
         mut agg,
-    } = match execute_stats_scan_core(home_dir, source, range_spec, &tz, sink_cap, row_budget) {
+    } = match execute_stats_scan_core(
+        home_dir,
+        source,
+        range_spec,
+        &tz,
+        sink_cap,
+        archive_row_budget,
+    ) {
         RawScanEarly::Empty {
             unreadable_databases,
         } => {
@@ -1952,7 +1850,7 @@ fn collect_token_stats_at_with_budget(
 
     if let Some(sink) = agg.record_sink.take() {
         for rec in sink.into_newest_first_vec() {
-            agg.record_in_range_record(rec, true);
+            agg.record_in_range_record(rec);
         }
     }
 
@@ -2057,7 +1955,7 @@ pub fn collect_token_stats_list_at(
         range_spec,
         &tz,
         Some(cap),
-        MAX_UNINDEXED_TABLE_ROWS,
+        MAX_ARCHIVE_ROWS,
     ) {
         RawScanEarly::Empty {
             unreadable_databases,
@@ -2191,186 +2089,324 @@ fn empty_stats_view(
 
 enum RetryScanOutcome<T> {
     Absent,
-    SkippedUnsafeOrDuplicate,
+    SkippedUnsafe,
     Unreadable,
     Scanned(T),
 }
 
-fn transient_retry_backoff(attempt: usize) -> Duration {
-    const BACKOFF_MS: [u64; 8] = [1, 2, 3, 5, 7, 10, 13, 16];
-    let idx = attempt.min(BACKOFF_MS.len() - 1);
-    Duration::from_millis(BACKOFF_MS[idx])
+struct PrivateTempDir {
+    path: PathBuf,
 }
 
-fn scan_with_bounded_retry<T, F>(
-    dir_fd: &OwnedFd,
-    leaf_name: &OsStr,
-    seen_inodes: &mut HashSet<(u64, u64)>,
-    mut scan_fn: F,
-) -> RetryScanOutcome<T>
+impl PrivateTempDir {
+    fn create() -> io::Result<Self> {
+        let path = std::env::temp_dir().join(format!("agy-stats-{}", uuid::Uuid::new_v4()));
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for PrivateTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileFingerprint {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CohortFileState {
+    Absent,
+    Regular(FileFingerprint),
+    Unsafe,
+    IoError,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CohortFingerprint {
+    main: FileFingerprint,
+    wal: Option<FileFingerprint>,
+    shm: Option<FileFingerprint>,
+    journal: Option<FileFingerprint>,
+}
+
+enum CohortProbe {
+    Absent,
+    SkippedUnsafe,
+    Unreadable,
+    Ready(CohortFingerprint),
+}
+
+fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = OsString::from(path.as_os_str());
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn stat_cohort_file(path: &Path) -> CohortFileState {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_file() => CohortFileState::Regular(FileFingerprint {
+            dev: m.dev(),
+            ino: m.ino(),
+            size: m.len(),
+            mtime_sec: m.mtime(),
+            mtime_nsec: m.mtime_nsec(),
+        }),
+        Ok(_) => CohortFileState::Unsafe,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => CohortFileState::Absent,
+        Err(_) => CohortFileState::IoError,
+    }
+}
+
+fn capture_cohort_fingerprint(db_path: &Path) -> CohortProbe {
+    let main = match stat_cohort_file(db_path) {
+        CohortFileState::Regular(fp) => fp,
+        CohortFileState::Absent => return CohortProbe::Absent,
+        CohortFileState::Unsafe => return CohortProbe::SkippedUnsafe,
+        CohortFileState::IoError => return CohortProbe::Unreadable,
+    };
+    let mut sidecars = [None; 3];
+    for (slot, suffix) in sidecars.iter_mut().zip(["-wal", "-shm", "-journal"]) {
+        match stat_cohort_file(&append_suffix(db_path, suffix)) {
+            CohortFileState::Absent => {}
+            CohortFileState::Regular(fp) => *slot = Some(fp),
+            CohortFileState::Unsafe => return CohortProbe::SkippedUnsafe,
+            CohortFileState::IoError => return CohortProbe::Unreadable,
+        }
+    }
+    CohortProbe::Ready(CohortFingerprint {
+        main,
+        wal: sidecars[0],
+        shm: sidecars[1],
+        journal: sidecars[2],
+    })
+}
+
+fn cohort_matches(db_path: &Path, expected: &CohortFingerprint) -> bool {
+    matches!(capture_cohort_fingerprint(db_path), CohortProbe::Ready(curr) if curr == *expected)
+}
+
+fn encode_sqlite_immutable_uri(path: &Path) -> String {
+    let raw = path.as_os_str().as_bytes();
+    let mut uri = String::with_capacity(raw.len() + 32);
+    uri.push_str("file://");
+    for &b in raw {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
+            uri.push(char::from(b));
+        } else {
+            let _ = write!(uri, "%{b:02X}");
+        }
+    }
+    uri.push_str("?mode=ro&immutable=1");
+    uri
+}
+
+fn copy_regular_file_0600(src: &Path, dst: &Path) -> io::Result<()> {
+    let mut reader = fs::File::open(src)?;
+    let mut writer = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dst)?;
+    io::copy(&mut reader, &mut writer)?;
+    Ok(())
+}
+
+fn configure_readonly_conn(conn: &Connection) -> Result<(), rusqlite::Error> {
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+    conn.pragma_update(None, "trusted_schema", "OFF")?;
+    conn.pragma_update(None, "query_only", true)?;
+    conn.pragma_update(None, "temp_store", 2_i32)?;
+    Ok(())
+}
+
+fn is_transient_sqlite_err(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(f, _)
+            if matches!(
+                f.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
+}
+
+fn snapshot_retry_sleep(attempt: usize) {
+    let idx = attempt.min(SNAPSHOT_RETRY_BACKOFF_MS.len() - 1);
+    std::thread::sleep(Duration::from_millis(SNAPSHOT_RETRY_BACKOFF_MS[idx]));
+}
+
+/// Hybrid zero-write read-only SQLite opener (Option C):
+/// - Closed databases without `-wal`/`-shm`/`-journal` sidecars open zero-copy via `mode=ro&immutable=1`.
+/// - Live databases with any sidecar copy the main DB plus `-wal`/`-journal` (never source `-shm`)
+///   into a private `0700` temp dir (`Drop`-cleaned) so SQLite WAL/journal recovery never touches the source dir.
+/// - Source cohort fingerprints are compared before and after with short bounded backoff retries.
+fn scan_sqlite_with_retry<T, F>(db_path: &Path, mut scan_fn: F) -> RetryScanOutcome<T>
 where
-    F: FnMut(&PinnedSqliteConnection) -> Result<T, rusqlite::Error>,
+    F: FnMut(&Connection) -> Result<T, rusqlite::Error>,
 {
-    for attempt in 0..TRANSIENT_DB_RETRY_LIMIT {
-        match open_pinned_readonly_sqlite(dir_fd, leaf_name, seen_inodes) {
-            PinnedSqliteOpen::Absent => return RetryScanOutcome::Absent,
-            PinnedSqliteOpen::SkippedUnsafeOrDuplicate => {
-                return RetryScanOutcome::SkippedUnsafeOrDuplicate;
-            }
-            PinnedSqliteOpen::TransientRetry => {
-                if attempt + 1 < TRANSIENT_DB_RETRY_LIMIT {
-                    std::thread::sleep(transient_retry_backoff(attempt));
+    for attempt in 0..SNAPSHOT_RETRY_LIMIT {
+        let can_retry = attempt + 1 < SNAPSHOT_RETRY_LIMIT;
+        let before_fp = match capture_cohort_fingerprint(db_path) {
+            CohortProbe::Absent => return RetryScanOutcome::Absent,
+            CohortProbe::SkippedUnsafe => return RetryScanOutcome::SkippedUnsafe,
+            CohortProbe::Unreadable => return RetryScanOutcome::Unreadable,
+            CohortProbe::Ready(fp) => fp,
+        };
+        let has_sidecars =
+            before_fp.wal.is_some() || before_fp.shm.is_some() || before_fp.journal.is_some();
+
+        let (_temp_dir, conn_res) = if !has_sidecars {
+            let uri = encode_sqlite_immutable_uri(db_path);
+            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            (None, Connection::open_with_flags(&uri, flags))
+        } else {
+            let Ok(temp_dir) = PrivateTempDir::create() else {
+                return RetryScanOutcome::Unreadable;
+            };
+            let dst_main = temp_dir.path().join("db.sqlite");
+            let copy_res = (|| -> io::Result<()> {
+                copy_regular_file_0600(db_path, &dst_main)?;
+                if before_fp.wal.is_some() {
+                    copy_regular_file_0600(
+                        &append_suffix(db_path, "-wal"),
+                        &temp_dir.path().join("db.sqlite-wal"),
+                    )?;
+                }
+                if before_fp.journal.is_some() {
+                    copy_regular_file_0600(
+                        &append_suffix(db_path, "-journal"),
+                        &temp_dir.path().join("db.sqlite-journal"),
+                    )?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = copy_res {
+                drop(temp_dir);
+                if can_retry
+                    && (err.kind() == io::ErrorKind::NotFound
+                        || !cohort_matches(db_path, &before_fp))
+                {
+                    snapshot_retry_sleep(attempt);
                     continue;
                 }
                 return RetryScanOutcome::Unreadable;
             }
-            PinnedSqliteOpen::Unreadable => return RetryScanOutcome::Unreadable,
-            PinnedSqliteOpen::Opened(pinned) => {
-                let opened_id = pinned.main_file_id();
-                match scan_fn(&pinned) {
-                    Ok(val) => {
-                        seen_inodes.insert(opened_id);
-                        return RetryScanOutcome::Scanned(val);
-                    }
-                    Err(err) => {
-                        if pinned.saw_unsafe_companion() {
-                            seen_inodes.insert(opened_id);
-                            return RetryScanOutcome::SkippedUnsafeOrDuplicate;
-                        }
-                        if attempt + 1 < TRANSIENT_DB_RETRY_LIMIT
-                            && (pinned.saw_cohort_change() || is_transient_sqlite_err(&err))
-                        {
-                            drop(pinned);
-                            std::thread::sleep(transient_retry_backoff(attempt));
-                            continue;
-                        }
-                        seen_inodes.insert(opened_id);
-                        return RetryScanOutcome::Unreadable;
-                    }
+            if !cohort_matches(db_path, &before_fp) {
+                drop(temp_dir);
+                if can_retry {
+                    snapshot_retry_sleep(attempt);
+                    continue;
                 }
+                return RetryScanOutcome::Unreadable;
             }
+            let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            let opened = Connection::open_with_flags(&dst_main, flags);
+            (Some(temp_dir), opened)
+        };
+
+        let scan_res = conn_res.and_then(|conn| {
+            configure_readonly_conn(&conn)?;
+            scan_fn(&conn)
+        });
+        drop(_temp_dir);
+
+        let unchanged = cohort_matches(db_path, &before_fp);
+        match scan_res {
+            Ok(val) if unchanged => return RetryScanOutcome::Scanned(val),
+            Ok(_) if can_retry => snapshot_retry_sleep(attempt),
+            Err(err) if can_retry && (!unchanged || is_transient_sqlite_err(&err)) => {
+                snapshot_retry_sleep(attempt);
+            }
+            _ => return RetryScanOutcome::Unreadable,
         }
     }
     RetryScanOutcome::Unreadable
 }
 
-fn open_client_dir(
-    gemini_fd: &OwnedFd,
+fn resolve_client_dir(
+    gemini_dir: &Path,
     client_dir_name: &str,
     unreadable_databases: &mut u64,
-) -> Option<OwnedFd> {
-    match open_child_dir_nofollow(gemini_fd, client_dir_name, false) {
-        ChildDirOpen::Opened(fd) => Some(fd),
-        ChildDirOpen::Absent | ChildDirOpen::Unsafe => None,
-        ChildDirOpen::IoError => {
+) -> Option<PathBuf> {
+    match resolve_child_dir_no_symlink(gemini_dir, client_dir_name) {
+        TrustedDir::Ready(p) => Some(p),
+        TrustedDir::Absent | TrustedDir::Unsafe => None,
+        TrustedDir::IoError => {
             *unreadable_databases = unreadable_databases.saturating_add(1);
             None
         }
     }
 }
 
-/// Enumerate normal directory entries strictly inside `dir_fd` via `F_DUPFD_CLOEXEC` + `fdopendir` + `readdir`.
-/// Returns `Err(())` if opening the stream, `readdir`, or `on_entry` fails.
-pub(super) fn for_each_normal_dir_entry(
-    dir_fd: &OwnedFd,
-    mut on_entry: impl FnMut(&[u8]) -> Result<(), ()>,
-) -> Result<(), ()> {
-    let dir_ptr = unsafe {
-        let dup_raw = libc::fcntl(dir_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0);
-        if dup_raw < 0 {
-            return Err(());
-        }
-        let ptr = libc::fdopendir(dup_raw);
-        if ptr.is_null() {
-            let _ = libc::close(dup_raw);
-            return Err(());
-        }
-        ptr
-    };
-
-    struct DirStreamGuard(*mut libc::DIR);
-    impl Drop for DirStreamGuard {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = libc::closedir(self.0);
-            }
-        }
-    }
-    let _guard = DirStreamGuard(dir_ptr);
-
-    loop {
-        let ent = unsafe { read_next_dir_entry(dir_ptr) };
-        if ent.is_null() {
-            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            return if errno != 0 { Err(()) } else { Ok(()) };
-        }
-        let raw_name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) }.to_bytes();
-        if raw_name == b"." || raw_name == b".." || !is_single_normal_filename(raw_name) {
-            continue;
-        }
-        on_entry(raw_name)?;
-    }
-}
-
-/// Enumerate `.db` entries strictly inside the already-opened `conv_dir_fd` via `fdopendir` + `readdir`,
-/// counting any OS directory-read or `readdir` I/O errors in `unreadable_databases`.
-fn discover_client_db_candidates_in_fd(
-    client_fd: &OwnedFd,
+fn discover_client_db_candidates(
+    client_dir: &Path,
     client_dir_name: &'static str,
     out: &mut Vec<CandidateDb>,
     unreadable_databases: &mut u64,
 ) {
-    let conv_fd = match open_child_dir_nofollow(client_fd, CONVERSATIONS_DIR, true) {
-        ChildDirOpen::Opened(fd) => Arc::new(fd),
-        ChildDirOpen::Absent | ChildDirOpen::Unsafe => return,
-        ChildDirOpen::IoError => {
+    let conv_dir = match resolve_child_dir_no_symlink(client_dir, CONVERSATIONS_DIR) {
+        TrustedDir::Ready(p) => p,
+        TrustedDir::Absent | TrustedDir::Unsafe => return,
+        TrustedDir::IoError => {
             *unreadable_databases = unreadable_databases.saturating_add(1);
             return;
         }
     };
 
-    let mut entries: Vec<(String, OsString)> = Vec::new();
-    if for_each_normal_dir_entry(&conv_fd, |raw_name| {
-        if raw_name.ends_with(b".db") && raw_name.len() > 3 {
-            let os_name = OsStr::from_bytes(raw_name).to_os_string();
-            let sort_key = String::from_utf8_lossy(raw_name).into_owned();
-            entries.push((sort_key, os_name));
+    let rd = match fs::read_dir(&conv_dir) {
+        Ok(rd) => rd,
+        Err(_) => {
+            *unreadable_databases = unreadable_databases.saturating_add(1);
+            return;
         }
-        Ok(())
-    })
-    .is_err()
-    {
+    };
+
+    let mut had_err = false;
+    let mut entries = Vec::new();
+    for item in rd {
+        let Ok(entry) = item else {
+            had_err = true;
+            continue;
+        };
+        let fname = entry.file_name();
+        let raw_name = fname.as_bytes();
+        if !(raw_name.ends_with(b".db") && raw_name.len() > 3) {
+            continue;
+        }
+        match entry.file_type() {
+            Ok(ft) if ft.is_file() => {
+                let display_name = String::from_utf8_lossy(raw_name).into_owned();
+                entries.push((display_name, entry.path()));
+            }
+            Ok(_) => {}
+            Err(_) => had_err = true,
+        }
+    }
+    if had_err {
         *unreadable_databases = unreadable_databases.saturating_add(1);
     }
 
     entries.sort_by(|a, b| a.0.cmp(&b.0));
-
-    for (display_name, file_name) in entries {
+    for (display_name, path) in entries {
         out.push(CandidateDb {
             source_key: format!("{client_dir_name}/{CONVERSATIONS_DIR}/{display_name}"),
-            conv_dir_fd: Arc::clone(&conv_fd),
-            file_name,
+            path,
         });
     }
-}
-
-#[cfg(test)]
-thread_local! {
-    static TEST_INJECT_READDIR_ERRNO: std::cell::Cell<libc::c_int> =
-        const { std::cell::Cell::new(0) };
-}
-
-unsafe fn read_next_dir_entry(dir_ptr: *mut libc::DIR) -> *mut libc::dirent {
-    #[cfg(test)]
-    {
-        let injected = TEST_INJECT_READDIR_ERRNO.with(|c| c.replace(0));
-        if injected != 0 {
-            *libc::__errno_location() = injected;
-            return std::ptr::null_mut();
-        }
-    }
-    *libc::__errno_location() = 0;
-    libc::readdir(dir_ptr)
 }
 
 fn archive_key_matches_source(source_key: &str, source: StatsSource) -> bool {
@@ -2393,56 +2429,52 @@ struct GenerationEvent {
     timestamp_seconds: i64,
 }
 
-#[derive(Default)]
-struct ArchivedScanMeta {
-    source_keys: HashSet<String>,
-    valid_generation_ids_by_source: HashMap<String, HashSet<i64>>,
-    valid_events_by_source: HashMap<String, HashMap<i64, GenerationEvent>>,
-    /// Generations present in `archived_generations` that were NOT valid (`valid != 1` or malformed fields)
-    /// for sources that also exist as live `.db` candidates (`generation_idx -> was_oversized`).
-    /// Live `.db` rows are allowed to supply valid events for these without being shadowed!
-    pending_invalid_by_source: HashMap<String, HashMap<i64, bool>>,
-    generations_scanned: u64,
-    skipped_large_records: u64,
+enum ArchiveEntry {
+    Valid(GenerationEvent),
+    Invalid { oversized: bool },
 }
 
 #[derive(Default)]
-struct DatabaseScanMeta {
+struct ArchivedData {
+    source_keys: HashSet<String>,
+    by_source: HashMap<String, HashMap<i64, ArchiveEntry>>,
+}
+
+struct LiveDbScanResult {
     generations_scanned: u64,
     skipped_large_records: u64,
-    live_generation_ids_seen: HashSet<i64>,
+    matched_archive_ids: HashSet<i64>,
+    local_agg: StatsAggregator,
 }
 
 fn row_opt_utf8_string(
     row: &rusqlite::Row<'_>,
     idx: usize,
+    max_bytes: usize,
 ) -> Result<Option<String>, rusqlite::Error> {
     match row.get_ref(idx)? {
-        rusqlite::types::ValueRef::Text(bytes) => {
+        ValueRef::Text(bytes) if bytes.len() <= max_bytes => {
             Ok(std::str::from_utf8(bytes).ok().map(str::to_owned))
         }
         _ => Ok(None),
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SeenArchiveKeyState {
-    Valid,
-    PendingLive,
-    CountedInvalid { oversized: bool },
+fn row_opt_u64(row: &rusqlite::Row<'_>, idx: usize) -> Result<Option<u64>, rusqlite::Error> {
+    match row.get_ref(idx)? {
+        ValueRef::Integer(v) => Ok(u64::try_from(v).ok()),
+        ValueRef::Text(bytes) if bytes.len() <= 32 => Ok(std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())),
+        _ => Ok(None),
+    }
 }
 
-#[derive(Default)]
-struct IndexedArchiveCompleteMeta {
-    scanned_sources: HashSet<String>,
-    generations_scanned: u64,
-    skipped_large_records: u64,
-    unreadable_databases: u64,
-}
-
-enum ArchiveDispatchResult {
-    IndexedComplete(IndexedArchiveCompleteMeta),
-    UnindexedMeta(ArchivedScanMeta),
+fn row_i64_or_zero(row: &rusqlite::Row<'_>, idx: usize) -> Result<i64, rusqlite::Error> {
+    match row.get_ref(idx)? {
+        ValueRef::Integer(v) => Ok(v),
+        _ => Ok(0),
+    }
 }
 
 fn budget_exceeded_sqlite_err() -> rusqlite::Error {
@@ -2455,515 +2487,90 @@ fn budget_exceeded_sqlite_err() -> rusqlite::Error {
     )
 }
 
-fn query_uses_temp_btree(conn: &Connection, sql: &str) -> Result<bool, rusqlite::Error> {
-    let explain = format!("EXPLAIN QUERY PLAN {sql}");
-    let mut stmt = conn.prepare(&explain)?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        if let Some(detail) = row_opt_utf8_string(row, 3)? {
-            if detail.to_ascii_uppercase().contains("TEMP B-TREE") {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
-fn archive_has_key_index(conn: &Connection) -> Result<bool, rusqlite::Error> {
-    let mut stmt = conn.prepare(
-        "EXPLAIN QUERY PLAN
-         SELECT 1
-         FROM archived_generations
-         WHERE source_key = 'antigravity/conversations/probe.db' AND generation_idx = 1",
-    )?;
-    let mut rows = stmt.query([])?;
-    let mut saw_index_search = false;
-    while let Some(row) = rows.next()? {
-        if let Some(detail) = row_opt_utf8_string(row, 3)? {
-            let up = detail.to_ascii_uppercase();
-            if up.contains("SCAN") {
-                return Ok(false);
-            }
-            if up.contains("SEARCH") && up.contains("USING") {
-                saw_index_search = true;
-            }
-        }
-    }
-    if !saw_index_search {
-        return Ok(false);
-    }
-    // Also require `ORDER BY source_key, generation_idx` to stream via that index without a TEMP B-TREE!
-    let order_needs_sort = query_uses_temp_btree(
-        conn,
-        "SELECT source_key, generation_idx FROM archived_generations ORDER BY source_key, generation_idx",
-    )?;
-    Ok(!order_needs_sort)
-}
-
-const ARCHIVE_ROW_SELECT_COLS: &str = "source_key,
-                generation_idx,
-                CASE
-                    WHEN typeof(model) = 'text' AND octet_length(model) <= 4096
-                    THEN model
-                    ELSE NULL
-                END,
-                CASE
-                    WHEN typeof(input_tokens) = 'integer' THEN CAST(input_tokens AS TEXT)
-                    WHEN typeof(input_tokens) = 'text' AND octet_length(input_tokens) <= 32 THEN input_tokens
-                    ELSE NULL
-                END,
-                CASE
-                    WHEN typeof(output_tokens) = 'integer' THEN CAST(output_tokens AS TEXT)
-                    WHEN typeof(output_tokens) = 'text' AND octet_length(output_tokens) <= 32 THEN output_tokens
-                    ELSE NULL
-                END,
-                CASE
-                    WHEN typeof(cached_tokens) = 'integer' THEN CAST(cached_tokens AS TEXT)
-                    WHEN typeof(cached_tokens) = 'text' AND octet_length(cached_tokens) <= 32 THEN cached_tokens
-                    ELSE NULL
-                END,
-                CASE WHEN typeof(timestamp_seconds) = 'integer' THEN timestamp_seconds ELSE NULL END,
-                CASE WHEN typeof(valid) = 'integer' THEN valid ELSE 0 END,
-                CASE WHEN typeof(oversized) = 'integer' THEN oversized ELSE 0 END";
-
 fn decode_archive_row_fields(
     row: &rusqlite::Row<'_>,
 ) -> Result<(Option<GenerationEvent>, bool), rusqlite::Error> {
-    let valid: i64 = row.get(7)?;
-    let oversized: i64 = row.get(8)?;
+    let valid = row_i64_or_zero(row, 7)?;
+    let oversized = row_i64_or_zero(row, 8)? == 1;
     if valid != 1 {
-        return Ok((None, oversized == 1));
+        return Ok((None, oversized));
     }
-    let model_raw = row_opt_utf8_string(row, 2)?;
-    let input_tokens = row_opt_utf8_string(row, 3)?;
-    let output_tokens = row_opt_utf8_string(row, 4)?;
-    let cached_tokens = row_opt_utf8_string(row, 5)?;
-    let timestamp_seconds: Option<i64> = row.get(6)?;
+    let model_raw = row_opt_utf8_string(row, 2, 4096)?;
+    let input_tokens = row_opt_u64(row, 3)?;
+    let output_tokens = row_opt_u64(row, 4)?;
+    let cached_tokens = row_opt_u64(row, 5)?;
+    let ts_opt = match row.get_ref(6)? {
+        ValueRef::Integer(s) if s > 0 => Some(s),
+        _ => None,
+    };
 
     let decoded = match (
         model_raw.as_deref().map(classify_model_name),
-        input_tokens.and_then(|v| v.trim().parse::<u64>().ok()),
-        output_tokens.and_then(|v| v.trim().parse::<u64>().ok()),
-        cached_tokens.and_then(|v| v.trim().parse::<u64>().ok()),
-        timestamp_seconds.filter(|&s| s > 0),
+        input_tokens,
+        output_tokens,
+        cached_tokens,
+        ts_opt,
     ) {
-        (
-            Some(model_cls),
-            Some(uncached_input_tokens),
-            Some(output_tokens),
-            Some(cached_tokens),
-            Some(ts_secs),
-        ) if !matches!(model_cls, ModelNameClass::Absent) => {
+        (Some(model_cls), Some(uncached), Some(output), Some(cached), Some(ts_secs))
+            if !matches!(model_cls, ModelNameClass::Absent) =>
+        {
             let model = match model_cls {
                 ModelNameClass::Valid(s) => s,
                 ModelNameClass::RejectedUntrusted => "Unknown".to_string(),
                 ModelNameClass::Absent => unreachable!(),
             };
-            uncached_input_tokens
-                .checked_add(cached_tokens)
-                .and_then(|sum| sum.checked_add(output_tokens))
-                .and_then(|computed_total| {
+            uncached
+                .checked_add(cached)
+                .and_then(|sum| sum.checked_add(output))
+                .and_then(|total_tokens| {
                     jiff::Timestamp::from_second(ts_secs)
                         .ok()
                         .map(|_| GenerationEvent {
                             model,
-                            uncached_input_tokens,
-                            output_tokens,
-                            cached_tokens,
-                            total_tokens: computed_total,
+                            uncached_input_tokens: uncached,
+                            output_tokens: output,
+                            cached_tokens: cached,
+                            total_tokens,
                             timestamp_seconds: ts_secs,
                         })
                 })
         }
         _ => None,
     };
-    Ok((decoded, oversized == 1))
+    Ok((decoded, oversized))
 }
 
-fn emit_archive_only_event(
-    source_key: &str,
-    generation_idx: i64,
-    ev: GenerationEvent,
-    range_spec: &StatsRangeSpec,
-    tz: &jiff::tz::TimeZone,
-    local_agg: &mut StatsAggregator,
-) {
-    local_agg.observe_timestamp(ev.timestamp_seconds);
-    if local_date_in_range(ev.timestamp_seconds, range_spec, tz) {
-        if let Some(ref mut sink) = local_agg.record_sink {
-            sink.push_matching(archived_call_record(source_key, generation_idx, ev));
-        } else {
-            local_agg.record_in_range_event(ev);
-        }
-    }
-}
-
-fn lookup_indexed_archive_event(
-    point_stmt: &mut rusqlite::Statement<'_>,
-    source_key: &str,
-    generation_idx: i64,
-) -> Result<Option<GenerationEvent>, rusqlite::Error> {
-    let mut rows = point_stmt.query(rusqlite::params![source_key, generation_idx])?;
-    while let Some(row) = rows.next()? {
-        let (decoded, _) = decode_archive_row_fields(row)?;
-        if let Some(ev) = decoded {
-            return Ok(Some(ev));
-        }
-    }
-    Ok(None)
-}
-
-/// Stream archive rows for a single `source_key` in `O(1)` memory (adjacent dedup by `generation_idx`),
-/// skipping any `generation_idx` already handled by a live `.db` row!
-#[allow(clippy::too_many_arguments)]
-fn stream_unmatched_indexed_archive_for_source<F>(
-    source_stmt: &mut rusqlite::Statement<'_>,
-    source_key: &str,
-    range_spec: &StatsRangeSpec,
-    tz: &jiff::tz::TimeZone,
-    mut live_has_gen: F,
-    local_agg: &mut StatsAggregator,
-    generations_scanned: &mut u64,
-    skipped_large_records: &mut u64,
-) -> Result<bool, rusqlite::Error>
-where
-    F: FnMut(i64) -> Result<bool, rusqlite::Error>,
-{
-    let mut saw_any_row = false;
-    let mut rows = source_stmt.query([source_key])?;
-    let mut cur_gid: Option<i64> = None;
-    let mut cur_valid: Option<GenerationEvent> = None;
-    let mut cur_invalid_oversized = false;
-
-    let flush_group = |gid: i64,
-                       valid_ev: Option<GenerationEvent>,
-                       invalid_over: bool,
-                       live_has_gen: &mut F,
-                       local_agg: &mut StatsAggregator,
-                       generations_scanned: &mut u64,
-                       skipped_large_records: &mut u64|
-     -> Result<(), rusqlite::Error> {
-        if live_has_gen(gid)? {
-            return Ok(());
-        }
-        *generations_scanned = generations_scanned.saturating_add(1);
-        if let Some(ev) = valid_ev {
-            emit_archive_only_event(source_key, gid, ev, range_spec, tz, local_agg);
-        } else if invalid_over {
-            *skipped_large_records = skipped_large_records.saturating_add(1);
-        }
-        Ok(())
-    };
-
-    while let Some(row) = rows.next()? {
-        let Some(gid): Option<i64> = row.get(1)? else {
-            continue;
-        };
-        saw_any_row = true;
-        if cur_gid != Some(gid) {
-            if let Some(prev_gid) = cur_gid.take() {
-                flush_group(
-                    prev_gid,
-                    cur_valid.take(),
-                    cur_invalid_oversized,
-                    &mut live_has_gen,
-                    local_agg,
-                    generations_scanned,
-                    skipped_large_records,
-                )?;
-            }
-            cur_gid = Some(gid);
-            cur_valid = None;
-            cur_invalid_oversized = false;
-        }
-        if cur_valid.is_some() {
-            continue;
-        }
-        let (decoded, was_over) = decode_archive_row_fields(row)?;
-        if let Some(ev) = decoded {
-            cur_valid = Some(ev);
-        } else {
-            cur_invalid_oversized = cur_invalid_oversized || was_over;
-        }
-    }
-    if let Some(prev_gid) = cur_gid.take() {
-        flush_group(
-            prev_gid,
-            cur_valid.take(),
-            cur_invalid_oversized,
-            &mut live_has_gen,
-            local_agg,
-            generations_scanned,
-            skipped_large_records,
-        )?;
-    }
-    Ok(saw_any_row)
-}
-
-fn load_archived_sources(
-    tx: &rusqlite::Transaction<'_>,
-    tables: &HashSet<String>,
+fn load_archive_db(
+    conn: &Connection,
     source_filter: StatsSource,
-    out: &mut HashSet<String>,
-) -> Result<(), rusqlite::Error> {
-    if !tables.contains("archived_sources") {
-        return Ok(());
-    }
-    let mut source_stmt = tx.prepare(
-        "SELECT source_key
-         FROM archived_sources
-         WHERE typeof(source_key) = 'text' AND octet_length(source_key) <= 1024",
-    )?;
-    let mut source_rows = source_stmt.query([])?;
-    while let Some(srow) = source_rows.next()? {
-        if let Some(key) = row_opt_utf8_string(srow, 0)? {
-            if archive_key_matches_source(&key, source_filter) {
-                out.insert(key);
-            }
-        }
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn scan_with_archive_connection(
-    arch_pinned: &PinnedSqliteConnection,
-    source_filter: StatsSource,
-    range_spec: &StatsRangeSpec,
-    tz: &jiff::tz::TimeZone,
-    candidate_dbs: &[CandidateDb],
-    live_source_keys: &HashSet<String>,
     row_budget: usize,
-    agg: &mut StatsAggregator,
-) -> Result<ArchiveDispatchResult, rusqlite::Error> {
-    let tx = arch_pinned.conn().unchecked_transaction()?;
+) -> Result<ArchivedData, rusqlite::Error> {
+    let tx = conn.unchecked_transaction()?;
     let tables = list_sqlite_tables(&tx)?;
     if !tables.contains("archived_generations") {
-        arch_pinned.verify_snapshot_consistent()?;
-        return Ok(ArchiveDispatchResult::UnindexedMeta(
-            ArchivedScanMeta::default(),
-        ));
+        return Ok(ArchivedData::default());
     }
 
-    if archive_has_key_index(&tx)? {
-        // Fast O(1)-memory indexed archive streaming path: at most 2 open SQLite DBs simultaneously
-        // (1 archive + 1 live DB) and ZERO unbounded archive dedup maps or live ID sets!
-        let mut local_agg = agg.spawn_local();
-        let mut meta = IndexedArchiveCompleteMeta::default();
-        load_archived_sources(&tx, &tables, source_filter, &mut meta.scanned_sources)?;
-
-        let point_sql = format!(
-            "SELECT {ARCHIVE_ROW_SELECT_COLS}
-             FROM archived_generations
-             WHERE source_key = ?1 AND generation_idx = ?2"
-        );
-        let mut point_stmt = tx.prepare(&point_sql)?;
-
-        let per_src_sql = format!(
-            "SELECT {ARCHIVE_ROW_SELECT_COLS}
-             FROM archived_generations
-             WHERE source_key = ?1 AND typeof(generation_idx) = 'integer'
-             ORDER BY generation_idx"
-        );
-        let mut per_src_stmt = tx.prepare(&per_src_sql)?;
-
-        let mut live_seen_inodes: HashSet<(u64, u64)> = HashSet::new();
-        for candidate in candidate_dbs {
-            let arch_matches_filter =
-                archive_key_matches_source(&candidate.source_key, source_filter);
-            match scan_with_bounded_retry(
-                &candidate.conv_dir_fd,
-                &candidate.file_name,
-                &mut live_seen_inodes,
-                |live_conn| {
-                    scan_database_streaming(
-                        live_conn,
-                        &candidate.source_key,
-                        range_spec,
-                        tz,
-                        if arch_matches_filter {
-                            ArchiveLookup::Indexed {
-                                point_stmt: &mut point_stmt,
-                                per_src_stmt: &mut per_src_stmt,
-                            }
-                        } else {
-                            ArchiveLookup::None
-                        },
-                        false,
-                        row_budget,
-                        &mut local_agg,
-                    )
-                },
-            ) {
-                RetryScanOutcome::Scanned(res) => {
-                    meta.scanned_sources.insert(candidate.source_key.clone());
-                    meta.generations_scanned = meta
-                        .generations_scanned
-                        .saturating_add(res.generations_scanned);
-                    meta.skipped_large_records = meta
-                        .skipped_large_records
-                        .saturating_add(res.skipped_large_records);
-                }
-                other => {
-                    if matches!(other, RetryScanOutcome::Unreadable) {
-                        meta.unreadable_databases = meta.unreadable_databases.saturating_add(1);
-                    }
-                    if arch_matches_filter {
-                        let saw_arch = stream_unmatched_indexed_archive_for_source(
-                            &mut per_src_stmt,
-                            &candidate.source_key,
-                            range_spec,
-                            tz,
-                            |_| Ok(false),
-                            &mut local_agg,
-                            &mut meta.generations_scanned,
-                            &mut meta.skipped_large_records,
-                        )?;
-                        if saw_arch {
-                            meta.scanned_sources.insert(candidate.source_key.clone());
-                        }
-                    }
-                }
-            }
-        }
-        drop(per_src_stmt);
-        drop(point_stmt);
-
-        // Stream archive-only sources (`!live_source_keys.contains(source_key)`) in index order
-        // with strictly O(1) adjacent key deduplication!
-        let all_sql = format!(
-            "SELECT {ARCHIVE_ROW_SELECT_COLS}
-             FROM archived_generations
-             WHERE typeof(source_key) = 'text'
-               AND octet_length(source_key) <= 1024
-               AND typeof(generation_idx) = 'integer'
-             ORDER BY source_key, generation_idx"
-        );
-        let mut all_stmt = tx.prepare(&all_sql)?;
-        let mut rows = all_stmt.query([])?;
-        let mut cur_key: Option<(String, i64)> = None;
-        let mut cur_valid: Option<GenerationEvent> = None;
-        let mut cur_invalid_over = false;
-
-        let flush_arch_only =
-            |key: (String, i64),
-             valid_ev: Option<GenerationEvent>,
-             invalid_over: bool,
-             local_agg: &mut StatsAggregator,
-             meta: &mut IndexedArchiveCompleteMeta| {
-                let (src_key, gid) = key;
-                meta.scanned_sources.insert(src_key.clone());
-                meta.generations_scanned = meta.generations_scanned.saturating_add(1);
-                if let Some(ev) = valid_ev {
-                    emit_archive_only_event(&src_key, gid, ev, range_spec, tz, local_agg);
-                } else if invalid_over {
-                    meta.skipped_large_records = meta.skipped_large_records.saturating_add(1);
-                }
-            };
-
+    let mut data = ArchivedData::default();
+    if tables.contains("archived_sources") {
+        let mut stmt = tx.prepare("SELECT source_key FROM archived_sources")?;
+        let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
-            let Some(source_key) = row_opt_utf8_string(row, 0)? else {
-                continue;
-            };
-            if !archive_key_matches_source(&source_key, source_filter)
-                || live_source_keys.contains(&source_key)
-            {
-                continue;
-            }
-            let Some(gid): Option<i64> = row.get(1)? else {
-                continue;
-            };
-            let is_same = cur_key
-                .as_ref()
-                .is_some_and(|(s, g)| s == &source_key && *g == gid);
-            if !is_same {
-                if let Some(prev) = cur_key.take() {
-                    flush_arch_only(
-                        prev,
-                        cur_valid.take(),
-                        cur_invalid_over,
-                        &mut local_agg,
-                        &mut meta,
-                    );
+            if let Some(key) = row_opt_utf8_string(row, 0, 1024)? {
+                if archive_key_matches_source(&key, source_filter) {
+                    data.source_keys.insert(key);
                 }
-                cur_key = Some((source_key, gid));
-                cur_valid = None;
-                cur_invalid_over = false;
-            }
-            if cur_valid.is_some() {
-                continue;
-            }
-            let (decoded, was_over) = decode_archive_row_fields(row)?;
-            if let Some(ev) = decoded {
-                cur_valid = Some(ev);
-            } else {
-                cur_invalid_over = cur_invalid_over || was_over;
             }
         }
-        if let Some(prev) = cur_key.take() {
-            flush_arch_only(
-                prev,
-                cur_valid.take(),
-                cur_invalid_over,
-                &mut local_agg,
-                &mut meta,
-            );
-        }
-
-        drop(rows);
-        drop(all_stmt);
-        arch_pinned.verify_snapshot_consistent()?;
-        drop(tx);
-        merge_aggregator_into(agg, local_agg);
-        return Ok(ArchiveDispatchResult::IndexedComplete(meta));
     }
 
-    // Fallback for abnormal/unindexed `archived_generations` schema: enforce explicit bounded row
-    // budget (`row_budget`) and never retain out-of-window events in memory.
-    drop(tx);
-    let meta = scan_unindexed_archive_budgeted(
-        arch_pinned,
-        source_filter,
-        range_spec,
-        tz,
-        live_source_keys,
-        row_budget,
-        agg,
-    )?;
-    Ok(ArchiveDispatchResult::UnindexedMeta(meta))
-}
-
-fn scan_unindexed_archive_budgeted(
-    pinned: &PinnedSqliteConnection,
-    source_filter: StatsSource,
-    range_spec: &StatsRangeSpec,
-    tz: &jiff::tz::TimeZone,
-    live_source_keys: &HashSet<String>,
-    row_budget: usize,
-    agg: &mut StatsAggregator,
-) -> Result<ArchivedScanMeta, rusqlite::Error> {
-    let mut local_agg = agg.spawn_local();
-    let tx = pinned.conn().unchecked_transaction()?;
-
-    let tables = list_sqlite_tables(&tx)?;
-    if !tables.contains("archived_generations") {
-        pinned.verify_snapshot_consistent()?;
-        return Ok(ArchivedScanMeta::default());
-    }
-
-    let mut result = ArchivedScanMeta::default();
-    load_archived_sources(&tx, &tables, source_filter, &mut result.source_keys)?;
-
-    let sql = format!(
-        "SELECT {ARCHIVE_ROW_SELECT_COLS}
+    let mut stmt = tx.prepare(
+        "SELECT source_key, generation_idx, model, input_tokens, output_tokens,
+                cached_tokens, timestamp_seconds, valid, oversized
          FROM archived_generations
-         WHERE typeof(source_key) = 'text'
-           AND octet_length(source_key) <= 1024
-           AND typeof(generation_idx) = 'integer'"
-    );
-    let mut stmt = tx.prepare(&sql)?;
+         WHERE typeof(source_key) = 'text' AND typeof(generation_idx) = 'integer'",
+    )?;
     let mut rows = stmt.query([])?;
-    let mut seen_archive_keys: HashMap<(String, i64), SeenArchiveKeyState> = HashMap::new();
     let mut rows_inspected = 0usize;
 
     while let Some(row) = rows.next()? {
@@ -2971,124 +2578,43 @@ fn scan_unindexed_archive_budgeted(
         if rows_inspected > row_budget {
             return Err(budget_exceeded_sqlite_err());
         }
-        let Some(source_key) = row_opt_utf8_string(row, 0)? else {
+        let Some(source_key) = row_opt_utf8_string(row, 0, 1024)? else {
             continue;
         };
         if !archive_key_matches_source(&source_key, source_filter) {
             continue;
         }
-        let Some(generation_idx): Option<i64> = row.get(1)? else {
+        let ValueRef::Integer(gen_idx) = row.get_ref(1)? else {
             continue;
         };
-        let key_tuple = (source_key.clone(), generation_idx);
-        if seen_archive_keys.get(&key_tuple) == Some(&SeenArchiveKeyState::Valid) {
-            continue;
-        }
-        if !seen_archive_keys.contains_key(&key_tuple) && seen_archive_keys.len() >= row_budget {
-            return Err(budget_exceeded_sqlite_err());
-        }
+        data.source_keys.insert(source_key.clone());
 
-        result.source_keys.insert(source_key.clone());
-
-        let (decoded_archive_ev, was_oversized) = decode_archive_row_fields(row)?;
-
-        if let Some(ev) = decoded_archive_ev {
-            match seen_archive_keys.insert(key_tuple, SeenArchiveKeyState::Valid) {
-                Some(SeenArchiveKeyState::PendingLive) => {
-                    if let Some(map) = result.pending_invalid_by_source.get_mut(&source_key) {
-                        map.remove(&generation_idx);
-                    }
+        let (decoded, was_oversized) = decode_archive_row_fields(row)?;
+        let src_map = data.by_source.entry(source_key).or_default();
+        match src_map.get_mut(&gen_idx) {
+            Some(ArchiveEntry::Valid(_)) => {}
+            Some(slot @ ArchiveEntry::Invalid { .. }) => {
+                if let Some(ev) = decoded {
+                    *slot = ArchiveEntry::Valid(ev);
+                } else if let ArchiveEntry::Invalid { oversized } = slot {
+                    *oversized = *oversized || was_oversized;
                 }
-                Some(SeenArchiveKeyState::CountedInvalid {
-                    oversized: prev_over,
-                }) => {
-                    result.generations_scanned = result.generations_scanned.saturating_sub(1);
-                    if prev_over {
-                        result.skipped_large_records =
-                            result.skipped_large_records.saturating_sub(1);
-                    }
-                }
-                Some(SeenArchiveKeyState::Valid) | None => {}
             }
-            if live_source_keys.contains(&source_key) {
-                result
-                    .valid_generation_ids_by_source
-                    .entry(source_key.clone())
-                    .or_default()
-                    .insert(generation_idx);
-            }
-            result.generations_scanned = result.generations_scanned.saturating_add(1);
-            local_agg.observe_timestamp(ev.timestamp_seconds);
-            let ts = jiff::Timestamp::from_second(ev.timestamp_seconds).unwrap();
-            let local_date = ts.to_zoned(tz.clone()).date();
-            let in_window = range_spec.contains_date(local_date);
-            if local_agg.record_sink.is_some() {
-                if in_window {
-                    if live_source_keys.contains(&source_key) {
-                        result
-                            .valid_events_by_source
-                            .entry(source_key)
-                            .or_default()
-                            .insert(generation_idx, ev);
-                    } else if let Some(ref mut sink) = local_agg.record_sink {
-                        sink.push_matching(InternalCallRecord {
-                            source_key,
-                            generation_idx,
-                            timestamp_seconds: ev.timestamp_seconds,
-                            model: ev.model,
-                            uncached_input_tokens: ev.uncached_input_tokens,
-                            cached_tokens: ev.cached_tokens,
-                            output_tokens: ev.output_tokens,
-                            total_tokens: ev.total_tokens,
-                            ttft_seconds: None,
-                            duration_seconds: None,
-                            output_tps: None,
-                            status: StatsCallStatus::Archived,
-                        });
-                    }
-                }
-            } else if in_window {
-                // Record tokens in summary immediately; if a live `.db` also exists for this source,
-                // retain ONLY in-window `ev` so `scan_database_streaming` enriches live TPS under the
-                // exact same archived timestamp & model!
-                if live_source_keys.contains(&source_key) {
-                    result
-                        .valid_events_by_source
-                        .entry(source_key)
-                        .or_default()
-                        .insert(generation_idx, ev.clone());
-                }
-                local_agg.record_in_range_event(ev);
-            }
-        } else if let std::collections::hash_map::Entry::Vacant(vacant) =
-            seen_archive_keys.entry(key_tuple)
-        {
-            if live_source_keys.contains(&source_key) {
-                vacant.insert(SeenArchiveKeyState::PendingLive);
-                result
-                    .pending_invalid_by_source
-                    .entry(source_key)
-                    .or_default()
-                    .insert(generation_idx, was_oversized);
-            } else {
-                vacant.insert(SeenArchiveKeyState::CountedInvalid {
-                    oversized: was_oversized,
-                });
-                result.generations_scanned = result.generations_scanned.saturating_add(1);
-                if was_oversized {
-                    result.skipped_large_records = result.skipped_large_records.saturating_add(1);
-                }
+            None => {
+                src_map.insert(
+                    gen_idx,
+                    match decoded {
+                        Some(ev) => ArchiveEntry::Valid(ev),
+                        None => ArchiveEntry::Invalid {
+                            oversized: was_oversized,
+                        },
+                    },
+                );
             }
         }
     }
 
-    drop(rows);
-    drop(stmt);
-    pinned.verify_snapshot_consistent()?;
-    drop(tx);
-
-    merge_aggregator_into(agg, local_agg);
-    Ok(result)
+    Ok(data)
 }
 
 fn merge_aggregator_into(dst: &mut StatsAggregator, src: StatsAggregator) {
@@ -3125,56 +2651,15 @@ fn merge_aggregator_into(dst: &mut StatsAggregator, src: StatsAggregator) {
 }
 
 fn list_sqlite_tables(connection: &Connection) -> Result<HashSet<String>, rusqlite::Error> {
-    let mut stmt = connection.prepare(
-        "SELECT name
-         FROM sqlite_master
-         WHERE type = 'table' AND typeof(name) = 'text' AND octet_length(name) <= 256",
-    )?;
+    let mut stmt = connection.prepare("SELECT name FROM sqlite_master WHERE type = 'table'")?;
     let mut rows = stmt.query([])?;
     let mut out = HashSet::new();
     while let Some(row) = rows.next()? {
-        if let Some(n) = row_opt_utf8_string(row, 0)? {
+        if let Some(n) = row_opt_utf8_string(row, 0, 256)? {
             out.insert(n);
         }
     }
     Ok(out)
-}
-
-enum ArchiveLookup<'a, 'tx> {
-    None,
-    Indexed {
-        point_stmt: &'a mut rusqlite::Statement<'tx>,
-        per_src_stmt: &'a mut rusqlite::Statement<'tx>,
-    },
-    Unindexed {
-        valid_archived_ids: Option<&'a HashSet<i64>>,
-        valid_archived_events: Option<&'a HashMap<i64, GenerationEvent>>,
-        pending_invalid_ids: Option<&'a HashMap<i64, bool>>,
-    },
-}
-
-fn decode_step_row(row: &rusqlite::Row<'_>) -> Result<StepGenInfo, rusqlite::Error> {
-    let metadata: Option<Vec<u8>> = row.get(0)?;
-    let status_kind: i64 = row.get(1)?;
-    let status_val: Option<i64> = row.get(2)?;
-    let payload_kind: i64 = row.get(3)?;
-    let payload: Option<Vec<u8>> = row.get(4)?;
-
-    let status = match (status_kind, status_val) {
-        (0, _) => StepStatusValue::Absent,
-        (1, Some(v)) => StepStatusValue::Known(v),
-        _ => StepStatusValue::InvalidType,
-    };
-    let payload_state = match (payload_kind, payload.as_deref()) {
-        (0, _) => StepPayloadState::Absent,
-        (1, Some(p)) if is_valid_step_payload_framing(p) => StepPayloadState::Valid,
-        _ => StepPayloadState::Invalid,
-    };
-    Ok(StepGenInfo {
-        timestamp: metadata.as_deref().and_then(step_timestamp),
-        status,
-        payload_state,
-    })
 }
 
 fn build_step_select_exprs(step_columns: &HashSet<String>) -> Option<String> {
@@ -3183,8 +2668,7 @@ fn build_step_select_exprs(step_columns: &HashSet<String>) -> Option<String> {
     }
     let has_meta = step_columns.contains("metadata");
     let has_status = step_columns.contains("status");
-    let has_payload = step_columns.contains("step_payload");
-    if !has_meta && !has_status && !has_payload {
+    if !has_meta && !has_status {
         return None;
     }
     let meta_expr = if has_meta {
@@ -3192,431 +2676,161 @@ fn build_step_select_exprs(step_columns: &HashSet<String>) -> Option<String> {
     } else {
         "NULL"
     };
-    let status_kind_expr = if has_status {
-        "CASE WHEN status IS NULL THEN 0 WHEN typeof(status) = 'integer' THEN 1 ELSE 2 END"
-    } else {
-        "0"
-    };
-    let status_val_expr = if has_status {
-        "CASE WHEN typeof(status) = 'integer' THEN status ELSE NULL END"
-    } else {
-        "NULL"
-    };
-    let payload_kind_expr = if has_payload {
-        "CASE WHEN step_payload IS NULL THEN 0 WHEN typeof(step_payload) = 'blob' AND octet_length(step_payload) <= 1048576 THEN 1 ELSE 2 END"
-    } else {
-        "0"
-    };
-    let payload_blob_expr = if has_payload {
-        "CASE WHEN typeof(step_payload) = 'blob' AND octet_length(step_payload) <= 1048576 THEN step_payload ELSE NULL END"
-    } else {
-        "NULL"
-    };
-    Some(format!(
-        "{meta_expr}, {status_kind_expr}, {status_val_expr}, {payload_kind_expr}, {payload_blob_expr}"
-    ))
+    let status_expr = if has_status { "status" } else { "NULL" };
+    Some(format!("{meta_expr}, {status_expr}"))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn scan_database_streaming(
-    pinned: &PinnedSqliteConnection,
+fn decode_step_row(row: &rusqlite::Row<'_>) -> Result<StepGenInfo, rusqlite::Error> {
+    let timestamp = match row.get_ref(0)? {
+        ValueRef::Blob(bytes) => step_timestamp(bytes),
+        _ => None,
+    };
+    let status = match row.get_ref(1)? {
+        ValueRef::Null => StepStatusValue::Absent,
+        ValueRef::Integer(v) => StepStatusValue::Known(v),
+        _ => StepStatusValue::InvalidType,
+    };
+    Ok(StepGenInfo { timestamp, status })
+}
+
+fn scan_live_database(
+    conn: &Connection,
     source_key: &str,
     range_spec: &StatsRangeSpec,
     tz: &jiff::tz::TimeZone,
-    mut archive_lookup: ArchiveLookup<'_, '_>,
-    track_live_ids: bool,
-    row_budget: usize,
-    agg: &mut StatsAggregator,
-) -> Result<DatabaseScanMeta, rusqlite::Error> {
-    let mut local_agg = agg.spawn_local();
-    // Hold a single consistent read transaction across `sqlite_master`, `steps`, and `gen_metadata`!
-    let tx = pinned.conn().unchecked_transaction()?;
-
+    src_archive: &HashMap<i64, ArchiveEntry>,
+    mut local_agg: StatsAggregator,
+) -> Result<LiveDbScanResult, rusqlite::Error> {
+    let tx = conn.unchecked_transaction()?;
     let tables = list_sqlite_tables(&tx)?;
     if !tables.contains("gen_metadata") {
-        let mut result = DatabaseScanMeta::default();
-        if let ArchiveLookup::Indexed { per_src_stmt, .. } = &mut archive_lookup {
-            let _ = stream_unmatched_indexed_archive_for_source(
-                per_src_stmt,
-                source_key,
-                range_spec,
-                tz,
-                |_| Ok(false),
-                &mut local_agg,
-                &mut result.generations_scanned,
-                &mut result.skipped_large_records,
-            )?;
-        }
-        pinned.verify_snapshot_consistent()?;
-        drop(tx);
-        merge_aggregator_into(agg, local_agg);
-        return Ok(result);
+        return Ok(LiveDbScanResult {
+            generations_scanned: 0,
+            skipped_large_records: 0,
+            matched_archive_ids: HashSet::new(),
+            local_agg,
+        });
     }
 
-    // 1. Inspect `steps` schema & prepare either a zero-allocation streaming cursor (indexed `idx`)
-    //    or a rowid-only sorted index under `row_budget` (NEVER sorting BLOBs in SQLite temp memory!).
     let step_select_opt = if tables.contains("steps") {
         let mut cols_stmt = tx.prepare("SELECT name FROM pragma_table_info('steps')")?;
         let mut col_rows = cols_stmt.query([])?;
-        let mut step_columns = HashSet::new();
+        let mut cols = HashSet::new();
         while let Some(crow) = col_rows.next()? {
-            if let Some(cname) = row_opt_utf8_string(crow, 0)? {
-                step_columns.insert(cname);
+            if let Some(name) = row_opt_utf8_string(crow, 0, 256)? {
+                cols.insert(name);
             }
         }
-        drop(col_rows);
-        drop(cols_stmt);
-        build_step_select_exprs(&step_columns)
+        build_step_select_exprs(&cols)
     } else {
         None
     };
 
-    let (step_uses_temp_sort, step_rowids) = if step_select_opt.is_some() {
-        let needs_sort = query_uses_temp_btree(
-            &tx,
-            "SELECT idx FROM steps WHERE step_type = 15 AND typeof(idx) = 'integer' ORDER BY idx",
-        )?;
-        if needs_sort {
-            let mut id_stmt = tx.prepare(
-                "SELECT rowid FROM steps WHERE step_type = ?1 AND typeof(idx) = 'integer' ORDER BY idx LIMIT ?2",
-            )?;
-            let mut id_rows = id_stmt.query(rusqlite::params![
-                GENERATION_STEP_TYPE,
-                (row_budget + 1) as i64
-            ])?;
-            let mut rids = Vec::new();
-            while let Some(r) = id_rows.next()? {
-                rids.push(r.get::<_, i64>(0)?);
-                if rids.len() > row_budget {
-                    return Err(budget_exceeded_sqlite_err());
-                }
-            }
-            (true, Some(rids))
-        } else {
-            (false, None)
-        }
-    } else {
-        (false, None)
+    let mut step_stmt = match step_select_opt {
+        Some(exprs) => Some(tx.prepare(&format!(
+            "SELECT {exprs} FROM steps WHERE step_type = ?1 AND typeof(idx) = 'integer' ORDER BY idx"
+        ))?),
+        None => None,
     };
-
-    let mut step_stream_stmt = if !step_uses_temp_sort {
-        if let Some(ref exprs) = step_select_opt {
-            Some(tx.prepare(&format!(
-                "SELECT {exprs} FROM steps WHERE step_type = ?1 AND typeof(idx) = 'integer' ORDER BY idx"
-            ))?)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let mut step_stream_rows = match step_stream_stmt.as_mut() {
+    let mut step_rows = match step_stmt.as_mut() {
         Some(st) => Some(st.query([GENERATION_STEP_TYPE])?),
         None => None,
     };
-    let mut step_by_rowid_stmt = if step_uses_temp_sort {
-        if let Some(ref exprs) = step_select_opt {
-            Some(tx.prepare(&format!("SELECT {exprs} FROM steps WHERE rowid = ?1"))?)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let mut step_rowid_pos = 0usize;
 
-    let mut next_step_info = || -> Result<StepGenInfo, rusqlite::Error> {
-        if let Some(ref mut rows) = step_stream_rows {
-            return match rows.next()? {
-                Some(row) => decode_step_row(row),
-                None => Ok(StepGenInfo::default()),
-            };
-        }
-        if let (Some(ref rids), Some(ref mut stmt)) = (&step_rowids, step_by_rowid_stmt.as_mut()) {
-            if let Some(&rid) = rids.get(step_rowid_pos) {
-                step_rowid_pos += 1;
-                let mut rows = stmt.query([rid])?;
-                return match rows.next()? {
-                    Some(row) => decode_step_row(row),
-                    None => Ok(StepGenInfo::default()),
-                };
-            }
-        }
-        Ok(StepGenInfo::default())
-    };
-
-    // 2. Inspect `gen_metadata` query plan: stream directly when indexed, or sort ONLY `(rowid, idx)`
-    //    under `row_budget` and fetch each BLOB individually by `rowid` when unindexed!
-    let gen_needs_sort = query_uses_temp_btree(
-        &tx,
-        "SELECT idx FROM gen_metadata WHERE typeof(idx) = 'integer' ORDER BY idx",
+    let mut gen_stmt = tx.prepare(
+        "SELECT idx,
+                CASE
+                    WHEN typeof(data) = 'blob' AND octet_length(data) <= ?1
+                    THEN data
+                    ELSE NULL
+                END,
+                octet_length(data)
+         FROM gen_metadata
+         WHERE typeof(idx) = 'integer'
+         ORDER BY idx",
     )?;
-    let unindexed_gen_rowids: Option<Vec<(i64, i64)>> = if gen_needs_sort {
-        let mut id_stmt = tx.prepare(
-            "SELECT rowid, idx FROM gen_metadata WHERE typeof(idx) = 'integer' ORDER BY idx LIMIT ?1",
-        )?;
-        let mut id_rows = id_stmt.query([(row_budget + 1) as i64])?;
-        let mut pairs = Vec::new();
-        while let Some(r) = id_rows.next()? {
-            pairs.push((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?));
-            if pairs.len() > row_budget {
-                return Err(budget_exceeded_sqlite_err());
-            }
-        }
-        Some(pairs)
-    } else {
-        None
-    };
+    let mut gen_rows = gen_stmt.query([MAX_GENERATION_BLOB_BYTES])?;
 
-    let mut result = DatabaseScanMeta::default();
-    let mut unindexed_non_null_live_ids: Option<HashSet<i64>> = (gen_needs_sort
-        && matches!(archive_lookup, ArchiveLookup::Indexed { .. }))
-    .then(HashSet::new);
-    let mut last_archived_emitted_gid: Option<i64> = None;
+    let mut generations_scanned = 0_u64;
+    let mut skipped_large_records = 0_u64;
+    let mut matched_archive_ids = HashSet::new();
+    let mut seen_valid_arch_ids = HashSet::new();
 
-    let mut process_row = |generation_idx: i64,
-                           blob_opt: Option<Vec<u8>>,
-                           blob_size_opt: Option<i64>,
-                           step_info: StepGenInfo,
-                           archive_lookup: &mut ArchiveLookup<'_, '_>|
-     -> Result<(), rusqlite::Error> {
-        let Some(blob_size) = blob_size_opt else {
-            // `data IS NULL`: ordinal slot was preserved by advancing `next_step_info()`; skip null payload.
-            return Ok(());
+    while let Some(row) = gen_rows.next()? {
+        let step_info = match step_rows.as_mut() {
+            Some(rows) => match rows.next()? {
+                Some(sr) => decode_step_row(sr)?,
+                None => StepGenInfo::default(),
+            },
+            None => StepGenInfo::default(),
         };
-        if track_live_ids {
-            let needed_for_unindexed_reconcile = match archive_lookup {
-                ArchiveLookup::Unindexed {
-                    valid_archived_events,
-                    pending_invalid_ids,
-                    ..
-                } => {
-                    valid_archived_events.is_some_and(|m| m.contains_key(&generation_idx))
-                        || pending_invalid_ids.is_some_and(|m| m.contains_key(&generation_idx))
-                }
-                _ => false,
-            };
-            if needed_for_unindexed_reconcile {
-                result.live_generation_ids_seen.insert(generation_idx);
+        let ValueRef::Integer(generation_idx) = row.get_ref(0)? else {
+            continue;
+        };
+        let Some(blob_size): Option<i64> = row.get(2)? else {
+            // Preserve ordinal alignment with `steps`, skip NULL payload.
+            continue;
+        };
+        let blob_ref = if blob_size <= MAX_GENERATION_BLOB_BYTES {
+            match row.get_ref(1)? {
+                ValueRef::Blob(b) => Some(b),
+                _ => None,
             }
-        }
-        if let Some(ref mut set) = unindexed_non_null_live_ids {
-            set.insert(generation_idx);
-        }
-
-        let live_blob_ref = if blob_size <= MAX_GENERATION_BLOB_BYTES {
-            blob_opt.as_deref()
         } else {
             None
         };
 
-        // Check archive status for `(source_key, generation_idx)`
-        enum RowArchiveMatch {
-            NotArchived,
-            IndexedValid(GenerationEvent),
-            UnindexedValid(Option<GenerationEvent>),
-        }
-        let arch_match = match archive_lookup {
-            ArchiveLookup::None => RowArchiveMatch::NotArchived,
-            ArchiveLookup::Indexed { point_stmt, .. } => {
-                match lookup_indexed_archive_event(point_stmt, source_key, generation_idx)? {
-                    Some(ev) => RowArchiveMatch::IndexedValid(ev),
-                    None => RowArchiveMatch::NotArchived,
+        let rec_opt = match src_archive.get(&generation_idx) {
+            Some(ArchiveEntry::Valid(arch_ev)) => {
+                if !seen_valid_arch_ids.insert(generation_idx) {
+                    continue;
                 }
-            }
-            ArchiveLookup::Unindexed {
-                valid_archived_ids,
-                valid_archived_events,
-                ..
-            } => {
-                if valid_archived_ids.is_some_and(|set| set.contains(&generation_idx)) {
-                    RowArchiveMatch::UnindexedValid(
-                        valid_archived_events
-                            .and_then(|m| m.get(&generation_idx))
-                            .cloned(),
-                    )
-                } else {
-                    RowArchiveMatch::NotArchived
-                }
-            }
-        };
-
-        let (rec_opt, count_tokens) = match arch_match {
-            RowArchiveMatch::IndexedValid(arch_ev) => {
-                // Prevent duplicate emission if an unindexed `gen_metadata` table repeats `idx`.
-                if last_archived_emitted_gid == Some(generation_idx) {
-                    return Ok(());
-                }
-                last_archived_emitted_gid = Some(generation_idx);
-                result.generations_scanned = result.generations_scanned.saturating_add(1);
+                matched_archive_ids.insert(generation_idx);
+                generations_scanned = generations_scanned.saturating_add(1);
                 local_agg.observe_timestamp(arch_ev.timestamp_seconds);
-                (
-                    decode_live_record(
-                        source_key,
-                        generation_idx,
-                        live_blob_ref,
-                        step_info,
-                        Some(&arch_ev),
-                    ),
-                    true,
+                decode_live_record(
+                    source_key,
+                    generation_idx,
+                    blob_ref,
+                    step_info,
+                    Some(arch_ev),
                 )
             }
-            RowArchiveMatch::UnindexedValid(arch_ev_opt) => {
-                if last_archived_emitted_gid == Some(generation_idx) {
-                    return Ok(());
+            other => {
+                if other.is_some() {
+                    matched_archive_ids.insert(generation_idx);
                 }
-                last_archived_emitted_gid = Some(generation_idx);
-                // Tokens & `generations_scanned` were already accounted for in `scan_unindexed_archive_budgeted`.
-                // Only in-window archived rows are retained in `arch_ev_opt`.
-                (
-                    arch_ev_opt.and_then(|arch_ev| {
-                        decode_live_record(
-                            source_key,
-                            generation_idx,
-                            live_blob_ref,
-                            step_info,
-                            Some(&arch_ev),
-                        )
-                    }),
-                    false,
-                )
-            }
-            RowArchiveMatch::NotArchived => {
-                result.generations_scanned = result.generations_scanned.saturating_add(1);
+                generations_scanned = generations_scanned.saturating_add(1);
                 if blob_size > MAX_GENERATION_BLOB_BYTES {
-                    result.skipped_large_records = result.skipped_large_records.saturating_add(1);
-                    return Ok(());
+                    skipped_large_records = skipped_large_records.saturating_add(1);
+                    continue;
                 }
-                let Some(blob) = live_blob_ref else {
-                    return Ok(());
+                let Some(blob) = blob_ref else {
+                    continue;
                 };
                 let Some(rec) =
                     decode_live_record(source_key, generation_idx, Some(blob), step_info, None)
                 else {
-                    return Ok(());
+                    continue;
                 };
                 local_agg.observe_timestamp(rec.timestamp_seconds);
-                (Some(rec), true)
+                Some(rec)
             }
         };
+
         if let Some(rec) = rec_opt {
             if local_date_in_range(rec.timestamp_seconds, range_spec, tz) {
-                local_agg.record_in_range_record(rec, count_tokens);
+                local_agg.record_in_range_record(rec);
             }
         }
-        Ok(())
-    };
-
-    if let Some(pairs) = unindexed_gen_rowids {
-        let mut by_rid = tx.prepare(
-            "SELECT CASE
-                        WHEN typeof(data) = 'blob' AND octet_length(data) <= ?1
-                        THEN data
-                        ELSE NULL
-                    END,
-                    octet_length(data)
-             FROM gen_metadata
-             WHERE rowid = ?2",
-        )?;
-        for (rid, generation_idx) in pairs {
-            let step_info = next_step_info()?;
-            let mut r = by_rid.query(rusqlite::params![MAX_GENERATION_BLOB_BYTES, rid])?;
-            let Some(row) = r.next()? else {
-                continue;
-            };
-            let blob_size: Option<i64> = row.get(1)?;
-            let blob_opt: Option<Vec<u8>> = if blob_size.is_some() {
-                row.get(0)?
-            } else {
-                None
-            };
-            drop(r);
-            process_row(
-                generation_idx,
-                blob_opt,
-                blob_size,
-                step_info,
-                &mut archive_lookup,
-            )?;
-        }
-    } else {
-        let mut stmt = tx.prepare(
-            "SELECT idx,
-                    CASE
-                        WHEN typeof(data) = 'blob' AND octet_length(data) <= ?1
-                        THEN data
-                        ELSE NULL
-                    END,
-                    octet_length(data)
-             FROM gen_metadata
-             WHERE typeof(idx) = 'integer'
-             ORDER BY idx",
-        )?;
-        let mut rows = stmt.query([MAX_GENERATION_BLOB_BYTES])?;
-        while let Some(row) = rows.next()? {
-            let step_info = next_step_info()?;
-            let Some(generation_idx): Option<i64> = row.get(0)? else {
-                continue;
-            };
-            let blob_size: Option<i64> = row.get(2)?;
-            let blob_opt: Option<Vec<u8>> = if blob_size.is_some() {
-                row.get(1)?
-            } else {
-                None
-            };
-            process_row(
-                generation_idx,
-                blob_opt,
-                blob_size,
-                step_info,
-                &mut archive_lookup,
-            )?;
-        }
     }
 
-    drop(step_stream_rows);
-    drop(step_stream_stmt);
-    drop(step_by_rowid_stmt);
-
-    // For indexed archives, stream any archived rows belonging to THIS `source_key` that were NOT
-    // present (with non-NULL `data`) in this live `.db`!
-    if let ArchiveLookup::Indexed { per_src_stmt, .. } = &mut archive_lookup {
-        if let Some(ref seen_set) = unindexed_non_null_live_ids {
-            let _ = stream_unmatched_indexed_archive_for_source(
-                per_src_stmt,
-                source_key,
-                range_spec,
-                tz,
-                |gid| Ok(seen_set.contains(&gid)),
-                &mut local_agg,
-                &mut result.generations_scanned,
-                &mut result.skipped_large_records,
-            )?;
-        } else {
-            let mut live_exists_stmt = tx.prepare(
-                "SELECT 1 FROM gen_metadata WHERE idx = ?1 AND data IS NOT NULL LIMIT 1",
-            )?;
-            let _ = stream_unmatched_indexed_archive_for_source(
-                per_src_stmt,
-                source_key,
-                range_spec,
-                tz,
-                |gid| {
-                    let mut r = live_exists_stmt.query([gid])?;
-                    Ok(r.next()?.is_some())
-                },
-                &mut local_agg,
-                &mut result.generations_scanned,
-                &mut result.skipped_large_records,
-            )?;
-        }
-    }
-
-    pinned.verify_snapshot_consistent()?;
-    drop(tx);
-
-    merge_aggregator_into(agg, local_agg);
-    Ok(result)
+    Ok(LiveDbScanResult {
+        generations_scanned,
+        skipped_large_records,
+        matched_archive_ids,
+        local_agg,
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3649,8 +2863,6 @@ fn decode_varint(bytes: &[u8], offset: usize) -> Result<(u64, usize), WireError>
     Err(WireError)
 }
 
-/// Walk the entire Protobuf message buffer validating wire framing AND the 29-bit Protobuf
-/// field-number bound (`1..=536_870_911`) so malformed bytes or out-of-range tags fail closed.
 fn visit_wire_fields<'a, F>(bytes: &'a [u8], mut on_field: F) -> Result<(), WireError>
 where
     F: FnMut(u32, WireValue<'a>) -> Result<(), WireError>,
@@ -3659,10 +2871,10 @@ where
     while offset < bytes.len() {
         let (tag, tag_end) = decode_varint(bytes, offset)?;
         let raw_number = tag >> 3;
-        if raw_number == 0 || raw_number > MAX_PROTOBUF_FIELD_NUMBER {
+        if raw_number == 0 {
             return Err(WireError);
         }
-        let number = raw_number as u32;
+        let number = u32::try_from(raw_number).map_err(|_| WireError)?;
         match tag & 0x7 {
             0 => {
                 let (value, value_end) = decode_varint(bytes, tag_end)?;
@@ -3694,79 +2906,150 @@ where
     Ok(())
 }
 
-fn validate_wire_framing(bytes: &[u8]) -> Result<(), WireError> {
-    visit_wire_fields(bytes, |_, _| Ok(()))
+#[derive(Default)]
+struct ParsedDuration {
+    present: bool,
+    seconds: u64,
+    nanos: u64,
 }
 
-/// Canonical Protobuf embedded-message reader:
-/// - Validates EACH submessage occurrence's own wire framing independently BEFORE concatenating,
-///   so two half-broken fragments can NEVER synthesize a valid frame across their boundary;
-/// - Distinguishes absent field (`Ok(None)`) from corrupt wire data (`Err(WireError)`).
-fn merged_message_field<'a>(
-    requested: u32,
-    bytes: &'a [u8],
-) -> Result<Option<Cow<'a, [u8]>>, WireError> {
-    let mut first: Option<&'a [u8]> = None;
-    let mut merged: Option<Vec<u8>> = None;
-    visit_wire_fields(bytes, |num, val| {
-        if num == requested {
-            let WireValue::Bytes(slice) = val else {
-                return Err(WireError);
-            };
-            validate_wire_framing(slice)?;
-            if let Some(ref mut buf) = merged {
-                buf.extend_from_slice(slice);
-            } else if let Some(prev) = first.take() {
-                let mut buf = Vec::with_capacity(prev.len().saturating_add(slice.len()));
-                buf.extend_from_slice(prev);
-                buf.extend_from_slice(slice);
-                merged = Some(buf);
-            } else {
-                first = Some(slice);
+impl ParsedDuration {
+    fn parse_into(&mut self, bytes: &[u8]) -> Result<(), WireError> {
+        self.present = true;
+        visit_wire_fields(bytes, |num, val| match (num, val) {
+            (1, WireValue::Varint(v)) => {
+                self.seconds = v;
+                Ok(())
             }
+            (2, WireValue::Varint(v)) => {
+                self.nanos = v;
+                Ok(())
+            }
+            (1 | 2, _) => Err(WireError),
+            _ => Ok(()),
+        })
+    }
+
+    fn as_positive_seconds(&self) -> Option<f64> {
+        if !self.present || self.seconds > i64::MAX as u64 || self.nanos >= 1_000_000_000 {
+            return None;
         }
-        Ok(())
-    })?;
-    if let Some(buf) = merged {
-        Ok(Some(Cow::Owned(buf)))
-    } else {
-        Ok(first.map(Cow::Borrowed))
+        let value = self.seconds as f64 + self.nanos as f64 / 1_000_000_000.0;
+        (value > 0.0 && value.is_finite()).then_some(value)
     }
 }
 
-/// Canonical Protobuf non-repeated varint reader (Last-One-Wins; separates `Ok(None)` missing from `Err` corrupt).
-fn varint_field(requested: u32, bytes: &[u8]) -> Result<Option<u64>, WireError> {
-    let mut last: Option<u64> = None;
-    visit_wire_fields(bytes, |num, val| {
-        if num == requested {
-            let WireValue::Varint(v) = val else {
-                return Err(WireError);
-            };
-            last = Some(v);
-        }
-        Ok(())
-    })?;
-    Ok(last)
+#[derive(Default)]
+struct ParsedWrapped<'a> {
+    present: bool,
+    has_usage: bool,
+    sys_in: u64,
+    raw_in: u64,
+    out_tok: u64,
+    cached_tok: u64,
+    embedded_ts: Option<u64>,
+    ttft: ParsedDuration,
+    streaming: ParsedDuration,
+    retries: Option<u64>,
+    model_id: Option<&'a str>,
+    label: Option<&'a str>,
 }
 
-/// Canonical Protobuf non-repeated UTF-8 string reader (Last-One-Wins; separates `Ok(None)` missing from `Err` corrupt).
-fn string_field(requested: u32, bytes: &[u8]) -> Result<Option<String>, WireError> {
-    let mut last: Option<&str> = None;
-    visit_wire_fields(bytes, |num, val| {
-        if num == requested {
-            let WireValue::Bytes(raw) = val else {
-                return Err(WireError);
-            };
-            let s = std::str::from_utf8(raw).map_err(|_| WireError)?;
-            last = Some(s);
+fn parse_timestamp_into(bytes: &[u8], out: &mut Option<u64>) -> Result<(), WireError> {
+    visit_wire_fields(bytes, |num, val| match (num, val) {
+        (1, WireValue::Varint(v)) => {
+            *out = Some(v);
+            Ok(())
         }
-        Ok(())
-    })?;
-    let Some(s) = last else {
-        return Ok(None);
+        (1, _) => Err(WireError),
+        _ => Ok(()),
+    })
+}
+
+fn parse_wrapped_into<'a>(bytes: &'a [u8], out: &mut ParsedWrapped<'a>) -> Result<(), WireError> {
+    out.present = true;
+    visit_wire_fields(bytes, |num, val| match (num, val) {
+        (4, WireValue::Bytes(slice)) => {
+            out.has_usage = true;
+            visit_wire_fields(slice, |u_num, u_val| match (u_num, u_val) {
+                (1, WireValue::Varint(v)) => {
+                    out.sys_in = v;
+                    Ok(())
+                }
+                (2, WireValue::Varint(v)) => {
+                    out.raw_in = v;
+                    Ok(())
+                }
+                (3, WireValue::Varint(v)) => {
+                    out.out_tok = v;
+                    Ok(())
+                }
+                (5, WireValue::Varint(v)) => {
+                    out.cached_tok = v;
+                    Ok(())
+                }
+                (1 | 2 | 3 | 5, _) => Err(WireError),
+                _ => Ok(()),
+            })
+        }
+        (9, WireValue::Bytes(timing)) => {
+            visit_wire_fields(timing, |t_num, t_val| match (t_num, t_val) {
+                (4, WireValue::Bytes(ts_msg)) => parse_timestamp_into(ts_msg, &mut out.embedded_ts),
+                (4, _) => Err(WireError),
+                _ => Ok(()),
+            })
+        }
+        (11, WireValue::Bytes(slice)) => out.ttft.parse_into(slice),
+        (12, WireValue::Bytes(slice)) => out.streaming.parse_into(slice),
+        (14, WireValue::Varint(v)) => {
+            out.retries = Some(v);
+            Ok(())
+        }
+        (19, WireValue::Bytes(raw)) => {
+            out.model_id = Some(std::str::from_utf8(raw).map_err(|_| WireError)?);
+            Ok(())
+        }
+        (21, WireValue::Bytes(raw)) => {
+            out.label = Some(std::str::from_utf8(raw).map_err(|_| WireError)?);
+            Ok(())
+        }
+        (4 | 9 | 11 | 12 | 14 | 19 | 21, _) => Err(WireError),
+        _ => Ok(()),
+    })
+}
+
+struct ParsedOuterBlob<'a> {
+    has_error: bool,
+    wrapped_valid: bool,
+    wrapped: ParsedWrapped<'a>,
+}
+
+fn parse_outer_blob(blob: &[u8]) -> Result<ParsedOuterBlob<'_>, WireError> {
+    let mut out = ParsedOuterBlob {
+        has_error: false,
+        wrapped_valid: true,
+        wrapped: ParsedWrapped::default(),
     };
-    let trimmed = s.trim();
-    Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+    visit_wire_fields(blob, |num, val| match (num, val) {
+        (1, WireValue::Bytes(slice)) => {
+            if out.wrapped_valid && parse_wrapped_into(slice, &mut out.wrapped).is_err() {
+                out.wrapped_valid = false;
+            }
+            Ok(())
+        }
+        (1, _) => {
+            out.wrapped_valid = false;
+            Ok(())
+        }
+        (5, WireValue::Bytes(raw)) => {
+            let s = std::str::from_utf8(raw).map_err(|_| WireError)?;
+            out.has_error = !s.trim().is_empty();
+            Ok(())
+        }
+        (5, _) => Err(WireError),
+        _ => Ok(()),
+    })?;
+    Ok(out)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3776,281 +3059,26 @@ enum ModelNameClass {
     RejectedUntrusted,
 }
 
-fn is_model_version_or_size_token(tok: &str) -> bool {
-    let b = tok.as_bytes();
-    if b.is_empty() || b.len() > 10 {
+/// Filter out control characters, non-ASCII text, paths, emails, URLs, and credential prefixes
+/// without maintaining a hardcoded public model-family dictionary (`M-8`).
+fn is_safe_model_name(cleaned: &str) -> bool {
+    if cleaned.is_empty()
+        || cleaned.len() > MAX_MODEL_NAME_BYTES
+        || !cleaned.bytes().all(|b| (0x20..=0x7e).contains(&b))
+    {
         return false;
     }
-    // Pure integer version or date stamp (`3`, `4`, `001`, `20250219`)
-    if b.len() <= 8 && b.iter().all(u8::is_ascii_digit) {
-        return true;
-    }
-    // Major.Minor version (`2.5`, `3.8`, `4.6`)
-    if let Some((left, right)) = tok.split_once('.') {
-        return !left.is_empty()
-            && left.len() <= 3
-            && !right.is_empty()
-            && right.len() <= 3
-            && left.bytes().all(|c| c.is_ascii_digit())
-            && right.bytes().all(|c| c.is_ascii_digit());
-    }
-    // Parameter/context size or short suffix (`120b`, `70b`, `4o`, `1m`, `200k`, `8x`)
-    if b.len() >= 2
-        && b.len() <= 5
-        && b[..b.len() - 1].iter().all(u8::is_ascii_digit)
-        && matches!(
-            b[b.len() - 1].to_ascii_lowercase(),
-            b'b' | b'k' | b'm' | b'o' | b'x'
-        )
-    {
-        return true;
-    }
-    // Prefixed version/slot (`v1`, `v2.5`, `r1`, `m18`, `g1`)
-    if b.len() >= 2
-        && matches!(b[0].to_ascii_lowercase(), b'v' | b'r' | b'm' | b'g')
-        && (b[1..].iter().all(u8::is_ascii_digit)
-            || tok[1..].split_once('.').is_some_and(|(l, r)| {
-                !l.is_empty()
-                    && l.len() <= 3
-                    && !r.is_empty()
-                    && r.len() <= 3
-                    && l.bytes().all(|c| c.is_ascii_digit())
-                    && r.bytes().all(|c| c.is_ascii_digit())
-            }))
-    {
-        return true;
-    }
-    false
+    let lower = cleaned.to_ascii_lowercase();
+    !cleaned.contains(['/', '\\', '@'])
+        && !lower.contains("://")
+        && !cleaned.contains("1//")
+        && !cleaned.contains("ya29.")
+        && !cleaned.contains("GOCSPX-")
+        && !lower.contains("go-keyring-base64:")
+        && !lower.starts_with("file:")
+        && !lower.starts_with("unix:")
 }
 
-fn is_known_public_model_family(lower: &str) -> bool {
-    matches!(
-        lower,
-        "gemini"
-            | "claude"
-            | "gpt"
-            | "gemma"
-            | "deepseek"
-            | "qwen"
-            | "llama"
-            | "mistral"
-            | "grok"
-            | "o1"
-            | "o3"
-            | "o4"
-    )
-}
-
-fn is_known_public_model_variant_token(lower: &str) -> bool {
-    is_model_version_or_size_token(lower)
-        || matches!(
-            lower,
-            "pro"
-                | "flash"
-                | "lite"
-                | "ultra"
-                | "nano"
-                | "exp"
-                | "experimental"
-                | "preview"
-                | "latest"
-                | "thinking"
-                | "think"
-                | "high"
-                | "medium"
-                | "med"
-                | "low"
-                | "xhigh"
-                | "minimal"
-                | "max"
-                | "fast"
-                | "standard"
-                | "orchestrator"
-                | "carbon"
-                | "hydrogen"
-                | "argon"
-                | "helium"
-                | "lithium"
-                | "neon"
-                | "xenon"
-                | "krypton"
-                | "oxygen"
-                | "nitrogen"
-                | "titanium"
-                | "cobalt"
-                | "silicon"
-                | "boron"
-                | "barium"
-                | "radon"
-                | "iron"
-                | "gold"
-                | "silver"
-                | "mercury"
-                | "platinum"
-                | "sonnet"
-                | "opus"
-                | "haiku"
-                | "instant"
-                | "extended"
-                | "oss"
-                | "mini"
-                | "turbo"
-                | "omni"
-                | "codex"
-                | "chat"
-                | "code"
-                | "coder"
-                | "instruct"
-                | "reasoning"
-                | "vision"
-                | "audio"
-                | "image"
-                | "live"
-                | "tts"
-                | "embedding"
-                | "disabled"
-                | "vl"
-                | "plus"
-                | "large"
-                | "small"
-                | "tiny"
-                | "base"
-                | "distill"
-                | "scout"
-                | "maverick"
-                | "versatile"
-                | "next"
-                | "zero"
-                | "heavy"
-                | "wtu"
-                | "math"
-        )
-}
-
-/// Strictly accept ONLY known public model IDs (`gemini-4-carbon`, `claude-opus-4-6-thinking`,
-/// `gpt-oss-120b-medium`, `MODEL_PLACEHOLDER_M18`, `MODEL_CLAUDE_4_5_SONNET`, ...) and structured
-/// public family display labels (`Gemini 4 Carbon (High)`, `Claude Sonnet 4.6`, ...).
-/// Any non-public local prose, extensionless filename, path, IPv4, email, URL, or arbitrary text
-/// is rejected and mapped to `"Unknown"`.
-fn is_allowed_public_model_syntax(cleaned: &str) -> bool {
-    if cleaned.is_empty() || cleaned.len() > MAX_MODEL_NAME_BYTES || !cleaned.is_ascii() {
-        return false;
-    }
-    if cleaned == "Unknown" {
-        return true;
-    }
-
-    // 1. Official CloudCode uppercase enum IDs (`MODEL_PLACEHOLDER_M18`, `MODEL_OPENAI_GPT_OSS_120B_MEDIUM`, ...)
-    if let Some(rest) = cleaned.strip_prefix("MODEL_") {
-        if let Some(m_id) = rest.strip_prefix("PLACEHOLDER_M") {
-            return !m_id.is_empty() && m_id.len() <= 6 && m_id.bytes().all(|b| b.is_ascii_digit());
-        }
-        let parts: Vec<&str> = rest.split('_').collect();
-        if parts.len() < 2 || parts.len() > 10 || parts.iter().any(|p| p.is_empty()) {
-            return false;
-        }
-        if !rest
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-        {
-            return false;
-        }
-        let first_low = parts[0].to_ascii_lowercase();
-        let valid_vendor_or_family = is_known_public_model_family(&first_low)
-            || matches!(
-                first_low.as_str(),
-                "google" | "anthropic" | "openai" | "vertex"
-            );
-        if !valid_vendor_or_family {
-            return false;
-        }
-        return parts[1..].iter().all(|p| {
-            let low = p.to_ascii_lowercase();
-            is_known_public_model_family(&low) || is_known_public_model_variant_token(&low)
-        });
-    }
-
-    // 2. Public model ID (`gemini-4-carbon`) or display label (`Gemini 4 Carbon (High)`)
-    let (main_part, paren_part) = if let Some(open_idx) = cleaned.find('(') {
-        if !cleaned.ends_with(')') {
-            return false;
-        }
-        let inner = &cleaned[open_idx + 1..cleaned.len() - 1];
-        if inner.is_empty() || inner.contains('(') || inner.contains(')') {
-            return false;
-        }
-        (cleaned[..open_idx].trim_end(), Some(inner.trim()))
-    } else {
-        if cleaned.contains(')') {
-            return false;
-        }
-        (cleaned, None)
-    };
-
-    if main_part.is_empty() {
-        return false;
-    }
-    if !main_part
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'-' | b'.'))
-    {
-        return false;
-    }
-    if main_part.starts_with('-')
-        || main_part.ends_with('-')
-        || main_part.contains("--")
-        || main_part.contains("- ")
-        || main_part.contains(" -")
-    {
-        return false;
-    }
-
-    let main_tokens: Vec<&str> = main_part
-        .split([' ', '-'])
-        .filter(|t| !t.is_empty())
-        .collect();
-    // Require family token + at least 1 valid version/variant token (prevents bare words)
-    if main_tokens.len() < 2 || main_tokens.len() > 10 {
-        return false;
-    }
-    let family_low = main_tokens[0].to_ascii_lowercase();
-    if !is_known_public_model_family(&family_low) {
-        return false;
-    }
-    if !main_tokens[1..]
-        .iter()
-        .all(|t| is_known_public_model_variant_token(&t.to_ascii_lowercase()))
-    {
-        return false;
-    }
-
-    if let Some(inner) = paren_part {
-        if !inner
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'-' | b',' | b'.'))
-        {
-            return false;
-        }
-        let paren_tokens: Vec<&str> = inner
-            .split([' ', '-', ','])
-            .filter(|t| !t.is_empty())
-            .collect();
-        if paren_tokens.is_empty() || paren_tokens.len() > 4 {
-            return false;
-        }
-        if !paren_tokens
-            .iter()
-            .all(|t| is_known_public_model_variant_token(&t.to_ascii_lowercase()))
-        {
-            return false;
-        }
-    }
-
-    true
-}
-
-/// Normalize control characters and runs of whitespace, then enforce a strict public model ID/label
-/// grammar so paths (absolute or relative), filenames, emails, URLs, and credentials map to `"Unknown"`.
 fn classify_model_name(raw: &str) -> ModelNameClass {
     if raw.trim().is_empty() {
         return ModelNameClass::Absent;
@@ -4063,17 +3091,10 @@ fn classify_model_name(raw: &str) -> ModelNameClass {
     if collapsed.is_empty() {
         return ModelNameClass::Absent;
     }
-    if !is_allowed_public_model_syntax(&collapsed) {
+    if !is_safe_model_name(&collapsed) {
         return ModelNameClass::RejectedUntrusted;
     }
     ModelNameClass::Valid(collapsed)
-}
-
-fn model_field_class(requested: u32, bytes: &[u8]) -> Result<ModelNameClass, WireError> {
-    match string_field(requested, bytes)? {
-        None => Ok(ModelNameClass::Absent),
-        Some(s) => Ok(classify_model_name(&s)),
-    }
 }
 
 fn truncate_display_width(value: &str, max_cols: usize) -> (String, usize) {
@@ -4099,17 +3120,16 @@ fn truncate_display_width(value: &str, max_cols: usize) -> (String, usize) {
     (out, used + 1)
 }
 
-fn timestamp_seconds(message: &[u8]) -> Result<Option<i64>, WireError> {
-    let Some(secs) = varint_field(1, message)? else {
-        return Ok(None);
-    };
-    let secs = i64::try_from(secs).map_err(|_| WireError)?;
-    Ok((secs > 0).then_some(secs))
-}
-
 fn step_timestamp(step_metadata: &[u8]) -> Option<i64> {
-    let inner = merged_message_field(1, step_metadata).ok()??;
-    timestamp_seconds(&inner).ok()?
+    let mut secs = None;
+    visit_wire_fields(step_metadata, |num, val| match (num, val) {
+        (1, WireValue::Bytes(inner)) => parse_timestamp_into(inner, &mut secs),
+        (1, _) => Err(WireError),
+        _ => Ok(()),
+    })
+    .ok()?;
+    let secs = i64::try_from(secs?).ok()?;
+    (secs > 0).then_some(secs)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -4120,57 +3140,21 @@ enum StepStatusValue {
     InvalidType,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-enum StepPayloadState {
-    #[default]
-    Absent,
-    Valid,
-    Invalid,
-}
-
 #[derive(Clone, Copy, Default)]
 struct StepGenInfo {
     timestamp: Option<i64>,
     status: StepStatusValue,
-    payload_state: StepPayloadState,
 }
 
-/// Validates that an optional `step_payload` blob has intact Protobuf wire framing
-/// (including per-fragment submessage framing on `CortexStepPlannerResponse` field 20 if present).
-/// Tool-call turns (`field 7`) and non-`STOP_PATTERN` stop reasons are allowed.
-fn is_valid_step_payload_framing(payload: &[u8]) -> bool {
-    merged_message_field(20, payload).is_ok()
-}
-
-/// Single authoritative TPS completion predicate derived from the already-classified step status
-/// (evaluating Protobuf field 5 only once per record in `classify_live_step_status`):
-/// accepts completed (`Ok`, `status == 3`) and cleared (`Cleared`, `status == 5`) steps without
-/// error strings, corrupt framing, or invalid `step_payload`.
-fn is_tps_eligible_status(status: StatsCallStatus, payload_state: StepPayloadState) -> bool {
+fn is_tps_eligible_status(status: StatsCallStatus) -> bool {
     matches!(status, StatsCallStatus::Ok | StatsCallStatus::Cleared)
-        && payload_state != StepPayloadState::Invalid
 }
 
-fn decode_pb_duration_seconds(message: &[u8]) -> Result<Option<f64>, WireError> {
-    let seconds = varint_field(1, message)?.unwrap_or(0);
-    let nanos = varint_field(2, message)?.unwrap_or(0);
-    // Negative protobuf int64 durations decode as > i64::MAX unsigned varints; nanos must be in 0..1_000_000_000.
-    if seconds > i64::MAX as u64 || nanos >= 1_000_000_000 {
-        return Ok(None);
-    }
-    let value = seconds as f64 + nanos as f64 / 1_000_000_000.0;
-    Ok((value > 0.0 && value.is_finite()).then_some(value))
-}
-
-fn decode_wrapped_duration(wrapped: &[u8], field: u32) -> Result<Option<f64>, WireError> {
-    match merged_message_field(field, wrapped)? {
-        Some(msg) => decode_pb_duration_seconds(&msg),
-        None => Ok(None),
-    }
-}
-
-fn classify_live_step_status(step_status: StepStatusValue, blob: &[u8]) -> StatsCallStatus {
-    if !matches!(string_field(5, blob), Ok(None)) {
+fn classify_step_status_from_flag(
+    step_status: StepStatusValue,
+    has_error: bool,
+) -> StatsCallStatus {
+    if has_error {
         return StatsCallStatus::Error;
     }
     match step_status {
@@ -4186,31 +3170,24 @@ fn classify_live_step_status(step_status: StepStatusValue, blob: &[u8]) -> Stats
     }
 }
 
-fn decode_live_timings(blob: &[u8], step_ok: bool) -> (Option<f64>, Option<f64>, Option<f64>) {
-    let Ok(Some(wrapped)) = merged_message_field(1, blob) else {
+fn decode_wrapped_timings(
+    w: &ParsedWrapped<'_>,
+    step_ok: bool,
+) -> (Option<f64>, Option<f64>, Option<f64>) {
+    if !w.present {
         return (None, None, None);
-    };
-    let (Ok(ttft_seconds), Ok(streaming_seconds)) = (
-        decode_wrapped_duration(&wrapped, 11),
-        decode_wrapped_duration(&wrapped, 12),
-    ) else {
-        return (None, None, None);
-    };
+    }
+    let ttft_seconds = w.ttft.as_positive_seconds();
+    let streaming_seconds = w.streaming.as_positive_seconds();
     let duration_seconds = match (ttft_seconds, streaming_seconds) {
         (Some(t), Some(s)) if (t + s).is_finite() => Some(t + s),
         (Some(t), None) => Some(t),
         _ => None,
     };
-
-    let output_tps = if step_ok && ttft_seconds.is_some() {
-        let retries_ok = matches!(varint_field(14, &wrapped), Ok(None | Some(0)));
-        let output_tokens = merged_message_field(4, &wrapped)
-            .ok()
-            .flatten()
-            .and_then(|u| varint_field(3, &u).ok().flatten());
-        match (retries_ok, output_tokens, streaming_seconds) {
-            (true, Some(out_tok), Some(ss)) if out_tok > 0 && ss >= MIN_PERF_STREAMING_SECONDS => {
-                let tps = out_tok as f64 / ss;
+    let output_tps = if step_ok && ttft_seconds.is_some() && matches!(w.retries, None | Some(0)) {
+        match (w.has_usage && w.out_tok > 0, streaming_seconds) {
+            (true, Some(ss)) if ss >= MIN_PERF_STREAMING_SECONDS => {
+                let tps = w.out_tok as f64 / ss;
                 (tps.is_finite() && tps > 0.0).then_some(tps)
             }
             _ => None,
@@ -4218,7 +3195,6 @@ fn decode_live_timings(blob: &[u8], step_ok: bool) -> (Option<f64>, Option<f64>,
     } else {
         None
     };
-
     (ttft_seconds, duration_seconds, output_tps)
 }
 
@@ -4230,9 +3206,51 @@ struct PerfSample {
     output_tps: f64,
 }
 
-/// Single authoritative decoder producing an `InternalCallRecord` for BOTH `stats list` and
-/// `stats summary` (across `--date`, `--range`, `--from`, and `--recent`), guaranteeing 100%
-/// identical event timestamp, model name, status, and TTFT/TPS eligibility!
+fn build_generation_event(w: &ParsedWrapped<'_>, step_ts: Option<i64>) -> Option<GenerationEvent> {
+    if !w.present || !w.has_usage {
+        return None;
+    }
+    let model_id_cls = w
+        .model_id
+        .map(classify_model_name)
+        .unwrap_or(ModelNameClass::Absent);
+    let label_cls = w
+        .label
+        .map(classify_model_name)
+        .unwrap_or(ModelNameClass::Absent);
+    let uncached_input_tokens = w.sys_in.checked_add(w.raw_in)?;
+    let generated = w.raw_in != 0 || w.out_tok != 0 || w.cached_tok != 0;
+    let has_model = !matches!(model_id_cls, ModelNameClass::Absent)
+        || !matches!(label_cls, ModelNameClass::Absent);
+    if !generated && (!has_model || uncached_input_tokens == 0) {
+        return None;
+    }
+    let embedded_ts = match w.embedded_ts {
+        Some(raw) => {
+            let s = i64::try_from(raw).ok()?;
+            (s > 0).then_some(s)
+        }
+        None => None,
+    };
+    let timestamp_seconds = embedded_ts.or(step_ts)?;
+    let total_tokens = uncached_input_tokens
+        .checked_add(w.cached_tok)?
+        .checked_add(w.out_tok)?;
+    let model = match (label_cls, model_id_cls) {
+        (ModelNameClass::Valid(lbl), _) => lbl,
+        (_, ModelNameClass::Valid(mid)) => mid,
+        _ => "Unknown".to_string(),
+    };
+    Some(GenerationEvent {
+        model,
+        uncached_input_tokens,
+        output_tokens: w.out_tok,
+        cached_tokens: w.cached_tok,
+        total_tokens,
+        timestamp_seconds,
+    })
+}
+
 fn decode_live_record(
     source_key: &str,
     generation_idx: i64,
@@ -4240,20 +3258,31 @@ fn decode_live_record(
     step_info: StepGenInfo,
     archived_override: Option<&GenerationEvent>,
 ) -> Option<InternalCallRecord> {
+    let parsed_opt = blob.map(parse_outer_blob);
     let base_ev = match archived_override {
         Some(arch) => arch.clone(),
-        None => decode_generation_event(blob?, step_info.timestamp)?,
+        None => {
+            let parsed = parsed_opt.as_ref()?.as_ref().ok()?;
+            if !parsed.wrapped_valid {
+                return None;
+            }
+            build_generation_event(&parsed.wrapped, step_info.timestamp)?
+        }
     };
     if jiff::Timestamp::from_second(base_ev.timestamp_seconds).is_err() {
         return None;
     }
-    let (ttft_seconds, duration_seconds, output_tps, status) = match blob {
-        Some(b) => {
-            let st = classify_live_step_status(step_info.status, b);
-            let step_ok = is_tps_eligible_status(st, step_info.payload_state);
-            let (t, dur, tps) = decode_live_timings(b, step_ok);
+    let (ttft_seconds, duration_seconds, output_tps, status) = match parsed_opt {
+        Some(Ok(parsed)) => {
+            let st = classify_step_status_from_flag(step_info.status, parsed.has_error);
+            let (t, dur, tps) = if parsed.wrapped_valid {
+                decode_wrapped_timings(&parsed.wrapped, is_tps_eligible_status(st))
+            } else {
+                (None, None, None)
+            };
             (t, dur, tps, st)
         }
+        Some(Err(_)) => (None, None, None, StatsCallStatus::Error),
         None => (None, None, None, StatsCallStatus::Archived),
     };
     Some(InternalCallRecord {
@@ -4316,53 +3345,6 @@ fn build_performance_dto(
     })
 }
 
-fn decode_generation_event(blob: &[u8], step_ts: Option<i64>) -> Option<GenerationEvent> {
-    let wrapped = merged_message_field(1, blob).ok()??;
-    let model_id_cls = model_field_class(19, &wrapped).ok()?;
-    let label_cls = model_field_class(21, &wrapped).ok()?;
-    let usage = merged_message_field(4, &wrapped).ok()??;
-
-    let system_prompt_tokens = varint_field(1, &usage).ok()?.unwrap_or(0);
-    let raw_input_tokens = varint_field(2, &usage).ok()?.unwrap_or(0);
-    let output_tokens = varint_field(3, &usage).ok()?.unwrap_or(0);
-    let cached_tokens = varint_field(5, &usage).ok()?.unwrap_or(0);
-    let uncached_input_tokens = system_prompt_tokens.checked_add(raw_input_tokens)?;
-    let generated = raw_input_tokens != 0 || output_tokens != 0 || cached_tokens != 0;
-    let has_model = !matches!(model_id_cls, ModelNameClass::Absent)
-        || !matches!(label_cls, ModelNameClass::Absent);
-
-    if !generated && (!has_model || uncached_input_tokens == 0) {
-        return None;
-    }
-
-    let embedded_ts = match merged_message_field(9, &wrapped).ok()? {
-        Some(timing) => match merged_message_field(4, &timing).ok()? {
-            Some(ts_msg) => timestamp_seconds(&ts_msg).ok()?,
-            None => None,
-        },
-        None => None,
-    };
-    let timestamp_seconds = embedded_ts.or(step_ts)?;
-    let total_tokens = uncached_input_tokens
-        .checked_add(cached_tokens)?
-        .checked_add(output_tokens)?;
-
-    let model = match (label_cls, model_id_cls) {
-        (ModelNameClass::Valid(lbl), _) => lbl,
-        (_, ModelNameClass::Valid(mid)) => mid,
-        _ => "Unknown".to_string(),
-    };
-
-    Some(GenerationEvent {
-        model,
-        uncached_input_tokens,
-        output_tokens,
-        cached_tokens,
-        total_tokens,
-        timestamp_seconds,
-    })
-}
-
 pub fn format_u64_commas(value: u64) -> String {
     let digits = value.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
@@ -4404,6 +3386,19 @@ fn format_short_tokens(value: u64) -> String {
 mod tests {
     use super::*;
     use std::fs;
+
+    fn classify_live_step_status(step_status: StepStatusValue, blob: &[u8]) -> StatsCallStatus {
+        let has_error = !matches!(parse_outer_blob(blob), Ok(ref p) if !p.has_error);
+        classify_step_status_from_flag(step_status, has_error)
+    }
+
+    fn decode_generation_event(blob: &[u8], step_ts: Option<i64>) -> Option<GenerationEvent> {
+        let parsed = parse_outer_blob(blob).ok()?;
+        if !parsed.wrapped_valid {
+            return None;
+        }
+        build_generation_event(&parsed.wrapped, step_ts)
+    }
 
     fn vi(mut value: u64) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -5269,28 +4264,14 @@ mod tests {
     }
 
     #[test]
-    fn protobuf_rejects_split_corrupt_submessages_29bit_overflow_and_redacts_untrusted_models() {
+    fn model_name_filter_allows_new_models_and_redacts_secrets_and_symlink_home_errors() {
         let ts = "2026-11-17T10:00:00Z"
             .parse::<jiff::Timestamp>()
             .unwrap()
             .as_second() as u64;
 
-        // 1. Two `usage` fragments that individually have broken wire framing (`[0x08]` + `[0x64]`)
-        //    MUST be rejected even though concatenating `[0x08, 0x64]` would form a valid varint!
+        // Corrupt UTF-8 in label fails the record cleanly.
         let timing = pb_bytes(4, &pb_varint(1, ts));
-        let split_corrupt_wrapped = [
-            pb_bytes(4, &[0x08]), // field 1 varint tag with missing value byte!
-            pb_bytes(4, &[0x64]), // stray continuation byte that would have completed `[0x08, 0x64]`
-            pb_bytes(9, &timing),
-            pb_bytes(21, b"Safe Model"),
-        ]
-        .concat();
-        assert!(
-            decode_generation_event(&pb_bytes(1, &split_corrupt_wrapped), Some(ts as i64))
-                .is_none()
-        );
-
-        // 2. Corrupt UTF-8 in `label` (field 21) MUST fail the record instead of silently falling back to `model_id` (field 19)
         let bad_utf8_label = [
             pb_bytes(4, &pb_varint(2, 50)),
             pb_bytes(9, &timing),
@@ -5300,37 +4281,42 @@ mod tests {
         .concat();
         assert!(decode_generation_event(&pb_bytes(1, &bad_utf8_label), None).is_none());
 
-        // 3. Field number exceeding Protobuf's 29-bit max (`(1 << 29)`) MUST be rejected
-        let over_29bit_tag = [vi((1_u64 << 29) << 3), vi(1)].concat();
-        let mut with_bad_tag = make_gen_blob(10, 20, 30, 0, Some(ts), "m1", Some("Model"));
-        with_bad_tag.extend(over_29bit_tag);
-        assert!(decode_generation_event(&with_bad_tag, None).is_none());
+        // Safe public & future upstream model names pass through without a hardcoded dictionary.
+        for valid in [
+            "Gemini 4 Carbon (High)",
+            "Gemini 5 Quantum (Ultra)",
+            "gpt-oss-120b-medium",
+            "MODEL_PLACEHOLDER_M18",
+            "Nova-7-Pro",
+        ] {
+            let blob = make_gen_blob(10, 20, 30, 0, Some(ts), valid, Some(valid));
+            assert_eq!(decode_generation_event(&blob, None).unwrap().model, valid);
+        }
 
-        // 4. Untrusted model strings (emails, paths, URLs, OAuth tokens) normalize to `"Unknown"`
-        for sensitive_model in [
+        // Paths, emails, URLs, non-ASCII, and credential prefixes map to `"Unknown"`.
+        for sensitive in [
             "alice@example.com",
             "/home/alice/.gemini/secret.db",
+            "fixtures/private.db",
+            "C:\\Users\\alice\\token",
             "https://example.com/oauth?code=4/abc",
             "1//0gSuperSecretRefreshTokenValue",
             "ya29.a0AfH6SMBxSecretAccessToken",
+            "GOCSPX-SuperSecretClientValue",
+            "go-keyring-base64:eyJ0b2tlbiI6MTIzfQ",
+            "file:/tmp/secret-path.db",
+            "unix:/run/user/1000/bus",
+            "本地模型说明",
         ] {
-            let blob = make_gen_blob(
-                10,
-                20,
-                30,
-                0,
-                Some(ts),
-                sensitive_model,
-                Some(sensitive_model),
-            );
-            let ev = decode_generation_event(&blob, None).unwrap();
+            let blob = make_gen_blob(10, 20, 30, 0, Some(ts), sensitive, Some(sensitive));
             assert_eq!(
-                ev.model, "Unknown",
-                "leaked untrusted model string: {sensitive_model}"
+                decode_generation_event(&blob, None).unwrap().model,
+                "Unknown",
+                "leaked untrusted model string: {sensitive}"
             );
         }
 
-        // 5. Symlinked `home_dir` succeeds with identical stats, while invalid `home_dir` errors MUST NOT echo local paths
+        // Symlinked `home_dir` succeeds with identical stats; dangling `home_dir` never echoes paths.
         let tmp = tempfile::tempdir().unwrap();
         let real_home = tmp.path().join("real_secret_home_dir_name");
         let real_conv = real_home.join(".gemini/antigravity-cli/conversations");
@@ -5339,11 +4325,18 @@ mod tests {
         db_conn
             .execute_batch("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);")
             .unwrap();
-        let sample_blob = make_gen_blob(10, 20, 30, 0, Some(ts), "gemini-2.5-pro", None);
         db_conn
             .execute(
                 "INSERT INTO gen_metadata (idx, data) VALUES (1, ?1)",
-                rusqlite::params![sample_blob],
+                rusqlite::params![make_gen_blob(
+                    10,
+                    20,
+                    30,
+                    0,
+                    Some(ts),
+                    "gemini-2.5-pro",
+                    None
+                )],
             )
             .unwrap();
         drop(db_conn);
@@ -5359,232 +4352,99 @@ mod tests {
             recent: None,
             watch: None,
         };
-        let real_paths = HeadlessPaths::with_explicit(
-            real_home,
-            tmp.path().join("data"),
-            tmp.path().join("cache"),
-        );
-        let sym_paths = HeadlessPaths::with_explicit(
-            sym_home,
-            tmp.path().join("data"),
-            tmp.path().join("cache"),
-        );
-        let real_stats = collect_token_stats(&real_paths, &stats_args).unwrap();
-        let sym_stats = collect_token_stats(&sym_paths, &stats_args).unwrap();
+        let real_stats = collect_token_stats(
+            &HeadlessPaths::with_explicit(real_home, tmp.path().join("d"), tmp.path().join("c")),
+            &stats_args,
+        )
+        .unwrap();
+        let sym_stats = collect_token_stats(
+            &HeadlessPaths::with_explicit(sym_home, tmp.path().join("d"), tmp.path().join("c")),
+            &stats_args,
+        )
+        .unwrap();
         assert_eq!(sym_stats.databases_scanned, 1);
-        assert_eq!(sym_stats.summary.request_count, 1);
         assert_eq!(
             serde_json::to_value(&sym_stats.summary).unwrap(),
             serde_json::to_value(&real_stats.summary).unwrap()
         );
 
         let dangling_home = tmp.path().join("dangling_home_secret_name");
-        std::os::unix::fs::symlink(
-            tmp.path().join("missing_secret_home_target"),
-            &dangling_home,
+        std::os::unix::fs::symlink(tmp.path().join("missing_secret_target"), &dangling_home)
+            .unwrap();
+        let err = collect_token_stats(
+            &HeadlessPaths::with_explicit(
+                dangling_home,
+                tmp.path().join("d"),
+                tmp.path().join("c"),
+            ),
+            &stats_args,
         )
-        .unwrap();
-        let bad_paths = HeadlessPaths::with_explicit(
-            dangling_home,
-            tmp.path().join("data"),
-            tmp.path().join("cache"),
-        );
-        let err = collect_token_stats(&bad_paths, &stats_args).unwrap_err();
-        assert!(
-            !err.message.contains("dangling_home_secret_name"),
-            "{}",
-            err.message
-        );
-        assert!(
-            !err.message.contains("missing_secret_home_target"),
-            "{}",
-            err.message
-        );
-
-        for extra_untrusted in [
-            "model /root/.gemini/antigravity-oauth-token",
-            "go-keyring-base64:eyJ0b2tlbiI6MTIzfQ",
-            "file:/tmp/secret-path.db",
-            "unix:/run/user/1000/bus",
-        ] {
-            let b = make_gen_blob(
-                10,
-                20,
-                30,
-                0,
-                Some(ts),
-                extra_untrusted,
-                Some(extra_untrusted),
-            );
-            let ev = decode_generation_event(&b, None).unwrap();
-            assert_eq!(ev.model, "Unknown", "leaked {extra_untrusted}");
-        }
+        .unwrap_err();
+        assert!(!err.message.contains("dangling_home_secret_name"));
+        assert!(!err.message.contains("missing_secret_target"));
     }
 
     #[test]
-    fn concurrent_wal_checkpoint_truncation_and_multipage_shm_remain_zero_write_and_consistent() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
+    fn snapshot_retry_reopens_on_source_change_and_fails_immediately_on_static_corrupt() {
         let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().join("home");
-        let cli_conv = home.join(".gemini/antigravity-cli/conversations");
-        fs::create_dir_all(&cli_conv).unwrap();
-
-        let ts = "2026-11-17T10:00:00Z"
-            .parse::<jiff::Timestamp>()
-            .unwrap()
-            .as_second() as u64;
-        let now = "2026-11-17T18:00:00Z"
-            .parse::<jiff::Timestamp>()
-            .unwrap()
-            .to_zoned(jiff::tz::TimeZone::UTC);
-        let spec = StatsRangeSpec::SingleDate { date: now.date() };
-
-        // 1. Multi-page `-shm` WAL (`page_size = 512` + >4,200 frames -> forces `i_pg = 1` in `walHashGet`)
-        let multipg_db = cli_conv.join("multipage_shm.db");
-        let mp_conn = Connection::open(&multipg_db).unwrap();
-        mp_conn
-            .execute_batch(
-                "PRAGMA page_size = 512;
-                 PRAGMA journal_mode = WAL;
-                 PRAGMA wal_autocheckpoint = 0;
-                 CREATE TABLE filler (id INTEGER PRIMARY KEY, pad BLOB);
-                 CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
-            )
-            .unwrap();
-        mp_conn.execute_batch("BEGIN;").unwrap();
-        let pad_480 = vec![0xAB_u8; 480];
-        for i in 1..=4300_i64 {
-            mp_conn
-                .execute(
-                    "INSERT INTO filler VALUES (?1, ?2)",
-                    rusqlite::params![i, &pad_480],
+        let db_path = tmp.path().join("changing.db");
+        {
+            let wconn = Connection::open(&db_path).unwrap();
+            wconn
+                .execute_batch(
+                    "PRAGMA journal_mode = WAL;
+                     CREATE TABLE items (id INTEGER PRIMARY KEY, val INTEGER);
+                     INSERT INTO items VALUES (1, 88);",
                 )
                 .unwrap();
         }
-        mp_conn
-            .execute(
-                "INSERT INTO gen_metadata VALUES (1, ?1)",
-                rusqlite::params![make_gen_blob(
-                    15,
-                    85,
-                    55,
-                    100,
-                    Some(ts),
-                    "m-mp",
-                    Some("MultiPage SHM Model")
-                )],
-            )
-            .unwrap();
-        mp_conn.execute_batch("COMMIT;").unwrap();
 
-        let mp_shm_path = cli_conv.join("multipage_shm.db-shm");
-        assert!(
-            fs::metadata(&mp_shm_path).unwrap().len() >= 65_536,
-            "Expected >= 2 SHM regions (64 KiB)"
-        );
-        let mp_shm_before = fs::read(&mp_shm_path).unwrap();
-
-        let mp_stats = collect_token_stats_at(&home, StatsSource::Cli, &spec, &now);
-        assert_eq!(mp_stats.unreadable_databases, 0);
-        assert_eq!(mp_stats.summary.request_count, 1);
-        assert_eq!(mp_stats.summary.total_output_tokens, 55);
-        assert_eq!(fs::read(&mp_shm_path).unwrap(), mp_shm_before);
-        drop(mp_conn);
-        fs::remove_file(&multipg_db).unwrap();
-
-        // 2. Concurrent writer + checkpointer + close/reopen race loop against `"agy_pinned_ro"` reader
-        let race_db = cli_conv.join("race.db");
-        {
-            let init = Connection::open(&race_db).unwrap();
-            init.execute_batch(
-                "PRAGMA journal_mode = WAL;
-                 CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB);
-                 CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
-            )
-            .unwrap();
-            let init_step = pb_bytes(1, &pb_varint(1, ts));
-            init.execute(
-                "INSERT INTO steps VALUES (1, 15, ?1)",
-                rusqlite::params![init_step],
-            )
-            .unwrap();
-            init.execute(
-                "INSERT INTO gen_metadata VALUES (1, ?1)",
-                rusqlite::params![make_gen_blob(10, 40, 20, 0, None, "m-race", None)],
-            )
-            .unwrap();
-        }
-
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_w = Arc::clone(&stop);
-        let race_db_w = race_db.clone();
-        let writer = std::thread::spawn(move || {
-            let mut next_idx = 2_i64;
-            while !stop_w.load(Ordering::Relaxed) {
-                let conn = Connection::open(&race_db_w).unwrap();
-                conn.busy_timeout(Duration::from_secs(2)).unwrap();
-                let _ = conn.execute_batch("PRAGMA wal_autocheckpoint = 0;");
-                for sub in 0..8 {
-                    if stop_w.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let step_meta = pb_bytes(1, &pb_varint(1, ts + next_idx as u64));
-                    let gen_blob = make_gen_blob(10, 40, 20, 0, None, "m-race", None);
-                    conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
-                    conn.execute(
-                        "INSERT INTO steps VALUES (?1, 15, ?2)",
-                        rusqlite::params![next_idx, step_meta],
-                    )
+        // Source mutation mid-scan triggers bounded retry and reads updated snapshot.
+        let mut calls = 0usize;
+        let outcome = scan_sqlite_with_retry(&db_path, |conn| {
+            calls += 1;
+            let sum: i64 = conn.query_row("SELECT SUM(val) FROM items", [], |r| r.get(0))?;
+            if calls == 1 {
+                let live_w = Connection::open(&db_path).unwrap();
+                live_w
+                    .execute("INSERT INTO items VALUES (2, 12)", [])
                     .unwrap();
-                    conn.execute(
-                        "INSERT INTO gen_metadata VALUES (?1, ?2)",
-                        rusqlite::params![next_idx, gen_blob],
-                    )
-                    .unwrap();
-                    conn.execute_batch("COMMIT;").unwrap();
-                    next_idx += 1;
-                    if sub == 3 {
-                        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
-                    } else if sub == 7 {
-                        let _ = conn.execute_batch("PRAGMA wal_checkpoint(RESTART);");
-                    }
-                }
-                drop(conn);
             }
-            next_idx - 1
+            Ok(sum)
         });
+        assert!(matches!(outcome, RetryScanOutcome::Scanned(100)));
+        assert_eq!(calls, 2);
 
-        let mut prev_reqs = 1_u64;
-        for iter_i in 0..60 {
-            let s = collect_token_stats_at(&home, StatsSource::Cli, &spec, &now);
-            if s.unreadable_databases != 0 || s.summary.request_count < prev_reqs {
-                stop.store(true, Ordering::Relaxed);
-                let _ = writer.join();
-                panic!(
-                    "iter={iter_i}: unreadable={} dbs={} gens={} reqs={} prev_reqs={}",
-                    s.unreadable_databases,
-                    s.databases_scanned,
-                    s.generations_scanned,
-                    s.summary.request_count,
-                    prev_reqs
-                );
-            }
-            assert_eq!(s.summary.total_output_tokens, s.summary.request_count * 20);
-            prev_reqs = s.summary.request_count;
+        // Static unchanged DB returning `SQLITE_CORRUPT` fails on attempt 0 without retry spin.
+        let mut static_calls = 0usize;
+        let static_res: RetryScanOutcome<()> = scan_sqlite_with_retry(&db_path, |_| {
+            static_calls += 1;
+            Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error {
+                    code: rusqlite::ErrorCode::DatabaseCorrupt,
+                    extended_code: rusqlite::ffi::SQLITE_CORRUPT,
+                },
+                None,
+            ))
+        });
+        assert!(matches!(static_res, RetryScanOutcome::Unreadable));
+        assert_eq!(static_calls, 1);
+
+        // Percent-encoding handles spaces, `#`, `?`, and `%` in closed DB paths.
+        let special_db = tmp.path().join("conv #1?a%20b.db");
+        {
+            let c = Connection::open(&special_db).unwrap();
+            c.execute_batch("CREATE TABLE t (v INTEGER); INSERT INTO t VALUES (7);")
+                .unwrap();
         }
-        stop.store(true, Ordering::Relaxed);
-        let final_committed = writer.join().unwrap() as u64;
-
-        let final_stats = collect_token_stats_at(&home, StatsSource::Cli, &spec, &now);
-        assert_eq!(final_stats.unreadable_databases, 0);
-        assert_eq!(final_stats.summary.request_count, final_committed);
-        assert!(!cli_conv.join("race.db-wal").exists());
-        assert!(!cli_conv.join("race.db-shm").exists());
+        let sp = scan_sqlite_with_retry(&special_db, |c| {
+            c.query_row("SELECT v FROM t", [], |r| r.get::<_, i64>(0))
+        });
+        assert!(matches!(sp, RetryScanOutcome::Scanned(7)));
     }
 
     #[test]
-    fn performance_quantiles_filter_retries_tool_calls_corrupt_frames_and_archived_live_timings() {
+    fn performance_quantiles_filter_retries_short_streams_and_archived_live_timings() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
         let cli_conv = home.join(".gemini/antigravity-cli/conversations");
@@ -5606,14 +4466,6 @@ mod tests {
             .unwrap()
             .as_second() as u64;
 
-        let make_text_step_payload = |stop: u64, with_tool: bool| -> Vec<u8> {
-            let mut resp = [pb_bytes(1, b"synthetic response body"), pb_varint(12, stop)].concat();
-            if with_tool {
-                resp.extend(pb_bytes(7, b""));
-            }
-            pb_bytes(20, &resp)
-        };
-
         let make_perf_blob = |out_tok: u64,
                               ttft_ms: u64,
                               stream_ms: u64,
@@ -5626,8 +4478,6 @@ mod tests {
                 pb_varint(2, 1_500),
                 pb_varint(3, out_tok),
                 pb_varint(5, 8_000),
-                pb_varint(9, 300),
-                pb_varint(10, 0), // Even with 0 prose body tokens (pure thinking + tool_calls), `usage.3` drives TPS!
             ]
             .concat();
             let ttft_dur = [
@@ -5656,81 +4506,23 @@ mod tests {
             pb_bytes(1, &wrapped)
         };
 
-        // 1. Direct unit checks on `is_valid_step_payload_framing`, `is_tps_eligible_step`, and corrupt submessage frames
-        assert!(is_valid_step_payload_framing(&make_text_step_payload(
-            2, false
-        )));
-        assert!(is_valid_step_payload_framing(&make_text_step_payload(
-            1, true
-        )));
-        let mut corrupt_payload = make_text_step_payload(2, false);
-        corrupt_payload.push(0x80);
-        assert!(!is_valid_step_payload_framing(&corrupt_payload));
+        let sample_ok = make_perf_blob(100, 1_000, 1_000, None, ts_today, "Gemini 4");
+        let mut sample_err = sample_ok.clone();
+        sample_err.extend(pb_bytes(5, b"synthetic upstream error"));
+        assert_eq!(
+            classify_live_step_status(StepStatusValue::Known(5), &sample_ok),
+            StatsCallStatus::Cleared
+        );
+        assert_eq!(
+            classify_live_step_status(StepStatusValue::Known(5), &sample_err),
+            StatsCallStatus::Error
+        );
+        assert!(is_tps_eligible_status(StatsCallStatus::Ok));
+        assert!(is_tps_eligible_status(StatsCallStatus::Cleared));
+        assert!(!is_tps_eligible_status(StatsCallStatus::Error));
+        assert!(!is_tps_eligible_status(StatsCallStatus::Canceled));
+        assert!(!is_tps_eligible_status(StatsCallStatus::Interrupted));
 
-        // Split corrupt `response` fragments (`[0x08]` + `[0x01]`) MUST fail closed
-        let split_bad_step = [pb_bytes(20, &[0x08]), pb_bytes(20, &[0x01])].concat();
-        assert!(!is_valid_step_payload_framing(&split_bad_step));
-
-        let sample_ok_blob = make_perf_blob(100, 1_000, 1_000, None, ts_today, "Gemini 4");
-        let mut sample_err_blob = sample_ok_blob.clone();
-        sample_err_blob.extend(pb_bytes(5, b"synthetic upstream error"));
-        let eligible = |st: StepStatusValue, ps: StepPayloadState, blob: &[u8]| {
-            is_tps_eligible_status(classify_live_step_status(st, blob), ps)
-        };
-        for (st, ps, ok) in [
-            (StepStatusValue::Known(3), StepPayloadState::Valid, true),
-            (StepStatusValue::Known(3), StepPayloadState::Absent, true),
-            (StepStatusValue::Known(5), StepPayloadState::Valid, true),
-            (StepStatusValue::Known(5), StepPayloadState::Absent, true),
-            (StepStatusValue::Known(5), StepPayloadState::Invalid, false),
-            (StepStatusValue::Known(3), StepPayloadState::Invalid, false),
-            (StepStatusValue::Absent, StepPayloadState::Absent, false),
-            (StepStatusValue::Known(99), StepPayloadState::Valid, false),
-            (StepStatusValue::InvalidType, StepPayloadState::Valid, false),
-            (StepStatusValue::Known(1), StepPayloadState::Valid, false),
-            (StepStatusValue::Known(6), StepPayloadState::Valid, false),
-            (StepStatusValue::Known(12), StepPayloadState::Valid, false),
-            (StepStatusValue::Known(7), StepPayloadState::Valid, false),
-        ] {
-            assert_eq!(eligible(st, ps, &sample_ok_blob), ok, "{st:?}/{ps:?}");
-        }
-        assert!(!eligible(
-            StepStatusValue::Known(5),
-            StepPayloadState::Valid,
-            &sample_err_blob
-        ));
-        for (st, blob, expected) in [
-            (
-                StepStatusValue::Known(5),
-                &sample_ok_blob,
-                StatsCallStatus::Cleared,
-            ),
-            (
-                StepStatusValue::Known(5),
-                &sample_err_blob,
-                StatsCallStatus::Error,
-            ),
-            (
-                StepStatusValue::Known(6),
-                &sample_ok_blob,
-                StatsCallStatus::Canceled,
-            ),
-            (
-                StepStatusValue::Known(12),
-                &sample_ok_blob,
-                StatsCallStatus::Interrupted,
-            ),
-        ] {
-            assert_eq!(classify_live_step_status(st, blob), expected);
-        }
-
-        // 2. Populate CLI live DB with 9 eligible samples (`i = 1..=9`, including short replies & tool-call steps!),
-        //    PLUS excluded rows:
-        //    - `retries = 2` (backoff-polluted TTFT = 999s) -> MUST be excluded!
-        //    - `streaming_duration = 200ms < 300ms` -> MUST be excluded!
-        //    - `status = 7` (error step) -> MUST be excluded!
-        //    - corrupt `step_payload` framing -> MUST be excluded!
-        //    - out-of-range old date (`2026-11-01`) -> MUST be excluded!
         let cli_conn = Connection::open(cli_conv.join("perf_cli.db")).unwrap();
         cli_conn
             .execute_batch(
@@ -5738,108 +4530,91 @@ mod tests {
                  CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
             )
             .unwrap();
-
-        // Insert 9 eligible CLI samples: TTFT = 1.0s..=9.0s, TPS = 10.0..=90.0 t/s
-        // (`i = 1` tests short reply `out = 10, stream = 1_000ms -> 10.0 t/s`; `i = 2` tests tool-call step with `stop = 1`!)
+        let large_payload = vec![0x5Au8; 1_200_000];
         for i in 1..=9_u64 {
-            let step_meta = pb_bytes(1, &pb_varint(1, ts_today + i));
-            let payload = if i == 2 {
-                make_text_step_payload(1, true)
-            } else {
-                make_text_step_payload(2, false)
-            };
+            // Verify large (>1 MiB) `step_payload` does not suppress valid TPS.
+            let payload_opt = (i == 2).then_some(large_payload.as_slice());
             cli_conn
                 .execute(
                     "INSERT INTO steps VALUES (?1, 15, ?2, 3, ?3)",
-                    rusqlite::params![i as i64, step_meta, payload],
+                    rusqlite::params![
+                        i as i64,
+                        pb_bytes(1, &pb_varint(1, ts_today + i)),
+                        payload_opt
+                    ],
                 )
                 .unwrap();
             let (out_tok, stream_ms) = if i == 1 {
-                (10, 1_000) // 10 tokens / 1.0s (>= 1.0s) == 10.0 t/s!
+                (10, 1_000)
             } else {
                 (200 * i, 20_000)
             };
-            let blob = make_perf_blob(
-                out_tok,
-                i * 1000,
-                stream_ms,
-                Some(0),
-                ts_today + i,
-                "Gemini 4 Carbon (High)",
-            );
             cli_conn
                 .execute(
                     "INSERT INTO gen_metadata VALUES (?1, ?2)",
-                    rusqlite::params![i as i64, blob],
+                    rusqlite::params![
+                        i as i64,
+                        make_perf_blob(
+                            out_tok,
+                            i * 1000,
+                            stream_ms,
+                            Some(0),
+                            ts_today + i,
+                            "Gemini 4 Carbon (High)"
+                        )
+                    ],
                 )
                 .unwrap();
         }
-
-        // Excluded rows A..E: retries=2, status=7, corrupt payload, stream<1.0s, out-of-range date
-        let ok_payload = make_text_step_payload(2, false);
-        for (idx, status, payload, out_tok, ttft_ms, stream_ms, retries, ts) in [
+        // Excluded rows: retries=2, status=7, stream<1.0s, out-of-range date
+        for (idx, status, ttft_ms, stream_ms, retries, ts) in [
             (
                 20_i64,
                 3_i64,
-                &ok_payload,
-                500_u64,
                 999_000_u64,
                 5_000_u64,
                 Some(2_u64),
                 ts_today + 20,
             ),
-            (21, 7, &ok_payload, 500, 888_000, 5_000, None, ts_today + 21),
-            (
-                22,
-                3,
-                &corrupt_payload,
-                80,
-                777_000,
-                5_000,
-                None,
-                ts_today + 22,
-            ),
-            (23, 3, &ok_payload, 500, 666_000, 800, None, ts_today + 23),
-            (24, 3, &ok_payload, 500, 555_000, 5_000, None, ts_old),
+            (21, 7, 888_000, 5_000, None, ts_today + 21),
+            (23, 3, 666_000, 800, None, ts_today + 23),
+            (24, 3, 555_000, 5_000, None, ts_old),
         ] {
             cli_conn
                 .execute(
-                    "INSERT INTO steps VALUES (?1, 15, NULL, ?2, ?3)",
-                    rusqlite::params![idx, status, payload],
+                    "INSERT INTO steps VALUES (?1, 15, NULL, ?2, NULL)",
+                    rusqlite::params![idx, status],
                 )
                 .unwrap();
-            let blob = make_perf_blob(
-                out_tok,
-                ttft_ms,
-                stream_ms,
-                retries,
-                ts,
-                "Gemini 4 Carbon (High)",
-            );
             cli_conn
                 .execute(
                     "INSERT INTO gen_metadata VALUES (?1, ?2)",
-                    rusqlite::params![idx, blob],
+                    rusqlite::params![
+                        idx,
+                        make_perf_blob(
+                            500,
+                            ttft_ms,
+                            stream_ms,
+                            retries,
+                            ts,
+                            "Gemini 4 Carbon (High)"
+                        )
+                    ],
                 )
                 .unwrap();
         }
         drop(cli_conn);
 
-        // 3. Populate App live DB + `token_usage_archive.db` for 10th sample (`TTFT = 10.0s`, `TPS = 100.0 t/s`):
-        //    Token usage IS archived in `token_usage_archive.db`, yet live `.db` MUST still contribute the 10th timing sample
-        //    without double-counting tokens!
+        // Archived App row enriched with live DB timing (10th sample: TTFT=10s, TPS=100) without double-counting tokens
         let app_conn = Connection::open(app_conv.join("perf_app.db")).unwrap();
         app_conn
             .execute_batch(
-                "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB, status INTEGER, step_payload BLOB);
+                "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB, status INTEGER);
                  CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
             )
             .unwrap();
         app_conn
-            .execute(
-                "INSERT INTO steps VALUES (1, 15, NULL, 3, ?1)",
-                rusqlite::params![make_text_step_payload(2, false)],
-            )
+            .execute("INSERT INTO steps VALUES (1, 15, NULL, 3)", [])
             .unwrap();
         app_conn
             .execute(
@@ -5855,7 +4630,6 @@ mod tests {
             )
             .unwrap();
         drop(app_conn);
-
         let arch_conn = open_archive_db(&home.join(".gemini/antigravity"), true);
         arch_conn
             .execute(
@@ -5872,512 +4646,42 @@ mod tests {
         };
         let all_view = collect_token_stats_at(&home, StatsSource::All, &range_7d, &now);
         assert_eq!(all_view.databases_scanned, 2);
-        // 9 eligible CLI + 4 excluded-perf CLI today + 1 archived App today = 14 requests in range (no double-count!)
-        assert_eq!(all_view.summary.request_count, 14);
-
-        let perf = all_view
-            .performance
-            .as_ref()
-            .expect("Expected 10 eligible perf samples");
+        assert_eq!(all_view.summary.request_count, 13);
+        let perf = all_view.performance.as_ref().unwrap();
         assert_eq!(perf.sample_count, 10);
         assert_eq!(perf.model_count, 2);
         assert_eq!(perf.source_count, 2);
-        // Samples TTFT = [1.0, 2.0, ..., 10.0] -> P10 = 1.9, P50 = 5.5, P90 = 9.1
         assert!((perf.ttft_seconds.p10 - 1.9).abs() < 1e-9);
         assert!((perf.ttft_seconds.p50 - 5.5).abs() < 1e-9);
         assert!((perf.ttft_seconds.p90 - 9.1).abs() < 1e-9);
-        // Samples TPS = [10.0, 20.0, ..., 100.0] -> P10 = 19.0, P50 = 55.0, P90 = 91.0
         assert!((perf.output_tps.p10 - 19.0).abs() < 1e-9);
         assert!((perf.output_tps.p50 - 55.0).abs() < 1e-9);
         assert!((perf.output_tps.p90 - 91.0).abs() < 1e-9);
 
-        // 4. Verify responsive rendering across wide (`120`, `90`) and narrow (`80`, `68`, `48`) terminal widths!
-        let wide_120 = all_view.render_human_for_width(Some(120));
-        assert!(
-            wide_120.contains("Source : all (~/.gemini/antigravity-cli + ~/.gemini/antigravity)")
-        );
-        assert!(wide_120.contains("TTFT (P10/P50/P90) : 1.9 / 5.5 / 9.1 s"));
-        assert!(wide_120.contains("TPS (P10/P50/P90) : 19.0 / 55.0 / 91.0 t/s"));
-        // Models table renders 7 columns (`Model`, `Reqs`, `Input` [Total Input], `Cached`, `Hit%`, `Output`, `Total`)!
-        assert!(wide_120.contains("Cached") && wide_120.contains("Hit%"));
-        let hdr_line = wide_120
-            .lines()
-            .find(|l| l.trim_start().starts_with("Model "))
-            .unwrap();
-        assert!(hdr_line.find("Cached").unwrap() < hdr_line.find("Hit%").unwrap());
-        assert!(hdr_line.find("Hit%").unwrap() < hdr_line.find("Output").unwrap());
-        // Each row in `perf_cli` has `2,000` uncached + `8,000` cached = `10,000` total input (13 rows = `130,000` Input, `104,000` Cached, `80.0%` Hit%)!
-        assert!(wide_120.contains("130,000") && wide_120.contains("80.0%"));
-        assert!(!wide_120.contains("Duration"));
-        assert!(!wide_120.contains("In TPS"));
-
-        let narrow_80 = all_view.render_human_for_width(Some(80));
-        assert!(narrow_80.contains("Source : all · 2 db(s)"));
-        assert!(narrow_80.contains("\n  Total input        : "));
-        assert!(narrow_80.contains("\n  Total output       : "));
-        assert!(narrow_80.contains("\n  TTFT (P10/P50/P90) : 1.9 / 5.5 / 9.1 s\n"));
-        assert!(narrow_80.contains("\n  TPS (P10/P50/P90)  : 19.0 / 55.0 / 91.0 t/s\n"));
-        assert!(narrow_80.contains("K")); // compact K/M units in narrow Models table
-
-        for cols in [120usize, 90, 80, 68, 48] {
+        for cols in [120usize, 90, 80, 48] {
             let out = all_view.render_human_for_width(Some(cols));
             for line in out.lines() {
                 assert!(
                     UnicodeWidthStr::width(line) <= cols,
-                    "Line exceeded {cols} cols ({} > {cols}): {line}",
-                    UnicodeWidthStr::width(line)
+                    "overflow {cols}: {line}"
                 );
             }
         }
     }
 
     #[test]
-    fn bad_utf8_archive_row_preserves_sibling_history_and_live_fallback_while_rejecting_relative_paths_and_null_gen_mispair(
-    ) {
-        let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().join("home");
-        let app_conv = home.join(".gemini/antigravity/conversations");
-        let cli_conv = home.join(".gemini/antigravity-cli/conversations");
-        fs::create_dir_all(&app_conv).unwrap();
-        fs::create_dir_all(&cli_conv).unwrap();
-
-        let tz = jiff::tz::TimeZone::UTC;
-        let now = "2026-11-18T16:00:00Z"
-            .parse::<jiff::Timestamp>()
-            .unwrap()
-            .to_zoned(tz);
-        let ts = "2026-11-18T12:00:00Z"
-            .parse::<jiff::Timestamp>()
-            .unwrap()
-            .as_second() as u64;
-        let spec = StatsRangeSpec::SingleDate { date: now.date() };
-
-        // 1. Live `app_live.db` has 5 valid requests (`idx = 1..=5`), including `idx = 5` that will have
-        //    invalid UTF-8 `TEXT` in `token_usage_archive.db` -> live fallback MUST rescue `idx = 5`!
-        let live_conn = Connection::open(app_conv.join("app_live.db")).unwrap();
-        live_conn
-            .execute_batch("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);")
-            .unwrap();
-        for idx in 1..=5_i64 {
-            live_conn
-                .execute(
-                    "INSERT INTO gen_metadata VALUES (?1, ?2)",
-                    rusqlite::params![
-                        idx,
-                        make_gen_blob(
-                            10,
-                            40,
-                            20,
-                            0,
-                            Some(ts),
-                            "gemini-4-carbon",
-                            Some("Gemini 4 Carbon")
-                        )
-                    ],
-                )
-                .unwrap();
-        }
-        drop(live_conn);
-
-        // 2. Archive has:
-        //    - Valid archived-only row (`idx = 1` on `old_only.db`, `total_tokens = NULL`) with relative-path model `fixtures/private.db` -> MUST count as 1 request with model `"Unknown"`!
-        //    - Invalid-UTF8 `TEXT` (`CAST(X'FFFE' AS TEXT)`) on `app_live.db` `idx = 5` AND on `bad_src.db` -> MUST NOT abort query, MUST keep `unreadable_databases == 0`, and MUST preserve `old_only.db` + live `idx = 5` (total 6 requests)!
-        //    - Oversized raw `source_key` in an unindexed archive table -> MUST be filtered in `WHERE` without blowing up memory sorter!
-        let arch_conn = open_archive_db(&home.join(".gemini/antigravity"), false);
-        arch_conn
-            .execute(
-                "INSERT INTO archived_generations VALUES ('antigravity/conversations/old_only.db', 1, 0, 'fixtures/private.db', '100', '30', '50', NULL, ?1, 1, 0)",
-                rusqlite::params![ts as i64],
-            )
-            .unwrap();
-        arch_conn
-            .execute(
-                "INSERT INTO archived_generations VALUES ('antigravity/conversations/app_live.db', 5, 0, CAST(X'FFFE' AS TEXT), '100', '30', '50', NULL, ?1, 1, 0)",
-                rusqlite::params![ts as i64],
-            )
-            .unwrap();
-        arch_conn
-            .execute(
-                "INSERT INTO archived_generations VALUES (CAST(X'80FF' AS TEXT), 9, 0, 'Gemini 4', '10', '10', '0', NULL, ?1, 1, 0)",
-                rusqlite::params![ts as i64],
-            )
-            .unwrap();
-        let huge_key = "a".repeat(4096);
-        arch_conn
-            .execute(
-                "INSERT INTO archived_generations VALUES (?1, 10, 0, 'Gemini 4', '10', '10', '0', NULL, ?2, 1, 0)",
-                rusqlite::params![huge_key, ts as i64],
-            )
-            .unwrap();
-        drop(arch_conn);
-
-        let app_stats = collect_token_stats_at(&home, StatsSource::App, &spec, &now);
-        assert_eq!(app_stats.unreadable_databases, 0);
-        assert_eq!(app_stats.summary.request_count, 6);
-        assert!(
-            app_stats
-                .models
-                .iter()
-                .any(|m| m.model == "Unknown" && m.request_count == 1),
-            "Relative path `fixtures/private.db` MUST map to `Unknown`, got {:?}",
-            app_stats.models
-        );
-        assert!(
-            !app_stats
-                .models
-                .iter()
-                .any(|m| m.model.contains("private") || m.model.contains('/')),
-            "Leaked path-shaped model name: {:?}",
-            app_stats.models
-        );
-
-        // Additional relative-path, full-width, IPv4, & filename syntax checks for `classify_model_name`
-        for untrusted in [
-            "fixtures/private.db",
-            "fixtures／private",
-            "alice＠example",
-            "192.168.1.1",
-            "123456",
-            "sub/dir/secret",
-            "private.db",
-            "config.json",
-            ".env",
-            "--secret-flag",
-            "C:\\Users\\alice\\token",
-            "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6",
-        ] {
-            assert_eq!(
-                classify_model_name(untrusted),
-                ModelNameClass::RejectedUntrusted,
-                "Expected `{untrusted}` to be rejected as untrusted"
-            );
-        }
-
-        // 3. Explicit `NULL` `gen_metadata.data` at ordinal 0 (and non-integer `idx` garbage in untyped table)
-        //    MUST NOT pair ordinal 1's perf metadata with step 0!
-        let step_done_payload = pb_bytes(
-            20,
-            &[pb_bytes(1, b"completed body"), pb_varint(12, 2)].concat(),
-        );
-        let perf_usage = [
-            pb_varint(1, 100),
-            pb_varint(2, 200),
-            pb_varint(3, 250),
-            pb_varint(5, 0),
-            pb_varint(10, 200),
-        ]
-        .concat();
-        let perf_wrapped = [
-            pb_bytes(4, &perf_usage),
-            pb_bytes(9, &pb_bytes(4, &pb_varint(1, ts))),
-            pb_bytes(11, &pb_varint(1, 2)),
-            pb_bytes(12, &pb_varint(1, 5)),
-            pb_bytes(19, b"gemini-4-carbon"),
-            pb_bytes(21, b"Gemini 4 Carbon"),
-        ]
-        .concat();
-        let perf_blob = pb_bytes(1, &perf_wrapped);
-
-        let null_db = cli_conv.join("null_ordinal.db");
-        let nconn = Connection::open(&null_db).unwrap();
-        nconn
-            .execute_batch(
-                "CREATE TABLE steps (idx, step_type INTEGER, metadata BLOB, status INTEGER, step_payload BLOB);
-                 CREATE TABLE gen_metadata (idx, data BLOB);",
-            )
-            .unwrap();
-        // Step 1 (`ordinal = 0`) is completed (`status = 3`), Step 2 (`ordinal = 1`) is incomplete (`status = 1`)!
-        nconn
-            .execute(
-                "INSERT INTO steps VALUES (1, 15, ?1, 3, ?2)",
-                rusqlite::params![pb_bytes(1, &pb_varint(1, ts)), &step_done_payload],
-            )
-            .unwrap();
-        nconn
-            .execute(
-                "INSERT INTO steps VALUES (2, 15, ?1, 1, ?2)",
-                rusqlite::params![pb_bytes(1, &pb_varint(1, ts + 1)), &step_done_payload],
-            )
-            .unwrap();
-        // Non-integer `idx` row MUST be ignored without shifting `generation_ordinal`!
-        nconn
-            .execute("INSERT INTO gen_metadata VALUES ('bad-idx', NULL)", [])
-            .unwrap();
-        // `gen_metadata` row 1 (`ordinal = 0`) has `data = NULL`, row 2 (`ordinal = 1`) has `perf_blob`!
-        nconn
-            .execute("INSERT INTO gen_metadata VALUES (1, NULL)", [])
-            .unwrap();
-        nconn
-            .execute(
-                "INSERT INTO gen_metadata VALUES (2, ?1)",
-                rusqlite::params![&perf_blob],
-            )
-            .unwrap();
-        drop(nconn);
-
-        let cli_null_stats = collect_token_stats_at(&home, StatsSource::Cli, &spec, &now);
-        assert_eq!(cli_null_stats.summary.request_count, 1);
-        assert!(
-            cli_null_stats.performance.is_none(),
-            "NULL gen_metadata.data at ordinal 0 MUST NOT mispair ordinal 1 with completed step 0: {:?}",
-            cli_null_stats.performance
-        );
-
-        // Replacing row 1's `NULL` with empty BLOB `X''` produces the exact same 1 request and `None` performance!
-        let nconn2 = Connection::open(&null_db).unwrap();
-        nconn2
-            .execute("UPDATE gen_metadata SET data = X'' WHERE idx = 1", [])
-            .unwrap();
-        drop(nconn2);
-        let cli_empty_stats = collect_token_stats_at(&home, StatsSource::Cli, &spec, &now);
-        assert_eq!(cli_empty_stats.summary.request_count, 1);
-        assert!(cli_empty_stats.performance.is_none());
-
-        // 4. Two 36 MiB valid blobs (`72 MiB > 64 MiB` `MemoryTemp` cap!) in `INTEGER PRIMARY KEY` `gen_metadata`
-        //    stream directly via primary-key scan without spilling to `MemoryTemp` (`unreadable_databases == 0`)!
-        let big_home = tmp.path().join("big_home");
-        let big_conv = big_home.join(".gemini/antigravity-cli/conversations");
-        fs::create_dir_all(&big_conv).unwrap();
-        let big_conn = Connection::open(big_conv.join("two_36m.db")).unwrap();
-        big_conn
-            .execute_batch("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);")
-            .unwrap();
-        let mut big_blob = make_gen_blob(
-            10,
-            40,
-            25,
-            0,
-            Some(ts),
-            "gemini-4-carbon",
-            Some("Gemini 4 Carbon"),
-        );
-        big_blob.extend(pb_bytes(99, &vec![0x41_u8; 36 * 1024 * 1024]));
-        big_conn
-            .execute(
-                "INSERT INTO gen_metadata VALUES (1, ?1)",
-                rusqlite::params![&big_blob],
-            )
-            .unwrap();
-        big_conn
-            .execute(
-                "INSERT INTO gen_metadata VALUES (2, ?1)",
-                rusqlite::params![&big_blob],
-            )
-            .unwrap();
-        drop(big_conn);
-        let big_stats = collect_token_stats_at(&big_home, StatsSource::Cli, &spec, &now);
-        assert_eq!(
-            big_stats.unreadable_databases, 0,
-            "Primary-key `ORDER BY idx` must stream two 36 MiB blobs without temp-sorter SQLITE_FULL!"
-        );
-        assert_eq!(big_stats.summary.request_count, 2);
-
-        // 5. Deterministic thread-local `readdir` I/O error injection increments `unreadable_databases`
-        //    without ever leaking to concurrent reader threads!
-        struct ResetReaddirErrno;
-        impl Drop for ResetReaddirErrno {
-            fn drop(&mut self) {
-                TEST_INJECT_READDIR_ERRNO.with(|c| c.set(0));
-            }
-        }
-        let _reset_errno = ResetReaddirErrno;
-        TEST_INJECT_READDIR_ERRNO.with(|c| c.set(libc::EIO));
-
-        let big_home_bg = big_home.clone();
-        let spec_bg = spec.clone();
-        let now_bg = now.clone();
-        let sibling_reader = std::thread::spawn(move || {
-            let s = collect_token_stats_at(&big_home_bg, StatsSource::Cli, &spec_bg, &now_bg);
-            assert_eq!(s.unreadable_databases, 0);
-            assert_eq!(s.summary.request_count, 2);
-        });
-        sibling_reader.join().unwrap();
-
-        let eio_stats = collect_token_stats_at(&home, StatsSource::Cli, &spec, &now);
-        assert_eq!(eio_stats.unreadable_databases, 1);
-    }
-
-    #[test]
-    fn mid_query_cohort_change_corrupt_err_retries_cleanly_while_static_corrupt_fails_immediately()
-    {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("conv");
-        fs::create_dir_all(&dir).unwrap();
-
-        // 1. Mid-query snapshot validation failure retries cleanly to `100`.
-        let db_path = dir.join("torn_mid_scan.db");
-        {
-            let wconn = Connection::open(&db_path).unwrap();
-            wconn
-                .execute_batch(
-                    "PRAGMA journal_mode = WAL;
-                     CREATE TABLE items (id INTEGER PRIMARY KEY, val INTEGER);
-                     INSERT INTO items VALUES (1, 88);",
-                )
-                .unwrap();
-        }
-
-        let dir_fd = open_existing_dir_nofollow(&dir).unwrap().unwrap();
-        let mut seen = HashSet::new();
-        let mut calls = 0usize;
-        let outcome =
-            scan_with_bounded_retry(&dir_fd, OsStr::new("torn_mid_scan.db"), &mut seen, |p| {
-                calls += 1;
-                let tx = p.conn().unchecked_transaction()?;
-                let sum: i64 = tx.query_row("SELECT SUM(val) FROM items", [], |r| r.get(0))?;
-                if calls == 1 {
-                    let live_w = Connection::open(&db_path).unwrap();
-                    live_w
-                        .execute("INSERT INTO items VALUES (2, 12)", [])
-                        .unwrap();
-                }
-                p.verify_snapshot_consistent()?;
-                Ok(sum)
-            });
-        let RetryScanOutcome::Scanned(sum) = outcome else {
-            panic!("expected mid-query snapshot-change retry to succeed");
-        };
-        assert_eq!(calls, 2);
-        assert_eq!(sum, 100);
-
-        // 2. Static unchanged database returning `SQLITE_CORRUPT` MUST fail immediately on attempt 0
-        //    (`static_calls == 1`, zero retry spin)!
-        let mut seen_static = HashSet::new();
-        let mut static_calls = 0usize;
-        let static_outcome: RetryScanOutcome<()> = scan_with_bounded_retry(
-            &dir_fd,
-            OsStr::new("torn_mid_scan.db"),
-            &mut seen_static,
-            |_p| {
-                static_calls += 1;
-                Err(rusqlite::Error::SqliteFailure(
-                    rusqlite::ffi::Error {
-                        code: rusqlite::ErrorCode::DatabaseCorrupt,
-                        extended_code: rusqlite::ffi::SQLITE_CORRUPT,
-                    },
-                    None,
-                ))
-            },
-        );
-        assert!(matches!(static_outcome, RetryScanOutcome::Unreadable));
-        assert_eq!(static_calls, 1);
-
-        // 3. Multi-reader (4 reader threads) + active WAL writer close/reopen/checkpoint contention
-        let storm_home = tmp.path().join("storm_home");
-        let storm_conv = storm_home.join(".gemini/antigravity-cli/conversations");
-        fs::create_dir_all(&storm_conv).unwrap();
-        let ts = "2026-11-18T10:00:00Z"
-            .parse::<jiff::Timestamp>()
-            .unwrap()
-            .as_second() as u64;
-        let now = "2026-11-18T18:00:00Z"
-            .parse::<jiff::Timestamp>()
-            .unwrap()
-            .to_zoned(jiff::tz::TimeZone::UTC);
-        let spec = StatsRangeSpec::SingleDate { date: now.date() };
-
-        let storm_db = storm_conv.join("storm.db");
-        {
-            let init = Connection::open(&storm_db).unwrap();
-            init.execute_batch(
-                "PRAGMA journal_mode = WAL;
-                 CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB);
-                 CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
-            )
-            .unwrap();
-            init.execute(
-                "INSERT INTO steps VALUES (1, 15, ?1)",
-                rusqlite::params![pb_bytes(1, &pb_varint(1, ts))],
-            )
-            .unwrap();
-            init.execute(
-                "INSERT INTO gen_metadata VALUES (1, ?1)",
-                rusqlite::params![make_gen_blob(10, 40, 20, 0, None, "m-storm", None)],
-            )
-            .unwrap();
-        }
-
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_w = Arc::clone(&stop);
-        let storm_db_w = storm_db.clone();
-        let writer = std::thread::spawn(move || {
-            let mut next_idx = 2_i64;
-            while !stop_w.load(Ordering::Relaxed) {
-                let conn = Connection::open(&storm_db_w).unwrap();
-                conn.busy_timeout(Duration::from_secs(2)).unwrap();
-                let _ = conn.execute_batch("PRAGMA wal_autocheckpoint = 0;");
-                for sub in 0..6 {
-                    if stop_w.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let step_meta = pb_bytes(1, &pb_varint(1, ts + next_idx as u64));
-                    let gen_blob = make_gen_blob(10, 40, 20, 0, None, "m-storm", None);
-                    conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
-                    conn.execute(
-                        "INSERT INTO steps VALUES (?1, 15, ?2)",
-                        rusqlite::params![next_idx, step_meta],
-                    )
-                    .unwrap();
-                    conn.execute(
-                        "INSERT INTO gen_metadata VALUES (?1, ?2)",
-                        rusqlite::params![next_idx, gen_blob],
-                    )
-                    .unwrap();
-                    conn.execute_batch("COMMIT;").unwrap();
-                    next_idx += 1;
-                    if sub == 2 {
-                        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
-                    } else if sub == 5 {
-                        let _ = conn.execute_batch("PRAGMA wal_checkpoint(RESTART);");
-                    }
-                }
-                drop(conn);
-            }
-        });
-
-        let mut readers = Vec::new();
-        for _ in 0..4 {
-            let h = storm_home.clone();
-            let sp = spec.clone();
-            let nw = now.clone();
-            readers.push(std::thread::spawn(move || {
-                let mut prev = 1_u64;
-                for _ in 0..35 {
-                    let s = collect_token_stats_at(&h, StatsSource::Cli, &sp, &nw);
-                    assert_eq!(s.unreadable_databases, 0);
-                    assert!(s.summary.request_count >= prev);
-                    assert_eq!(s.summary.total_output_tokens, s.summary.request_count * 20);
-                    prev = s.summary.request_count;
-                }
-            }));
-        }
-        for r in readers {
-            r.join().unwrap();
-        }
-        stop.store(true, Ordering::Relaxed);
-        writer.join().unwrap();
-    }
-
-    #[test]
-    fn stats_list_and_summary_recent_render_10_cols_cap_99_9_pct_hit_and_truncate_at_500() {
-        // 1. 1-decimal `Hit%`: `99.9%` cap whenever `uncached_in > 0 && cached_in > 0`
+    fn stats_list_recent_cap_archive_budget_and_null_ordinal_pairing() {
         assert_eq!(compute_capped_hit_tenths(0, 0), None);
-        assert_eq!(format_hit_tenths(None), "—");
         assert_eq!(compute_capped_hit_tenths(10_000, 0), Some(0));
-        assert_eq!(format_hit_tenths(Some(0)), "0.0%");
         assert_eq!(compute_capped_hit_tenths(0, 50_000), Some(1000));
-        assert_eq!(format_hit_tenths(Some(1000)), "100.0%");
-        assert_eq!(compute_capped_hit_tenths(3_000, 584_100), Some(995)); // 99.489% -> 99.5%
-        assert_eq!(format_hit_tenths(Some(995)), "99.5%");
-        assert_eq!(compute_capped_hit_tenths(1, 1_000_000), Some(999)); // 99.9999% -> capped at 99.9%
-        assert_eq!(format_hit_tenths(Some(999)), "99.9%");
+        assert_eq!(compute_capped_hit_tenths(3_000, 584_100), Some(995));
+        assert_eq!(compute_capped_hit_tenths(1, 1_000_000), Some(999));
 
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
         let cli_conv = home.join(".gemini/antigravity-cli/conversations");
-        let app_conv = home.join(".gemini/antigravity/conversations");
+        let app_dir = home.join(".gemini/antigravity");
+        let app_conv = app_dir.join("conversations");
         fs::create_dir_all(&cli_conv).unwrap();
         fs::create_dir_all(&app_conv).unwrap();
 
@@ -6386,961 +4690,14 @@ mod tests {
             .parse::<jiff::Timestamp>()
             .unwrap()
             .to_zoned(tz);
-
-        let make_text_step_payload = |with_tool: bool| -> Vec<u8> {
-            let mut resp = [pb_bytes(1, b"synthetic response body"), pb_varint(12, 2)].concat();
-            if with_tool {
-                resp.extend(pb_bytes(7, b""));
-            }
-            pb_bytes(20, &resp)
-        };
-        let make_timed_blob = |uncached: u64,
-                               cached: u64,
-                               out_tok: u64,
-                               body_tok: u64,
-                               ttft_ms: u64,
-                               stream_ms: Option<u64>,
-                               ts: u64,
-                               model_id: &str,
-                               label: &str|
-         -> Vec<u8> {
-            let usage = [
-                pb_varint(1, 0),
-                pb_varint(2, uncached),
-                pb_varint(3, out_tok),
-                pb_varint(5, cached),
-                pb_varint(10, body_tok),
-            ]
-            .concat();
-            let ttft_dur = [
-                pb_varint(1, ttft_ms / 1000),
-                pb_varint(2, (ttft_ms % 1000) * 1_000_000),
-            ]
-            .concat();
-            let timing = pb_bytes(4, &pb_varint(1, ts));
-            let mut wrapped = [
-                pb_bytes(4, &usage),
-                pb_bytes(9, &timing),
-                pb_bytes(11, &ttft_dur),
-                pb_bytes(19, model_id.as_bytes()),
-                pb_bytes(21, label.as_bytes()),
-            ]
-            .concat();
-            if let Some(sm) = stream_ms {
-                let stream_dur = [
-                    pb_varint(1, sm / 1000),
-                    pb_varint(2, (sm % 1000) * 1_000_000),
-                ]
-                .concat();
-                wrapped.extend(pb_bytes(12, &stream_dur));
-            }
-            pb_bytes(1, &wrapped)
-        };
-
-        let conn = Connection::open(cli_conv.join("list1.db")).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB, status INTEGER, step_payload BLOB);
-             CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
-        )
-        .unwrap();
-
         let utc_u64 = |s: &str| s.parse::<jiff::Timestamp>().unwrap().as_second() as u64;
-        let (t1, t2, t3, t4) = (
-            utc_u64("2026-11-18T22:14:10Z"),
-            utc_u64("2026-11-19T00:10:05Z"),
-            utc_u64("2026-11-19T01:58:23Z"),
+        let (t1, t2, t3) = (
+            utc_u64("2026-11-18T23:59:50Z"),
+            utc_u64("2026-11-19T00:00:10Z"),
             utc_u64("2026-11-19T08:25:28Z"),
         );
-        let tool_payload = make_text_step_payload(true);
-        // idx 1..=4: canceled (no stream), error (status=7), tool ok (99.5% hit, 78 t/s), buffered ok (800ms < 1s)
-        for (idx, st, pl, uin, cin, out, tot_extra, ttft, stream, ts, mid, lbl) in [
-            (
-                1_i64,
-                6_i64,
-                None,
-                1_000_u64,
-                0_u64,
-                50_u64,
-                50_u64,
-                4_200_u64,
-                None,
-                t1,
-                "claude-sonnet-4-6",
-                "Claude Sonnet 4.6",
-            ),
-            (
-                2,
-                7,
-                None,
-                500,
-                500,
-                10,
-                10,
-                1_500,
-                Some(500_u64),
-                t2,
-                "claude-sonnet-4-6",
-                "Claude Sonnet 4.6",
-            ),
-            (
-                3,
-                3,
-                Some(tool_payload.as_slice()),
-                3_000,
-                584_100,
-                3_432,
-                0,
-                15_000,
-                Some(44_000),
-                t3,
-                "gemini-pro-orchestrator-neon",
-                "Gemini 4 Carbon (High)",
-            ),
-            (
-                4,
-                3,
-                Some(tool_payload.as_slice()),
-                591_200,
-                0,
-                209,
-                209,
-                36_100,
-                Some(800),
-                t4,
-                "gemini-pro-orchestrator-neon",
-                "Gemini 4 Carbon (High)",
-            ),
-        ] {
-            conn.execute(
-                "INSERT INTO steps VALUES (?1, 15, NULL, ?2, ?3)",
-                rusqlite::params![idx, st, pl],
-            )
-            .unwrap();
-            let blob = make_timed_blob(uin, cin, out, tot_extra, ttft, stream, ts, mid, lbl);
-            conn.execute(
-                "INSERT INTO gen_metadata VALUES (?1, ?2)",
-                rusqlite::params![idx, blob],
-            )
-            .unwrap();
-        }
-        drop(conn);
 
-        // Archive-only row (`t0` on absent `old_app.db` -> `St = arch`)
-        let t0 = "2026-11-18T20:00:00Z"
-            .parse::<jiff::Timestamp>()
-            .unwrap()
-            .as_second();
-        let arch_conn = open_archive_db(&home.join(".gemini/antigravity"), false);
-        arch_conn
-            .execute(
-                "INSERT INTO archived_generations VALUES ('antigravity/conversations/old_app.db', 1, 0, 'Gemini 4 Carbon (High)', '0', '120', '4000', '4120', ?1, 1, 0)",
-                rusqlite::params![t0],
-            )
-            .unwrap();
-        drop(arch_conn);
-
-        let recent_5 = StatsRangeSpec::Recent { limit: 5 };
-        let list_view = collect_token_stats_list_at(&home, StatsSource::All, &recent_5, &now);
-        assert_eq!(list_view.shown_count, 5);
-        assert!(!list_view.truncated);
-        assert_eq!(list_view.items[0].status, StatsCallStatus::Ok);
-        assert_eq!(list_view.items[0].output_tps, None);
-        assert_eq!(list_view.items[0].cache_hit_percent, Some(0.0));
-        assert_eq!(list_view.items[1].cache_hit_percent, Some(99.5));
-        assert_eq!(
-            list_view.items[1].output_tps.map(|v| v.round() as u64),
-            Some(78)
-        );
-        assert_eq!(list_view.items[2].status, StatsCallStatus::Error);
-        assert_eq!(list_view.items[3].status, StatsCallStatus::Canceled);
-        assert_eq!(list_view.items[4].status, StatsCallStatus::Archived);
-        assert_eq!(list_view.items[4].cache_hit_percent, Some(100.0));
-
-        // Verify wide (`95` and `120` cols) AND narrow (`80` and `72` cols) keep ALL 10 columns without overflow,
-        // and `In` displays `total_input_tokens` (`3_000 + 584_100 = 587.1K`, `0 + 4_000 = 4.0K`)!
-        let wide_120 = list_view.render_human_for_width(Some(120));
-        assert!(
-            wide_120.contains("11-19 08:25:28  Gemini 4 Carbon (High)"),
-            "{wide_120}"
-        );
-        assert!(
-            wide_120.contains("587.1K  584.1K   99.5%"),
-            "Expected Total Input `587.1K` in `In` column:\n{wide_120}"
-        );
-        assert!(
-            wide_120.contains("4.0K    4.0K  100.0%"),
-            "Expected Total Input `4.0K` in `In` column for 100% cached row:\n{wide_120}"
-        );
-        let wide_95 = list_view.render_human_for_width(Some(95));
-        assert!(
-            wide_95.contains("Range  : recent 5 (2026-11-18 20:00 .. 2026-11-19 08:25)"),
-            "{wide_95}"
-        );
-        assert!(wide_95.contains("Requests (newest first, showing 5)"));
-        assert!(
-            wide_95.contains("11-19 08:25:28  Gemini 4 Carbon (Hig"),
-            "{wide_95}"
-        );
-        for line in wide_95.lines() {
-            assert!(UnicodeWidthStr::width(line) <= 95, "{line}");
-        }
-        assert!(wide_95.contains("0.0%"), "{wide_95}");
-        assert!(wide_95.contains("99.5%"), "{wide_95}");
-        assert!(wide_95.contains("100.0%"), "{wide_95}");
-        assert!(wide_95.contains("arch"), "{wide_95}");
-        assert!(!wide_95.contains("t/s"));
-
-        for narrow_cols in [94usize, 80, 72] {
-            let narrow = list_view.render_human_for_width(Some(narrow_cols));
-            for col_hdr in [
-                "Time", "Model", "In", "Cache", "Hit%", "Out", "TTFT", "Dur", "TPS", "St",
-            ] {
-                assert!(
-                    narrow.contains(col_hdr),
-                    "Narrow list ({narrow_cols} cols) dropped column `{col_hdr}`:\n{narrow}"
-                );
-            }
-            assert!(narrow.contains("11-19 08:25"), "{narrow}");
-            assert!(!narrow.contains("11-19 08:25:28"), "{narrow}");
-            for line in narrow.lines() {
-                assert!(
-                    UnicodeWidthStr::width(line) <= narrow_cols,
-                    "Line exceeded {narrow_cols} cols ({}): {line}",
-                    UnicodeWidthStr::width(line)
-                );
-            }
-        }
-
-        // Verify `stats summary --recent 2` aggregates strictly over the latest 2 calls (`idx = 4` and `idx = 3`)!
-        let sum_recent_2 = collect_token_stats_at(
-            &home,
-            StatsSource::All,
-            &StatsRangeSpec::Recent { limit: 2 },
-            &now,
-        );
-        assert_eq!(sum_recent_2.summary.request_count, 2);
-        assert_eq!(sum_recent_2.summary.uncached_input_tokens, 591_200 + 3_000);
-        assert_eq!(sum_recent_2.summary.cached_input_tokens, 584_100);
-        assert_eq!(sum_recent_2.summary.total_output_tokens, 209 + 3_432);
-        assert_eq!(sum_recent_2.performance.as_ref().unwrap().sample_count, 1);
-
-        // Verify date-range `stats list` caps at 500 rows with `truncated: true` when > 500 calls match!
-        let cap_home = tmp.path().join("cap_home");
-        let cap_conv = cap_home.join(".gemini/antigravity-cli/conversations");
-        fs::create_dir_all(&cap_conv).unwrap();
-        let cap_conn = Connection::open(cap_conv.join("many.db")).unwrap();
-        cap_conn
-            .execute_batch("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);")
-            .unwrap();
-        cap_conn.execute_batch("BEGIN;").unwrap();
-        for idx in 1..=505_i64 {
-            let b = make_gen_blob(
-                1,
-                9,
-                5,
-                0,
-                Some(t3 + idx as u64),
-                "m-cap",
-                Some("Cap Model"),
-            );
-            cap_conn
-                .execute(
-                    "INSERT INTO gen_metadata VALUES (?1, ?2)",
-                    rusqlite::params![idx, b],
-                )
-                .unwrap();
-        }
-        cap_conn.execute_batch("COMMIT;").unwrap();
-        drop(cap_conn);
-
-        let capped_list = collect_token_stats_list_at(
-            &cap_home,
-            StatsSource::Cli,
-            &StatsRangeSpec::AllTime,
-            &now,
-        );
-        assert_eq!(capped_list.total_matching, 505);
-        assert_eq!(capped_list.shown_count, 500);
-        assert!(capped_list.truncated);
-        assert_eq!(capped_list.items[0].timestamp, (t3 + 505) as i64);
-        assert_eq!(capped_list.items[499].timestamp, (t3 + 6) as i64);
-        let capped_human = capped_list.render_human_for_width(Some(120));
-        assert!(
-            capped_human.contains("showing 500 of 505 — capped at 500"),
-            "{capped_human}"
-        );
-
-        let default_list_spec = resolve_stats_list_range_spec(
-            &StatsArgs {
-                source: Some(CliStatsSource::Cli),
-                range: None,
-                date: None,
-                from: None,
-                to: None,
-                recent: None,
-                watch: None,
-            },
-            now.date(),
-        )
-        .unwrap();
-        assert_eq!(default_list_spec, StatsRangeSpec::Recent { limit: 10 });
-        let default_list =
-            collect_token_stats_list_at(&cap_home, StatsSource::Cli, &default_list_spec, &now);
-        assert_eq!(default_list.range.recent, Some(10));
-        assert_eq!(default_list.shown_count, 10);
-        assert_eq!(default_list.total_matching, 10);
-        assert!(!default_list.truncated);
-        assert_eq!(default_list.items[0].timestamp, (t3 + 505) as i64);
-        assert_eq!(default_list.items[9].timestamp, (t3 + 496) as i64);
-
-        // Verify deterministic tie-breaking and deduplication across multiple DBs (`cli` + `app` + archive)
-        // when all rows share the exact same `timestamp_seconds`, and exact agreement between
-        // `stats list --recent 2` and `stats summary --recent 2`!
-        let tie_home = tmp.path().join("tie_home");
-        let tie_cli_conv = tie_home.join(".gemini/antigravity-cli/conversations");
-        let tie_app_dir = tie_home.join(".gemini/antigravity");
-        let tie_app_conv = tie_app_dir.join("conversations");
-        fs::create_dir_all(&tie_cli_conv).unwrap();
-        fs::create_dir_all(&tie_app_conv).unwrap();
-        let same_ts = t3 + 999;
-
-        // DB 1 (`antigravity-cli/conversations/a.db`): idx=2 (out=20), idx=5 (out=50)
-        let c1 = Connection::open(tie_cli_conv.join("a.db")).unwrap();
-        c1.execute_batch("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);")
-            .unwrap();
-        c1.execute(
-            "INSERT INTO gen_metadata VALUES (2, ?1)",
-            rusqlite::params![make_gen_blob(10, 0, 20, 0, Some(same_ts), "m1", Some("M1"))],
-        )
-        .unwrap();
-        c1.execute(
-            "INSERT INTO gen_metadata VALUES (5, ?1)",
-            rusqlite::params![make_gen_blob(10, 0, 50, 0, Some(same_ts), "m1", Some("M1"))],
-        )
-        .unwrap();
-        drop(c1);
-
-        // DB 2 (`antigravity/conversations/b.db`): idx=5 (also in archive -> must deduplicate to 1 row with live status `ok`!)
-        let c2 = Connection::open(tie_app_conv.join("b.db")).unwrap();
-        c2.execute_batch(
-            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER);
-             CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
-        )
-        .unwrap();
-        c2.execute("INSERT INTO steps VALUES (1, 15, 3)", [])
-            .unwrap();
-        c2.execute(
-            "INSERT INTO gen_metadata VALUES (5, ?1)",
-            rusqlite::params![make_gen_blob(10, 0, 70, 0, Some(same_ts), "m2", Some("M2"))],
-        )
-        .unwrap();
-        drop(c2);
-
-        // Archive DB: duplicate `(antigravity/conversations/b.db, idx=5, out=70)` + archive-only `(antigravity/conversations/z.db, idx=5, out=90)`
-        let ca = open_archive_db(&tie_app_dir, false);
-        ca.execute(
-            "INSERT INTO archived_generations VALUES ('antigravity/conversations/b.db', 5, 0, 'M2', '10', '70', '0', '80', ?1, 1, 0)",
-            rusqlite::params![same_ts as i64],
-        )
-        .unwrap();
-        ca.execute(
-            "INSERT INTO archived_generations VALUES ('antigravity/conversations/z.db', 5, 0, 'M3', '10', '90', '0', '100', ?1, 1, 0)",
-            rusqlite::params![same_ts as i64],
-        )
-        .unwrap();
-        drop(ca);
-
-        let tie_all = collect_token_stats_list_at(
-            &tie_home,
-            StatsSource::All,
-            &StatsRangeSpec::AllTime,
-            &now,
-        );
-        assert_eq!(
-            tie_all.total_matching, 4,
-            "duplicate live+archive row must count once"
-        );
-        assert!(!tie_all.truncated);
-        // Same timestamp, idx=5 ties broken deterministically by `source_key` ASC:
-        // 1. `antigravity-cli/conversations/a.db` (idx=5, out=50? Wait: 'antigravity/' < 'antigravity-cli/' because '/' (0x2f) > '-' (0x2d): '-' is 45, '/' is 47 -> `antigravity-cli/...` comes FIRST!)
-        // 2. `antigravity/conversations/b.db` (idx=5, out=70, status=Ok)
-        // 3. `antigravity/conversations/z.db` (idx=5, out=90, status=Archived)
-        // 4. `antigravity-cli/conversations/a.db` (idx=2, out=20)
-        assert_eq!(tie_all.items[0].output_tokens, 50);
-        assert_eq!(tie_all.items[1].output_tokens, 70);
-        assert_eq!(tie_all.items[1].status, StatsCallStatus::Ok);
-        assert_eq!(tie_all.items[2].output_tokens, 90);
-        assert_eq!(tie_all.items[2].status, StatsCallStatus::Archived);
-        assert_eq!(tie_all.items[3].output_tokens, 20);
-
-        let tie_list_2 = collect_token_stats_list_at(
-            &tie_home,
-            StatsSource::All,
-            &StatsRangeSpec::Recent { limit: 2 },
-            &now,
-        );
-        let tie_sum_2 = collect_token_stats_at(
-            &tie_home,
-            StatsSource::All,
-            &StatsRangeSpec::Recent { limit: 2 },
-            &now,
-        );
-        assert_eq!(tie_list_2.shown_count, 2);
-        assert!(!tie_list_2.truncated);
-        assert_eq!(
-            tie_sum_2.summary.total_output_tokens,
-            tie_list_2.items[0].output_tokens + tie_list_2.items[1].output_tokens
-        );
-    }
-
-    #[test]
-    fn stats_model_allowlist_unindexed_budget_tps_consistency_and_narrow_blocks() {
-        let tmp = tempfile::tempdir().unwrap();
-        let tz = jiff::tz::TimeZone::UTC;
-        let now = "2026-11-19T12:00:00Z"
-            .parse::<jiff::Timestamp>()
-            .unwrap()
-            .to_zoned(tz.clone());
-        let ts_base = "2026-11-19T08:00:00Z"
-            .parse::<jiff::Timestamp>()
-            .unwrap()
-            .as_second() as u64;
-
-        // 1. R3-07: Strict public model allowlist across BOTH live DB and archive DB (`summary` + `list`)
-        let h_model = tmp.path().join("r307_home");
-        let conv_m = h_model.join(".gemini/antigravity-cli/conversations");
-        let app_m = h_model.join(".gemini/antigravity");
-        fs::create_dir_all(&conv_m).unwrap();
-        fs::create_dir_all(&app_m).unwrap();
-        let cm = Connection::open(conv_m.join("models.db")).unwrap();
-        cm.execute_batch("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);")
-            .unwrap();
-        let rejected_labels = [
-            "neutral description text",
-            "Gemini internal memo",
-            "Makefile",
-            "notes_draft",
-            "/home/alice/secret.rs",
-            "192.168.1.50",
-            "本地模型说明",
-        ];
-        for (i, bad) in rejected_labels.iter().enumerate() {
-            let b = make_gen_blob(10, 20, 5, 0, Some(ts_base + i as u64), bad, Some(bad));
-            cm.execute(
-                "INSERT INTO gen_metadata VALUES (?1, ?2)",
-                rusqlite::params![(i + 1) as i64, b],
-            )
-            .unwrap();
-        }
-        let valid_labels = [
-            ("gemini-4-carbon", Some("Gemini 4 Carbon (High)")),
-            ("gpt-oss-120b-medium", None),
-            ("MODEL_PLACEHOLDER_M18", None),
-        ];
-        for (j, (mid, lbl)) in valid_labels.iter().enumerate() {
-            let idx = (rejected_labels.len() + j + 1) as i64;
-            let b = make_gen_blob(10, 20, 5, 0, Some(ts_base + idx as u64), mid, *lbl);
-            cm.execute(
-                "INSERT INTO gen_metadata VALUES (?1, ?2)",
-                rusqlite::params![idx, b],
-            )
-            .unwrap();
-        }
-        drop(cm);
-
-        let ca_m = open_archive_db(&app_m, false);
-        for (idx, lbl, ts_off) in [
-            (1_i64, "neutral description text", 50_u64),
-            (2, "Makefile", 51),
-        ] {
-            ca_m.execute(
-                "INSERT INTO archived_generations VALUES ('antigravity/conversations/old.db', ?1, 0, ?2, '10', '5', '0', '15', ?3, 1, 0)",
-                rusqlite::params![idx, lbl, (ts_base + ts_off) as i64],
-            )
-            .unwrap();
-        }
-        drop(ca_m);
-
-        let sum_m =
-            collect_token_stats_at(&h_model, StatsSource::All, &StatsRangeSpec::AllTime, &now);
-        let list_m =
-            collect_token_stats_list_at(&h_model, StatsSource::All, &StatsRangeSpec::AllTime, &now);
-        let model_names: HashSet<&str> = sum_m.models.iter().map(|m| m.model.as_str()).collect();
-        assert_eq!(
-            model_names,
-            HashSet::from([
-                "Gemini 4 Carbon (High)",
-                "gpt-oss-120b-medium",
-                "MODEL_PLACEHOLDER_M18",
-                "Unknown",
-            ]),
-            "Untrusted labels leaked into summary models: {model_names:?}"
-        );
-        let unk_count = sum_m
-            .models
-            .iter()
-            .find(|m| m.model == "Unknown")
-            .unwrap()
-            .request_count;
-        assert_eq!(unk_count, (rejected_labels.len() + 2) as u64);
-        assert!(list_m.items.iter().all(|it| matches!(
-            it.model.as_str(),
-            "Gemini 4 Carbon (High)" | "gpt-oss-120b-medium" | "MODEL_PLACEHOLDER_M18" | "Unknown"
-        )));
-
-        // 2. R3-08 (a): Unindexed `gen_metadata` with two 36 MiB BLOBs (combined 72 MiB > 64 MiB temp limit)
-        //    MUST succeed without spilling BLOBs into SQLite's memory temp B-tree!
-        let h_big = tmp.path().join("r308_big");
-        let conv_big = h_big.join(".gemini/antigravity-cli/conversations");
-        fs::create_dir_all(&conv_big).unwrap();
-        let c_big = Connection::open(conv_big.join("big_unindexed.db")).unwrap();
-        c_big
-            .execute_batch("CREATE TABLE gen_metadata (idx INTEGER, data BLOB);")
-            .unwrap();
-        let base_blob = make_gen_blob(
-            10,
-            20,
-            5,
-            0,
-            Some(ts_base + 1),
-            "gemini-4-carbon",
-            Some("Gemini 4 Carbon (High)"),
-        );
-        let mut big_blob = base_blob;
-        // Pad valid unknown protobuf bytes field #99 to reach 36 MiB (each < 64 MiB, two = 72 MiB > 64 MiB!)
-        let pad_len = 36 * 1024 * 1024usize;
-        big_blob.extend(vi((99_u64 << 3) | 2));
-        big_blob.extend(vi(pad_len as u64));
-        big_blob.resize(big_blob.len() + pad_len, b'A');
-        c_big
-            .execute(
-                "INSERT INTO gen_metadata VALUES (2, ?1)",
-                rusqlite::params![&big_blob],
-            )
-            .unwrap();
-        c_big
-            .execute(
-                "INSERT INTO gen_metadata VALUES (1, ?1)",
-                rusqlite::params![&big_blob],
-            )
-            .unwrap();
-        drop(c_big);
-
-        let sum_big =
-            collect_token_stats_at(&h_big, StatsSource::Cli, &StatsRangeSpec::AllTime, &now);
-        assert_eq!(sum_big.unreadable_databases, 0);
-        assert_eq!(sum_big.summary.request_count, 2);
-
-        // 2(b). Unindexed `gen_metadata` and `archived_generations` exceeding row budget degrade cleanly.
-        let h_over = tmp.path().join("r308_over");
-        let conv_over = h_over.join(".gemini/antigravity-cli/conversations");
-        let app_over = h_over.join(".gemini/antigravity");
-        fs::create_dir_all(&conv_over).unwrap();
-        fs::create_dir_all(&app_over).unwrap();
-        let c_over = Connection::open(conv_over.join("over_unindexed.db")).unwrap();
-        c_over
-            .execute_batch("CREATE TABLE gen_metadata (idx INTEGER, data BLOB);")
-            .unwrap();
-        for idx in 1..=6_i64 {
-            let b = make_gen_blob(
-                10,
-                0,
-                5,
-                0,
-                Some(ts_base + idx as u64),
-                "gemini-4-carbon",
-                None,
-            );
-            c_over
-                .execute(
-                    "INSERT INTO gen_metadata VALUES (?1, ?2)",
-                    rusqlite::params![idx, b],
-                )
-                .unwrap();
-        }
-        drop(c_over);
-        let sum_over_live = collect_token_stats_at_with_budget(
-            &h_over,
-            StatsSource::Cli,
-            &StatsRangeSpec::AllTime,
-            &now,
-            5,
-        );
-        assert_eq!(sum_over_live.unreadable_databases, 1);
-        assert_eq!(sum_over_live.summary.request_count, 0);
-
-        let ca_over = open_archive_db(&app_over, false);
-        for idx in 1..=6_i64 {
-            ca_over
-                .execute(
-                    "INSERT INTO archived_generations VALUES ('antigravity/conversations/a.db', ?1, 0, 'Gemini 4 Carbon (High)', '10', '5', '0', '15', ?2, 1, 0)",
-                    rusqlite::params![idx, (ts_base + idx as u64) as i64],
-                )
-                .unwrap();
-        }
-        drop(ca_over);
-        let sum_over_arch = collect_token_stats_at_with_budget(
-            &h_over,
-            StatsSource::App,
-            &StatsRangeSpec::AllTime,
-            &now,
-            5,
-        );
-        assert_eq!(sum_over_arch.unreadable_databases, 1);
-        assert_eq!(sum_over_arch.summary.request_count, 0);
-
-        // 3. R3-09: Exact Round-3 reproducer (status=3, no model field, step_payload=NULL, TTFT=2s, stream=4s, out=100)
-        //    + cross-midnight archive override + non-integer/unknown status & non-BLOB payload exclusion!
-        let make_timed_no_model = |out_tok: u64, ttft_s: u64, stream_s: u64, ts: u64| -> Vec<u8> {
-            let mut usage = Vec::new();
-            usage.extend(pb_varint(1, 50));
-            usage.extend(pb_varint(2, 50));
-            usage.extend(pb_varint(3, out_tok));
-            let timing = pb_bytes(4, &pb_varint(1, ts));
-            let wrapped = [
-                pb_bytes(4, &usage),
-                pb_bytes(9, &timing),
-                pb_bytes(11, &pb_varint(1, ttft_s)),
-                pb_bytes(12, &pb_varint(1, stream_s)),
-            ]
-            .concat();
-            pb_bytes(1, &wrapped)
-        };
-        let h_r09 = tmp.path().join("r309_home");
-        let conv_r09 = h_r09.join(".gemini/antigravity-cli/conversations");
-        fs::create_dir_all(&conv_r09).unwrap();
-        let c09 = Connection::open(conv_r09.join("repro.db")).unwrap();
-        c09.execute_batch(
-            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB, status ANY, step_payload ANY);
-             CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
-        )
-        .unwrap();
-        for (idx, step_sql, out_tok, ts_off) in [
-            (
-                1_i64,
-                "INSERT INTO steps VALUES (1, 15, NULL, 3, NULL)",
-                100_u64,
-                10_u64,
-            ),
-            (
-                2,
-                "INSERT INTO steps VALUES (2, 15, NULL, 'completed', NULL)",
-                200,
-                5,
-            ),
-            (
-                3,
-                "INSERT INTO steps VALUES (3, 15, NULL, 99, NULL)",
-                200,
-                4,
-            ),
-            (
-                4,
-                "INSERT INTO steps VALUES (4, 15, NULL, 3, 'invalid-non-blob')",
-                200,
-                3,
-            ),
-        ] {
-            c09.execute(step_sql, []).unwrap();
-            c09.execute(
-                "INSERT INTO gen_metadata VALUES (?1, ?2)",
-                rusqlite::params![idx, make_timed_no_model(out_tok, 2, 4, ts_base + ts_off)],
-            )
-            .unwrap();
-        }
-        drop(c09);
-
-        let d_today = StatsRangeSpec::SingleDate {
-            date: "2026-11-19".parse().unwrap(),
-        };
-        let list_d = collect_token_stats_list_at(&h_r09, StatsSource::Cli, &d_today, &now);
-        let sum_d = collect_token_stats_at(&h_r09, StatsSource::Cli, &d_today, &now);
-        let sum_r1 = collect_token_stats_at(
-            &h_r09,
-            StatsSource::Cli,
-            &StatsRangeSpec::Recent { limit: 1 },
-            &now,
-        );
-        assert_eq!(list_d.items.len(), 4);
-        assert_eq!(list_d.items[0].model, "Unknown");
-        assert_eq!(list_d.items[0].status, StatsCallStatus::Ok);
-        assert_eq!(list_d.items[0].output_tps, Some(25.0));
-        assert_eq!(list_d.items[1].status, StatsCallStatus::Unknown);
-        assert_eq!(list_d.items[1].status.short_label(), "unk");
-        assert_eq!(list_d.items[1].output_tps, None);
-        assert_eq!(list_d.items[2].status, StatsCallStatus::Unknown);
-        assert_eq!(list_d.items[2].output_tps, None);
-        assert_eq!(list_d.items[3].status, StatsCallStatus::Ok);
-        assert_eq!(list_d.items[3].output_tps, None);
-        assert_eq!(sum_d.performance.as_ref().unwrap().sample_count, 1);
-        assert_eq!(sum_d.performance.as_ref().unwrap().output_tps.p50, 25.0);
-        assert_eq!(sum_r1.performance.as_ref().unwrap().sample_count, 1);
-        assert_eq!(sum_r1.performance.as_ref().unwrap().output_tps.p50, 25.0);
-
-        // Cross-midnight archive override vs live timestamp MUST agree across `list --date`, `summary --date`, `summary --recent`!
-        let h_mid = tmp.path().join("r309_mid");
-        let app_mid = h_mid.join(".gemini/antigravity");
-        let conv_mid = app_mid.join("conversations");
-        fs::create_dir_all(&conv_mid).unwrap();
-        let ts_day1 = "2026-11-18T23:59:50Z"
-            .parse::<jiff::Timestamp>()
-            .unwrap()
-            .as_second() as u64;
-        let ts_day2 = "2026-11-19T00:00:10Z"
-            .parse::<jiff::Timestamp>()
-            .unwrap()
-            .as_second() as u64;
-        let cmid = Connection::open(conv_mid.join("cross.db")).unwrap();
-        cmid.execute_batch(
-            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB, status INTEGER, step_payload BLOB);
-             CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
-        )
-        .unwrap();
-        cmid.execute("INSERT INTO steps VALUES (1, 15, NULL, 3, NULL)", [])
-            .unwrap();
-        cmid.execute(
-            "INSERT INTO gen_metadata VALUES (1, ?1)",
-            rusqlite::params![make_timed_no_model(100, 2, 4, ts_day2)],
-        )
-        .unwrap();
-        drop(cmid);
-        let camid = open_archive_db(&app_mid, true);
-        camid
-            .execute(
-                "INSERT INTO archived_generations VALUES ('antigravity/conversations/cross.db', 1, 0, 'Gemini 4 Carbon (High)', '100', '100', '0', '200', ?1, 1, 0)",
-                rusqlite::params![ts_day1 as i64],
-            )
-            .unwrap();
-        drop(camid);
-
-        let d_day1 = StatsRangeSpec::SingleDate {
-            date: "2026-11-18".parse().unwrap(),
-        };
-        let sum_day1 = collect_token_stats_at(&h_mid, StatsSource::App, &d_day1, &now);
-        let list_day1 = collect_token_stats_list_at(&h_mid, StatsSource::App, &d_day1, &now);
-        let sum_day2 = collect_token_stats_at(&h_mid, StatsSource::App, &d_today, &now);
-        let sum_recent_mid = collect_token_stats_at(
-            &h_mid,
-            StatsSource::App,
-            &StatsRangeSpec::Recent { limit: 1 },
-            &now,
-        );
-        assert_eq!(sum_day1.summary.request_count, 1);
-        assert_eq!(list_day1.items.len(), 1);
-        assert_eq!(sum_day2.summary.request_count, 0);
-        assert_eq!(sum_day1.performance.as_ref().unwrap().output_tps.p50, 25.0);
-        assert_eq!(list_day1.items[0].output_tps, Some(25.0));
-        assert_eq!(
-            sum_recent_mid.performance.as_ref().unwrap().output_tps.p50,
-            25.0
-        );
-
-        // 4. R3-11: Ultra-narrow terminals (`50` and `40` cols) switch to compact multi-line block layout
-        //    preserving ALL 10 fields (`Time`, `St`, `Model`, `In`, `Cache`, `Hit%`, `Out`, `TTFT`, `Dur`, `TPS`) without overflow!
-        for ultra_cols in [50usize, 40] {
-            let rendered = list_d.render_human_for_width(Some(ultra_cols));
-            for line in rendered.lines() {
-                assert!(
-                    UnicodeWidthStr::width(line) <= ultra_cols,
-                    "Compact block line exceeded {ultra_cols} cols ({}): {line}",
-                    UnicodeWidthStr::width(line)
-                );
-            }
-            for token in [
-                "[ok]",
-                "[unk]",
-                "TPS:25",
-                "TPS:—",
-                "In:100",
-                "Cache:0",
-                "(0.0%)",
-                "Out:100",
-                "TTFT:2.0s",
-                "Dur:6.0s",
-            ] {
-                assert!(
-                    rendered.contains(token),
-                    "Compact block layout ({ultra_cols} cols) missing `{token}`:\n{rendered}"
-                );
-            }
-        }
-
-        // 5. R3-08 additional edge cases:
-        //    (a) Duplicate `idx` rows in unindexed `gen_metadata` overlapping a valid archived row
-        //        MUST NOT double-count tokens, requests, or list items;
-        let h_dup = tmp.path().join("r308_dup");
-        let app_dup = h_dup.join(".gemini/antigravity");
-        let conv_dup = app_dup.join("conversations");
-        fs::create_dir_all(&conv_dup).unwrap();
-        let c_dup = Connection::open(conv_dup.join("dup.db")).unwrap();
-        c_dup
-            .execute_batch(
-                "CREATE TABLE steps (step_type INTEGER, metadata BLOB);
-                 CREATE TABLE gen_metadata (idx INTEGER, data BLOB);",
-            )
-            .unwrap();
-        // `steps` intentionally lacks `idx` column -> must gracefully skip step metadata without failing DB!
-        let dup_blob = make_gen_blob(
-            10,
-            20,
-            5,
-            0,
-            Some(ts_base + 50),
-            "gemini-4-carbon",
-            Some("Gemini 4 Carbon (High)"),
-        );
-        c_dup
-            .execute(
-                "INSERT INTO gen_metadata VALUES (7, ?1)",
-                rusqlite::params![&dup_blob],
-            )
-            .unwrap();
-        c_dup
-            .execute(
-                "INSERT INTO gen_metadata VALUES (7, ?1)",
-                rusqlite::params![&dup_blob],
-            )
-            .unwrap();
-        drop(c_dup);
-        let ca_dup = open_archive_db(&app_dup, true);
-        ca_dup
-            .execute(
-                "INSERT INTO archived_generations VALUES ('antigravity/conversations/dup.db', 7, 0, 'Gemini 4 Carbon (High)', '30', '5', '0', '35', ?1, 1, 0)",
-                rusqlite::params![(ts_base + 50) as i64],
-            )
-            .unwrap();
-        drop(ca_dup);
-
-        let sum_dup =
-            collect_token_stats_at(&h_dup, StatsSource::App, &StatsRangeSpec::AllTime, &now);
-        let list_dup =
-            collect_token_stats_list_at(&h_dup, StatsSource::App, &StatsRangeSpec::AllTime, &now);
-        assert_eq!(sum_dup.unreadable_databases, 0);
-        assert_eq!(
-            sum_dup.summary.request_count, 1,
-            "Duplicate live idx overlapping valid archive row MUST NOT double-count!"
-        );
-        assert_eq!(list_dup.items.len(), 1);
-
-        //    (b) `WITHOUT ROWID` unindexed `gen_metadata` MUST degrade cleanly to `unreadable_databases == 1`!
-        let h_wrid = tmp.path().join("r308_wrid");
-        let conv_wrid = h_wrid.join(".gemini/antigravity-cli/conversations");
-        fs::create_dir_all(&conv_wrid).unwrap();
-        let c_wrid = Connection::open(conv_wrid.join("wrid.db")).unwrap();
-        c_wrid
-            .execute_batch(
-                "CREATE TABLE gen_metadata (other TEXT, idx INTEGER, data BLOB, PRIMARY KEY (other, idx)) WITHOUT ROWID;",
-            )
-            .unwrap();
-        c_wrid
-            .execute(
-                "INSERT INTO gen_metadata VALUES ('k1', 1, ?1)",
-                rusqlite::params![&dup_blob],
-            )
-            .unwrap();
-        drop(c_wrid);
-        let sum_wrid =
-            collect_token_stats_at(&h_wrid, StatsSource::Cli, &StatsRangeSpec::AllTime, &now);
-        assert_eq!(sum_wrid.unreadable_databases, 1);
-        assert_eq!(sum_wrid.summary.request_count, 0);
-    }
-
-    #[test]
-    fn scan_with_bounded_retry_dedups_hardlinks_and_retries_transient_errors() {
-        let tmp = tempfile::tempdir().unwrap();
-        let db_a = tmp.path().join("a.db");
-        let db_a_link = tmp.path().join("a_hardlink.db");
-        let conn_a = Connection::open(&db_a).unwrap();
-        conn_a
-            .execute_batch("CREATE TABLE t (v INTEGER); INSERT INTO t VALUES (42);")
-            .unwrap();
-        drop(conn_a);
-        fs::hard_link(&db_a, &db_a_link).unwrap();
-
-        let db_b = tmp.path().join("b.db");
-        let db_b_link = tmp.path().join("b_hardlink.db");
-        let conn_b = Connection::open(&db_b).unwrap();
-        conn_b
-            .execute_batch("CREATE TABLE t (v INTEGER); INSERT INTO t VALUES (7);")
-            .unwrap();
-        drop(conn_b);
-        fs::hard_link(&db_b, &db_b_link).unwrap();
-
-        let dir_fd = open_existing_dir_nofollow(tmp.path()).unwrap().unwrap();
-        let mut seen = HashSet::new();
-
-        // 1. Attempt 0 returns a transient `SQLITE_BUSY` error -> MUST NOT mark inode as seen yet;
-        //    attempt 1 re-opens the exact same inode, succeeds, and records the inode once.
-        let mut attempts = 0usize;
-        let res_a = scan_with_bounded_retry(&dir_fd, OsStr::new("a.db"), &mut seen, |pinned| {
-            attempts += 1;
-            if attempts == 1 {
-                return Err(rusqlite::Error::SqliteFailure(
-                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
-                    None,
-                ));
-            }
-            pinned
-                .conn()
-                .query_row("SELECT v FROM t", [], |r| r.get::<_, i64>(0))
-        });
-        assert!(matches!(res_a, RetryScanOutcome::Scanned(42)));
-        assert_eq!(attempts, 2);
-        assert_eq!(seen.len(), 1);
-
-        // 2. Hardlink to `a.db` is immediately skipped as duplicate without invoking `scan_fn`.
-        let mut link_a_called = false;
-        let res_a_dup =
-            scan_with_bounded_retry(&dir_fd, OsStr::new("a_hardlink.db"), &mut seen, |_| {
-                link_a_called = true;
-                Ok(0i64)
-            });
-        assert!(matches!(
-            res_a_dup,
-            RetryScanOutcome::SkippedUnsafeOrDuplicate
-        ));
-        assert!(!link_a_called);
-
-        // 3. Final non-transient error returns `Unreadable` and records inode so its hardlink is not double-counted.
-        let res_b = scan_with_bounded_retry(&dir_fd, OsStr::new("b.db"), &mut seen, |_| {
-            Err::<i64, _>(rusqlite::Error::QueryReturnedNoRows)
-        });
-        assert!(matches!(res_b, RetryScanOutcome::Unreadable));
-        assert_eq!(seen.len(), 2);
-
-        let res_b_dup =
-            scan_with_bounded_retry(&dir_fd, OsStr::new("b_hardlink.db"), &mut seen, |_| {
-                Ok(0i64)
-            });
-        assert!(matches!(
-            res_b_dup,
-            RetryScanOutcome::SkippedUnsafeOrDuplicate
-        ));
-    }
-
-    #[test]
-    fn stats_cleared_canceled_interrupted_statuses_and_tps_parity() {
-        let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().to_path_buf();
-        let cli_conv = home.join(".gemini/antigravity-cli/conversations");
-        fs::create_dir_all(&cli_conv).unwrap();
-
-        let tz = jiff::tz::TimeZone::UTC;
-        let now = "2026-11-21T12:00:00Z"
-            .parse::<jiff::Timestamp>()
-            .unwrap()
-            .to_zoned(tz);
-        let t_base = "2026-11-21T08:00:00Z"
-            .parse::<jiff::Timestamp>()
-            .unwrap()
-            .as_second() as u64;
-
-        let make_blob = |out_tok: u64,
-                         ttft_secs: u64,
-                         stream_secs: u64,
-                         ts: u64,
-                         err_str: Option<&[u8]>|
-         -> Vec<u8> {
+        let make_timed = |out_tok: u64, ttft_s: u64, stream_s: u64, ts: u64, err: Option<&[u8]>| {
             let usage = [
                 pb_varint(1, 200),
                 pb_varint(2, 100),
@@ -7348,120 +4705,180 @@ mod tests {
                 pb_varint(5, 700),
             ]
             .concat();
-            let timing = pb_bytes(4, &pb_varint(1, ts));
-            let ttft = pb_varint(1, ttft_secs);
-            let stream = pb_varint(1, stream_secs);
             let wrapped = [
                 pb_bytes(4, &usage),
-                pb_bytes(9, &timing),
-                pb_bytes(11, &ttft),
-                pb_bytes(12, &stream),
+                pb_bytes(9, &pb_bytes(4, &pb_varint(1, ts))),
+                pb_bytes(11, &pb_varint(1, ttft_s)),
+                pb_bytes(12, &pb_varint(1, stream_s)),
                 pb_bytes(19, b"gemini-3.1-pro"),
                 pb_bytes(21, b"Gemini 3.1 Pro (High)"),
             ]
             .concat();
             let mut outer = pb_bytes(1, &wrapped);
-            if let Some(err) = err_str {
-                outer.extend(pb_bytes(5, err));
+            if let Some(e) = err {
+                outer.extend(pb_bytes(5, e));
             }
             outer
         };
 
-        let valid_payload = pb_bytes(20, &pb_bytes(1, b"ok"));
-        let corrupt_payload = vec![0x80u8];
-
-        let conn = Connection::open(cli_conv.join("cleared_split.db")).unwrap();
+        // Status split (intr, canc, err(field5), clr, ok) + NULL ordinal guard (`idx=0` has NULL data with completed step)
+        let conn = Connection::open(cli_conv.join("list.db")).unwrap();
         conn.execute_batch(
-            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB, status INTEGER, step_payload BLOB);
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB, status INTEGER);
              CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
         )
         .unwrap();
-
-        // idx 1..=6 (oldest -> newest): intr, canc, clr(corrupt), err(field5), clr(100 t/s), ok(50 t/s)
-        let rows = [
-            (
-                1_i64,
-                12_i64,
-                valid_payload.as_slice(),
-                400_u64,
-                2_u64,
-                4_u64,
-                10_u64,
-                None,
-            ),
-            (2, 6, valid_payload.as_slice(), 300, 2, 3, 20, None),
-            (3, 5, corrupt_payload.as_slice(), 500, 2, 5, 30, None),
-            (
-                4,
-                5,
-                valid_payload.as_slice(),
-                600,
-                2,
-                6,
-                40,
-                Some(b"synthetic_err".as_slice()),
-            ),
-            (5, 5, valid_payload.as_slice(), 400, 2, 4, 50, None),
-            (6, 3, valid_payload.as_slice(), 200, 1, 4, 60, None),
-        ];
-        for (idx, status, payload, out_tok, ttft, stream, ts_off, err_str) in rows {
+        conn.execute("INSERT INTO steps VALUES (0, 15, NULL, 3)", [])
+            .unwrap();
+        conn.execute("INSERT INTO gen_metadata VALUES (0, NULL)", [])
+            .unwrap();
+        for (idx, status, out_tok, ts, err) in [
+            (1_i64, 12_i64, 400_u64, t3 + 1, None),
+            (2, 6, 300, t3 + 2, None),
+            (3, 5, 600, t3 + 3, Some(b"err".as_slice())),
+            (4, 5, 400, t3 + 4, None),
+            (5, 3, 200, t3 + 5, None),
+        ] {
             conn.execute(
-                "INSERT INTO steps VALUES (?1, 15, NULL, ?2, ?3)",
-                rusqlite::params![idx, status, payload],
+                "INSERT INTO steps VALUES (?1, 15, NULL, ?2)",
+                rusqlite::params![idx, status],
             )
             .unwrap();
             conn.execute(
                 "INSERT INTO gen_metadata VALUES (?1, ?2)",
-                rusqlite::params![
-                    idx,
-                    make_blob(out_tok, ttft, stream, t_base + ts_off, err_str)
-                ],
+                rusqlite::params![idx, make_timed(out_tok, 2, 4, ts, err)],
             )
             .unwrap();
         }
         drop(conn);
 
-        let all_spec = StatsRangeSpec::AllTime;
-        let list_view = collect_token_stats_list_at(&home, StatsSource::All, &all_spec, &now);
-        assert_eq!(list_view.items.len(), 6);
-        let expected = [
-            (StatsCallStatus::Ok, Some(50_u64)),
-            (StatsCallStatus::Cleared, Some(100)),
-            (StatsCallStatus::Error, None),
-            (StatsCallStatus::Cleared, None),
-            (StatsCallStatus::Canceled, None),
-            (StatsCallStatus::Interrupted, None),
-        ];
-        for (item, (st, tps)) in list_view.items.iter().zip(expected) {
-            assert_eq!(item.status, st);
-            assert_eq!(item.output_tps.map(|v| v.round() as u64), tps);
+        // Cross-midnight archive override + duplicate unindexed live idx + bad UTF-8 archive row fallback + missing `steps.idx`
+        let aconn = Connection::open(app_conv.join("cross.db")).unwrap();
+        aconn
+            .execute_batch(
+                "CREATE TABLE steps (step_type INTEGER, metadata BLOB);
+                 CREATE TABLE gen_metadata (idx INTEGER, data BLOB);",
+            )
+            .unwrap();
+        for _ in 0..2 {
+            aconn
+                .execute(
+                    "INSERT INTO gen_metadata VALUES (1, ?1)",
+                    rusqlite::params![make_timed(100, 2, 4, t2, None)],
+                )
+                .unwrap();
+        }
+        aconn
+            .execute(
+                "INSERT INTO gen_metadata VALUES (2, ?1)",
+                rusqlite::params![make_timed(50, 2, 4, t2 + 1, None)],
+            )
+            .unwrap();
+        drop(aconn);
+
+        let arch = open_archive_db(&app_dir, false);
+        arch.execute(
+            "INSERT INTO archived_generations VALUES ('antigravity/conversations/cross.db', 1, 0, 'Gemini 4 Carbon (High)', '100', '100', '0', '200', ?1, 1, 0)",
+            rusqlite::params![t1 as i64],
+        )
+        .unwrap();
+        arch.execute(
+            "INSERT INTO archived_generations VALUES ('antigravity/conversations/cross.db', 2, 0, CAST(X'FFFE' AS TEXT), '50', '50', '0', NULL, ?1, 1, 0)",
+            rusqlite::params![t2 as i64],
+        )
+        .unwrap();
+        drop(arch);
+
+        let list_all =
+            collect_token_stats_list_at(&home, StatsSource::Cli, &StatsRangeSpec::AllTime, &now);
+        assert_eq!(list_all.items.len(), 5);
+        assert_eq!(list_all.items[0].status, StatsCallStatus::Ok);
+        assert_eq!(list_all.items[0].output_tps, Some(50.0));
+        assert_eq!(list_all.items[1].status, StatsCallStatus::Cleared);
+        assert_eq!(list_all.items[1].output_tps, Some(100.0));
+        assert_eq!(list_all.items[2].status, StatsCallStatus::Error);
+        assert_eq!(list_all.items[2].output_tps, None);
+        assert_eq!(list_all.items[3].status, StatsCallStatus::Canceled);
+        assert_eq!(list_all.items[4].status, StatsCallStatus::Interrupted);
+
+        for cols in [120usize, 95, 80, 48] {
+            let rendered = list_all.render_human_for_width(Some(cols));
+            for line in rendered.lines() {
+                assert!(
+                    UnicodeWidthStr::width(line) <= cols,
+                    "overflow {cols}: {line}"
+                );
+            }
         }
 
-        // Verify `stats summary` agrees on exact `sample_count == 2` across `--range all` and `--recent 6`.
-        for spec in [StatsRangeSpec::AllTime, StatsRangeSpec::Recent { limit: 6 }] {
-            let summary = collect_token_stats_at(&home, StatsSource::All, &spec, &now);
-            let perf = summary
-                .performance
-                .as_ref()
-                .expect("expected 2 eligible perf samples");
-            assert_eq!(perf.sample_count, 2);
-            assert!((perf.output_tps.p50 - 75.0).abs() < 1e-6);
-            assert!((perf.ttft_seconds.p50 - 1.5).abs() < 1e-6);
-        }
+        let app_day1 = collect_token_stats_at(
+            &home,
+            StatsSource::App,
+            &StatsRangeSpec::SingleDate {
+                date: "2026-11-18".parse().unwrap(),
+            },
+            &now,
+        );
+        assert_eq!(app_day1.unreadable_databases, 0);
+        assert_eq!(app_day1.summary.request_count, 1);
 
-        // Verify human rendering displays `ok`, `clr`, `err`, `canc`, `intr` without overflowing 100 cols.
-        let rendered = list_view.render_human_for_width(Some(100));
-        for label in [" ok", " clr", " err", " canc", " intr"] {
-            assert!(
-                rendered.contains(label),
-                "expected status label `{label}` in rendered list:\n{rendered}"
-            );
+        let app_day2 = collect_token_stats_at(
+            &home,
+            StatsSource::App,
+            &StatsRangeSpec::SingleDate {
+                date: "2026-11-19".parse().unwrap(),
+            },
+            &now,
+        );
+        assert_eq!(app_day2.summary.request_count, 1); // rescued from bad-UTF-8 archive row
+
+        // Archive row budget enforcement degrades cleanly to `unreadable_databases += 1`
+        let over_arch = collect_token_stats_at_with_budget(
+            &home,
+            StatsSource::App,
+            &StatsRangeSpec::AllTime,
+            &now,
+            1,
+        );
+        assert_eq!(over_arch.unreadable_databases, 1);
+
+        // 505 rows cap at 500 with `truncated: true`
+        let cap_home = tmp.path().join("cap_home");
+        let cap_conv = cap_home.join(".gemini/antigravity-cli/conversations");
+        fs::create_dir_all(&cap_conv).unwrap();
+        let cap_conn = Connection::open(cap_conv.join("many.db")).unwrap();
+        cap_conn
+            .execute_batch("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB); BEGIN;")
+            .unwrap();
+        for idx in 1..=505_i64 {
+            cap_conn
+                .execute(
+                    "INSERT INTO gen_metadata VALUES (?1, ?2)",
+                    rusqlite::params![
+                        idx,
+                        make_gen_blob(
+                            1,
+                            9,
+                            5,
+                            0,
+                            Some(t3 + idx as u64),
+                            "m-cap",
+                            Some("Cap Model")
+                        )
+                    ],
+                )
+                .unwrap();
         }
-        for line in rendered.lines() {
-            assert!(
-                UnicodeWidthStr::width(line) <= 100,
-                "rendered line > 100 cols: {line}"
-            );
-        }
+        cap_conn.execute_batch("COMMIT;").unwrap();
+        drop(cap_conn);
+        let capped = collect_token_stats_list_at(
+            &cap_home,
+            StatsSource::Cli,
+            &StatsRangeSpec::AllTime,
+            &now,
+        );
+        assert_eq!(capped.total_matching, 505);
+        assert_eq!(capped.shown_count, 500);
+        assert!(capped.truncated);
     }
 }

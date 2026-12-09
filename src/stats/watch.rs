@@ -7,24 +7,26 @@ use crate::cli::secret_input::{
 use crate::error::{CliError, CliResult};
 use crate::paths::HeadlessPaths;
 use crate::stats::{
-    collect_token_stats_list_with_now, collect_token_stats_with_now, for_each_normal_dir_entry,
-    open_trusted_stats_gemini_dir, resolve_stats_range_spec, truncate_display_width,
-    StatsListViewDto, StatsSource, StatsViewDto, APP_DIR_NAME, CLI_DIR_NAME, CONVERSATIONS_DIR,
-    GEMINI_DIR, TOKEN_ARCHIVE_FILE,
+    collect_token_stats_list_with_now, collect_token_stats_with_now, resolve_child_dir_no_symlink,
+    resolve_stats_range_spec, resolve_trusted_stats_gemini_dir, truncate_display_width,
+    StatsListViewDto, StatsSource, StatsViewDto, TrustedDir, APP_DIR_NAME, CLI_DIR_NAME,
+    CONVERSATIONS_DIR, GEMINI_DIR, TOKEN_ARCHIVE_FILE,
 };
-use crate::store::fs_atomic::{open_child_dir_nofollow, ChildDirOpen};
-use std::ffi::{CString, OsStr};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use std::fs;
 use std::io::{self, Write};
-use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
-use unicode_width::UnicodeWidthStr;
 
 const ENTER_ALT_AND_HIDE_CURSOR: &[u8] = b"\x1b[?1049h\x1b[?25l";
+const MIN_WATCH_COLS: usize = 80;
+const MIN_WATCH_ROWS: usize = 24;
+const TOO_SMALL_PROMPT: &str = "Terminal too small (need >= 80x24; q to quit)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatsWatchView {
@@ -83,7 +85,6 @@ struct WatchTerminalGuard {
 
 impl WatchTerminalGuard {
     fn enter() -> CliResult<Self> {
-        ensure_interactive_tty("stats --watch")?;
         let sig_guard = TermiosSignalGuard::try_install_sigquit_alt(libc::STDIN_FILENO);
         if let Some(ref g) = sig_guard {
             g.apply_modified(|raw| {
@@ -121,148 +122,26 @@ impl Drop for WatchTerminalGuard {
     }
 }
 
-fn resolve_winsize(winsize: Option<(u16, u16)>) -> (usize, usize) {
-    winsize.map_or((120, 24), |(c, r)| (usize::from(c), usize::from(r)))
-}
-
 fn current_terminal_size() -> (usize, usize) {
-    resolve_winsize(query_stdout_winsize())
+    query_stdout_winsize().map_or((120, 24), |(c, r)| (usize::from(c), usize::from(r)))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PollRead {
-    Byte(u8),
-    Timeout,
-    EofOrError,
-}
-
-fn poll_read_stdin_byte(timeout_ms: libc::c_int, stop: &AtomicBool) -> PollRead {
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            return PollRead::Timeout;
-        }
-        let mut pfd = libc::pollfd {
-            fd: libc::STDIN_FILENO,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-        if rc < 0 {
-            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return PollRead::EofOrError;
-        }
-        if rc == 0 {
-            return PollRead::Timeout;
-        }
-        if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
-            && (pfd.revents & libc::POLLIN) == 0
-        {
-            return PollRead::EofOrError;
-        }
-        if (pfd.revents & libc::POLLIN) == 0 {
-            return PollRead::Timeout;
-        }
-        let mut byte = 0u8;
-        let n = unsafe {
-            libc::read(
-                libc::STDIN_FILENO,
-                (&mut byte as *mut u8).cast::<libc::c_void>(),
-                1,
-            )
-        };
-        if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-            continue;
-        }
-        if n <= 0 {
-            return PollRead::EofOrError;
-        }
-        return PollRead::Byte(byte);
+fn map_crossterm_event(ev: Event) -> Option<WatchKey> {
+    let Event::Key(key) = ev else {
+        return None;
+    };
+    if key.kind == KeyEventKind::Release {
+        return None;
     }
-}
-
-/// Decode one keypress or a single escape sequence without swallowing subsequent keys.
-fn decode_next_watch_key<F>(pending_byte: &mut Option<u8>, mut read_byte: F) -> Option<WatchKey>
-where
-    F: FnMut(libc::c_int) -> PollRead,
-{
-    let first = if let Some(b) = pending_byte.take() {
-        PollRead::Byte(b)
-    } else {
-        read_byte(50)
-    };
-    let byte = match first {
-        PollRead::Byte(b) => b,
-        PollRead::Timeout => return None,
-        PollRead::EofOrError => return Some(WatchKey::Quit),
-    };
-
-    match byte {
-        b'q' | b'Q' | 0x03 => Some(WatchKey::Quit),
-        b'\t' => Some(WatchKey::ToggleView),
-        b'r' | b'R' => Some(WatchKey::Refresh),
-        0x1b => {
-            // Distinguish a standalone Esc keypress (15ms timeout) from a single CSI/SS3/OSC/Alt sequence.
-            match read_byte(15) {
-                PollRead::Timeout | PollRead::EofOrError => Some(WatchKey::Quit),
-                PollRead::Byte(b'[') => {
-                    // CSI: ESC [ <param 0x30..=0x3F>* <interm 0x20..=0x2F>* <final 0x40..=0x7E>
-                    for _ in 0..32 {
-                        match read_byte(5) {
-                            PollRead::Byte(b) if (0x40..=0x7E).contains(&b) => break,
-                            PollRead::Byte(b) if (0x20..=0x3F).contains(&b) => continue,
-                            PollRead::Byte(b) => {
-                                *pending_byte = Some(b);
-                                break;
-                            }
-                            PollRead::Timeout | PollRead::EofOrError => break,
-                        }
-                    }
-                    None
-                }
-                PollRead::Byte(b'O') => {
-                    // SS3: ESC O <final 0x20..=0x7E>
-                    match read_byte(5) {
-                        PollRead::Byte(b) if (0x20..=0x7E).contains(&b) => {}
-                        PollRead::Byte(b) => {
-                            *pending_byte = Some(b);
-                        }
-                        PollRead::Timeout | PollRead::EofOrError => {}
-                    }
-                    None
-                }
-                PollRead::Byte(b'P' | b']' | b'X' | b'^' | b'_') => {
-                    // DCS / OSC / SOS / PM / APC terminated by BEL (0x07) or ST (ESC \)
-                    for _ in 0..64 {
-                        match read_byte(5) {
-                            PollRead::Byte(0x07) | PollRead::Timeout | PollRead::EofOrError => {
-                                break
-                            }
-                            PollRead::Byte(0x1b) => match read_byte(5) {
-                                PollRead::Byte(b'\\') => break,
-                                PollRead::Byte(other) => {
-                                    *pending_byte = Some(other);
-                                    break;
-                                }
-                                PollRead::Timeout | PollRead::EofOrError => break,
-                            },
-                            PollRead::Byte(_) => continue,
-                        }
-                    }
-                    None
-                }
-                PollRead::Byte(b) if (0x20..=0x7E).contains(&b) => {
-                    // Single-byte Alt+<printable> sequence: consume only `b`.
-                    None
-                }
-                PollRead::Byte(b) => {
-                    // Control byte immediately following ESC (e.g. Ctrl+C, Tab, another ESC): preserve it.
-                    *pending_byte = Some(b);
-                    None
-                }
-            }
+    let plain_or_shift = key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT;
+    match key.code {
+        KeyCode::Char('q' | 'Q') if plain_or_shift => Some(WatchKey::Quit),
+        KeyCode::Char('c' | 'C') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            Some(WatchKey::Quit)
         }
+        KeyCode::Esc if key.modifiers.is_empty() => Some(WatchKey::Quit),
+        KeyCode::Tab => Some(WatchKey::ToggleView),
+        KeyCode::Char('r' | 'R') if plain_or_shift => Some(WatchKey::Refresh),
         _ => None,
     }
 }
@@ -277,14 +156,26 @@ fn spawn_stdin_key_listener(
     let handle = std::thread::Builder::new()
         .name("agy-stats-watch-keys".into())
         .spawn(move || {
-            let mut pending_byte: Option<u8> = None;
             while !stop.load(Ordering::Relaxed) {
-                if let Some(key) = decode_next_watch_key(&mut pending_byte, |timeout_ms| {
-                    poll_read_stdin_byte(timeout_ms, &stop)
-                }) {
-                    let is_quit = key == WatchKey::Quit;
-                    let _ = tx.send(key);
-                    if is_quit {
+                match event::poll(Duration::from_millis(50)) {
+                    Ok(true) => match event::read() {
+                        Ok(ev) => {
+                            if let Some(key) = map_crossterm_event(ev) {
+                                let is_quit = key == WatchKey::Quit;
+                                let _ = tx.send(key);
+                                if is_quit {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            let _ = tx.send(WatchKey::Quit);
+                            break;
+                        }
+                    },
+                    Ok(false) => {}
+                    Err(_) => {
+                        let _ = tx.send(WatchKey::Quit);
                         break;
                     }
                 }
@@ -294,83 +185,40 @@ fn spawn_stdin_key_listener(
     (rx, handle)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct StatMeta {
-    dev: u64,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct WatchMeta {
     ino: u64,
-    mode: u32,
-    size: i64,
-    mtime: i64,
+    size: u64,
+    mtime_sec: i64,
     mtime_nsec: i64,
-    ctime: i64,
-    ctime_nsec: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StatsWatchFingerprint {
-    entries: Vec<(String, StatMeta)>,
+    entries: Vec<(String, WatchMeta)>,
 }
 
-#[allow(clippy::unnecessary_cast)]
-fn stat_from_raw(st: &libc::stat) -> StatMeta {
-    StatMeta {
-        dev: st.st_dev as u64,
-        ino: st.st_ino as u64,
-        mode: st.st_mode as u32,
-        size: st.st_size as i64,
-        mtime: st.st_mtime as i64,
-        mtime_nsec: st.st_mtime_nsec as i64,
-        ctime: st.st_ctime as i64,
-        ctime_nsec: st.st_ctime_nsec as i64,
-    }
-}
-
-#[allow(clippy::unnecessary_cast)]
-fn fstat_dir_identity(fd: &OwnedFd) -> Option<StatMeta> {
-    let st = unsafe {
-        let mut st: libc::stat = std::mem::zeroed();
-        if libc::fstat(fd.as_raw_fd(), &mut st) != 0 {
-            return None;
-        }
-        st
-    };
-    // Track directory identity and permissions only so unrelated sibling files
-    // do not invalidate the SQLite fingerprint via directory mtime/ctime bumps.
-    Some(StatMeta {
-        dev: st.st_dev as u64,
-        ino: st.st_ino as u64,
-        mode: st.st_mode as u32,
+fn dir_identity(path: &Path) -> Result<WatchMeta, ()> {
+    let meta = fs::metadata(path).map_err(|_| ())?;
+    Ok(WatchMeta {
+        ino: meta.ino(),
         size: 0,
-        mtime: 0,
+        mtime_sec: 0,
         mtime_nsec: 0,
-        ctime: 0,
-        ctime_nsec: 0,
     })
 }
 
-fn fstatat_nofollow(dir_fd: &OwnedFd, name: &OsStr) -> Result<Option<StatMeta>, ()> {
-    let Ok(c_name) = CString::new(name.as_bytes()) else {
-        return Ok(None);
-    };
-    let (rc, st) = unsafe {
-        let mut st: libc::stat = std::mem::zeroed();
-        let rc = libc::fstatat(
-            dir_fd.as_raw_fd(),
-            c_name.as_ptr(),
-            &mut st,
-            libc::AT_SYMLINK_NOFOLLOW,
-        );
-        (rc, st)
-    };
-    if rc == 0 {
-        Ok(Some(stat_from_raw(&st)))
-    } else {
-        let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        if errno == libc::ENOENT || errno == libc::ENOTDIR {
-            Ok(None)
-        } else {
-            Err(())
-        }
+fn file_meta_nofollow(path: &Path) -> Result<Option<WatchMeta>, ()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) => Ok(Some(WatchMeta {
+            ino: m.ino(),
+            size: m.len(),
+            mtime_sec: m.mtime(),
+            mtime_nsec: m.mtime_nsec(),
+        })),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => Ok(None),
+        Err(_) => Err(()),
     }
 }
 
@@ -378,43 +226,50 @@ fn is_watched_sqlite_filename(raw_name: &[u8]) -> bool {
     (raw_name.ends_with(b".db") && raw_name.len() > 3)
         || (raw_name.ends_with(b".db-wal") && raw_name.len() > 7)
         || (raw_name.ends_with(b".db-shm") && raw_name.len() > 7)
+        || (raw_name.ends_with(b".db-journal") && raw_name.len() > 11)
 }
 
-fn scan_opened_client_dir_fingerprint(
-    client_fd: &OwnedFd,
+fn scan_client_dir_fingerprint(
+    gemini_dir: &Path,
     client_dir_name: &str,
     include_archive: bool,
-    entries: &mut Vec<(String, StatMeta)>,
+    entries: &mut Vec<(String, WatchMeta)>,
 ) -> Result<(), ()> {
-    entries.push((
-        format!("dir:{client_dir_name}"),
-        fstat_dir_identity(client_fd).ok_or(())?,
-    ));
+    let client_dir = match resolve_child_dir_no_symlink(gemini_dir, client_dir_name) {
+        TrustedDir::Ready(p) => p,
+        TrustedDir::Absent | TrustedDir::Unsafe => return Ok(()),
+        TrustedDir::IoError => return Err(()),
+    };
+    entries.push((format!("dir:{client_dir_name}"), dir_identity(&client_dir)?));
 
     if include_archive {
-        for suffix in ["", "-wal", "-shm"] {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
             let fname = format!("{TOKEN_ARCHIVE_FILE}{suffix}");
-            if let Some(meta) = fstatat_nofollow(client_fd, OsStr::new(&fname))? {
+            if let Some(meta) = file_meta_nofollow(&client_dir.join(&fname))? {
                 entries.push((format!("file:{client_dir_name}/{fname}"), meta));
             }
         }
     }
 
-    let conv_fd = match open_child_dir_nofollow(client_fd, CONVERSATIONS_DIR, true) {
-        ChildDirOpen::Opened(fd) => fd,
-        ChildDirOpen::Absent | ChildDirOpen::Unsafe => return Ok(()),
-        ChildDirOpen::IoError => return Err(()),
+    let conv_dir = match resolve_child_dir_no_symlink(&client_dir, CONVERSATIONS_DIR) {
+        TrustedDir::Ready(p) => p,
+        TrustedDir::Absent | TrustedDir::Unsafe => return Ok(()),
+        TrustedDir::IoError => return Err(()),
     };
     entries.push((
         format!("dir:{client_dir_name}/{CONVERSATIONS_DIR}"),
-        fstat_dir_identity(&conv_fd).ok_or(())?,
+        dir_identity(&conv_dir)?,
     ));
 
-    for_each_normal_dir_entry(&conv_fd, |raw_name| {
+    let rd = fs::read_dir(&conv_dir).map_err(|_| ())?;
+    for item in rd {
+        let entry = item.map_err(|_| ())?;
+        let fname = entry.file_name();
+        let raw_name = fname.as_bytes();
         if !is_watched_sqlite_filename(raw_name) {
-            return Ok(());
+            continue;
         }
-        if let Some(meta) = fstatat_nofollow(&conv_fd, OsStr::from_bytes(raw_name))? {
+        if let Some(meta) = file_meta_nofollow(&entry.path())? {
             entries.push((
                 format!(
                     "file:{client_dir_name}/{CONVERSATIONS_DIR}/{}",
@@ -423,22 +278,8 @@ fn scan_opened_client_dir_fingerprint(
                 meta,
             ));
         }
-        Ok(())
-    })
-}
-
-fn scan_client_dir_fingerprint(
-    gemini_fd: &OwnedFd,
-    client_dir_name: &str,
-    include_archive: bool,
-    entries: &mut Vec<(String, StatMeta)>,
-) -> Result<(), ()> {
-    let client_fd = match open_child_dir_nofollow(gemini_fd, client_dir_name, false) {
-        ChildDirOpen::Opened(fd) => fd,
-        ChildDirOpen::Absent | ChildDirOpen::Unsafe => return Ok(()),
-        ChildDirOpen::IoError => return Err(()),
-    };
-    scan_opened_client_dir_fingerprint(&client_fd, client_dir_name, include_archive, entries)
+    }
+    Ok(())
 }
 
 /// Pure read-only metadata fingerprint of watched SQLite sources below the trusted `.gemini` root.
@@ -447,61 +288,28 @@ pub(crate) fn compute_stats_watch_fingerprint(
     home_dir: &Path,
     source: StatsSource,
 ) -> Option<StatsWatchFingerprint> {
-    let gemini_fd = match open_trusted_stats_gemini_dir(home_dir) {
-        ChildDirOpen::Opened(fd) => fd,
-        ChildDirOpen::Absent | ChildDirOpen::Unsafe => {
+    let gemini_dir = match resolve_trusted_stats_gemini_dir(home_dir) {
+        TrustedDir::Ready(p) => p,
+        TrustedDir::Absent | TrustedDir::Unsafe => {
             return Some(StatsWatchFingerprint {
                 entries: Vec::new(),
             })
         }
-        ChildDirOpen::IoError => return None,
+        TrustedDir::IoError => return None,
     };
 
-    let mut entries = Vec::new();
-    entries.push((format!("dir:{GEMINI_DIR}"), fstat_dir_identity(&gemini_fd)?));
-
+    let mut entries = vec![(format!("dir:{GEMINI_DIR}"), dir_identity(&gemini_dir).ok()?)];
     if matches!(source, StatsSource::Cli | StatsSource::All) {
-        scan_client_dir_fingerprint(&gemini_fd, CLI_DIR_NAME, false, &mut entries).ok()?;
+        scan_client_dir_fingerprint(&gemini_dir, CLI_DIR_NAME, false, &mut entries).ok()?;
     }
     if matches!(source, StatsSource::App | StatsSource::All) {
-        scan_client_dir_fingerprint(&gemini_fd, APP_DIR_NAME, true, &mut entries).ok()?;
+        scan_client_dir_fingerprint(&gemini_dir, APP_DIR_NAME, true, &mut entries).ok()?;
     }
-
     entries.sort();
     Some(StatsWatchFingerprint { entries })
 }
 
-fn format_watch_footer(
-    view: StatsWatchView,
-    interval_secs: u64,
-    updated_hms: &str,
-    cols: usize,
-) -> String {
-    let full = format!(
-        "Live [{}]: every {}s · updated {} · Tab {} · r refresh · q/Esc quit",
-        view.label(),
-        interval_secs,
-        updated_hms,
-        view.other_label()
-    );
-    if UnicodeWidthStr::width(full.as_str()) <= cols {
-        return full;
-    }
-    let medium = format!(
-        "Live [{}] {}s · {} · Tab {} · r · q",
-        view.label(),
-        interval_secs,
-        updated_hms,
-        view.other_label()
-    );
-    if UnicodeWidthStr::width(medium.as_str()) <= cols {
-        return medium;
-    }
-    let compact = format!("Live [{}] {}s · Tab · r · q", view.label(), interval_secs);
-    truncate_display_width(&compact, cols).0
-}
-
-/// Compose a height- and width-bounded frame guaranteed not to wrap or scroll row 0 off-screen.
+/// Compose a height- and width-bounded frame. Below `80x24`, emit a single-line safe prompt.
 pub(crate) fn build_watch_frame(
     rendered_body: &str,
     view: StatsWatchView,
@@ -514,28 +322,33 @@ pub(crate) fn build_watch_frame(
     if cols == 0 || rows == 0 {
         return String::new();
     }
-
-    let footer = format_watch_footer(view, interval_secs, updated_hms, cols);
-    if rows == 1 {
-        return footer;
+    if cols < MIN_WATCH_COLS || rows < MIN_WATCH_ROWS {
+        return truncate_display_width(TOO_SMALL_PROMPT, cols).0;
     }
 
-    let mut footer_lines: Vec<String> = Vec::with_capacity(2);
+    let footer_raw = format!(
+        "Live [{}]: every {}s · updated {} · Tab {} · r refresh · q/Esc quit",
+        view.label(),
+        interval_secs,
+        updated_hms,
+        view.other_label()
+    );
+    let footer = truncate_display_width(&footer_raw, cols).0;
+
+    let mut footer_lines = Vec::with_capacity(2);
     if let Some(warn) = transient_warning.filter(|w| !w.trim().is_empty()) {
-        if rows >= 3 {
-            let clean = terminal_text(warn)
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
-            let warn_line = format!("Warning: {clean} (retrying)");
-            footer_lines.push(truncate_display_width(&warn_line, cols).0);
-        }
+        let clean = terminal_text(warn)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let warn_line = format!("Warning: {clean} (retrying)");
+        footer_lines.push(truncate_display_width(&warn_line, cols).0);
     }
     footer_lines.push(footer);
 
     let body_budget = rows.saturating_sub(footer_lines.len());
     let raw_body_lines: Vec<&str> = rendered_body.lines().collect();
-    let mut out_lines: Vec<String> = Vec::with_capacity(rows);
+    let mut out_lines = Vec::with_capacity(rows);
 
     if raw_body_lines.len() <= body_budget {
         for line in &raw_body_lines {
@@ -544,18 +357,14 @@ pub(crate) fn build_watch_frame(
         if !raw_body_lines.is_empty() && raw_body_lines.len() < body_budget {
             out_lines.push(String::new());
         }
-    } else if body_budget >= 2 {
-        let kept = body_budget - 1;
+    } else {
+        let kept = body_budget.saturating_sub(1);
         let omitted = raw_body_lines.len() - kept;
         for line in raw_body_lines.iter().take(kept) {
             out_lines.push(truncate_display_width(line, cols).0);
         }
         let trunc_note = format!("... ({omitted} more line(s) — resize terminal to view)");
         out_lines.push(truncate_display_width(&trunc_note, cols).0);
-    } else if body_budget == 1 {
-        if let Some(first) = raw_body_lines.first() {
-            out_lines.push(truncate_display_width(first, cols).0);
-        }
     }
 
     out_lines.extend(footer_lines);
@@ -608,9 +417,6 @@ fn now_local_hms_and_date() -> (String, jiff::civil::Date) {
 }
 
 /// Interactive read-only live monitor for `stats summary --watch` and `stats list --watch`.
-/// Preserves zero-write SQLite guarantees, skips full SQLite rescans when metadata fingerprints
-/// are unchanged, supports `Tab` view toggling, `r` manual refresh, `SIGWINCH` resize redraw,
-/// and signal-safe terminal restoration.
 pub async fn run_stats_watch(
     paths: &HeadlessPaths,
     args: &StatsWindowArgs,
@@ -622,16 +428,12 @@ pub async fn run_stats_watch(
             "`--watch` interval must be between 1 and {MAX_STATS_WATCH_INTERVAL_SECS} seconds."
         )));
     }
-    // Fail fast on invalid range flags and non-TTY before touching signals or terminal state.
     let _ = resolve_stats_range_spec(args, jiff::Zoned::now().date())?;
     ensure_interactive_tty("stats --watch")?;
 
-    // Install catchable signal listeners BEFORE mutating termios or entering alternate screen
-    // so signals arriving during terminal startup cannot bypass `WatchTerminalGuard::drop`.
     let mut exit_sigs = ExitSignals::install();
     let mut sigwinch =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change()).ok();
-
     let _term_guard = WatchTerminalGuard::enter()?;
 
     let stop_keys = Arc::new(AtomicBool::new(false));
@@ -671,47 +473,37 @@ pub async fn run_stats_watch(
             let mut follow_up_scan = false;
             let scan_outcome = loop {
                 tokio::select! {
-                    res = &mut scan_handle => {
-                        break Some(res);
-                    }
+                    res = &mut scan_handle => break Some(res),
                     _ = exit_sigs.recv() => {
                         aborted_early = true;
                         break None;
                     }
-                    maybe_key = key_rx.recv() => {
-                        match maybe_key {
-                            None | Some(WatchKey::Quit) => {
-                                aborted_early = true;
-                                break None;
-                            }
-                            Some(WatchKey::ToggleView) => {
-                                active_view = active_view.toggle();
-                                follow_up_scan = true;
-                            }
-                            Some(WatchKey::Refresh) => {
-                                follow_up_scan = true;
-                            }
+                    maybe_key = key_rx.recv() => match maybe_key {
+                        None | Some(WatchKey::Quit) => {
+                            aborted_early = true;
+                            break None;
                         }
-                    }
+                        Some(WatchKey::ToggleView) => {
+                            active_view = active_view.toggle();
+                            follow_up_scan = true;
+                        }
+                        Some(WatchKey::Refresh) => {
+                            follow_up_scan = true;
+                        }
+                    },
                 }
             };
             if aborted_early {
                 break;
             }
             if let Some(join_res) = scan_outcome {
-                let (hms, finish_date) = now_local_hms_and_date();
-                last_updated_hms = hms;
+                last_updated_hms = now_local_hms_and_date().0;
                 match join_res {
                     Ok((scan_date, fp, Ok(snap))) => {
                         cached_snapshot = Some(snap);
                         last_fingerprint = fp;
                         last_date = Some(scan_date);
                         transient_warning = None;
-                        if finish_date != scan_date {
-                            // Local midnight elapsed mid-scan: rescan immediately for the new day
-                            // so stale previous-day `today` rows are never cached as the new date.
-                            follow_up_scan = true;
-                        }
                     }
                     Ok((_, _, Err(err))) => {
                         transient_warning = Some(err.message);
@@ -731,23 +523,23 @@ pub async fn run_stats_watch(
 
         if need_redraw {
             let (cols, rows) = current_terminal_size();
-            let frame = if cols == 0 || rows == 0 {
-                String::new()
-            } else {
-                let body = cached_snapshot
+            let body = if cols >= MIN_WATCH_COLS && rows >= MIN_WATCH_ROWS {
+                cached_snapshot
                     .as_ref()
                     .map(|s| s.render_for_width(cols))
-                    .unwrap_or_default();
-                build_watch_frame(
-                    &body,
-                    active_view,
-                    interval_secs,
-                    &last_updated_hms,
-                    transient_warning.as_deref(),
-                    cols,
-                    rows,
-                )
+                    .unwrap_or_default()
+            } else {
+                String::new()
             };
+            let frame = build_watch_frame(
+                &body,
+                active_view,
+                interval_secs,
+                &last_updated_hms,
+                transient_warning.as_deref(),
+                cols,
+                rows,
+            );
             if write_ansi_watch_frame(&frame).is_err() {
                 break;
             }
@@ -777,24 +569,20 @@ pub async fn run_stats_watch(
                     need_redraw = true;
                 }
             }
-            _ = recv_opt_signal(&mut sigwinch) => {
-                need_redraw = true;
-            }
+            _ = recv_opt_signal(&mut sigwinch) => need_redraw = true,
             _ = exit_sigs.recv() => break,
-            maybe_key = key_rx.recv() => {
-                match maybe_key {
-                    None | Some(WatchKey::Quit) => break,
-                    Some(WatchKey::ToggleView) => {
-                        active_view = active_view.toggle();
-                        ticker.reset();
-                        need_scan = true;
-                    }
-                    Some(WatchKey::Refresh) => {
-                        ticker.reset();
-                        need_scan = true;
-                    }
+            maybe_key = key_rx.recv() => match maybe_key {
+                None | Some(WatchKey::Quit) => break,
+                Some(WatchKey::ToggleView) => {
+                    active_view = active_view.toggle();
+                    ticker.reset();
+                    need_scan = true;
                 }
-            }
+                Some(WatchKey::Refresh) => {
+                    ticker.reset();
+                    need_scan = true;
+                }
+            },
         }
     }
 
@@ -808,120 +596,106 @@ pub async fn run_stats_watch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use crossterm::event::KeyEvent;
     use std::os::unix::fs::symlink;
+    use unicode_width::UnicodeWidthStr;
 
     #[test]
-    fn build_watch_frame_respects_height_width_truncation_and_footer_modes() {
+    fn build_watch_frame_renders_supported_sizes_and_single_line_prompt_when_small() {
         let body =
             "Source : all\nRange  : today\n\nSummary\n  line 1\n  line 2\n  line 3\n  line 4";
 
-        // Generous terminal: full body + blank spacer + full footer
-        let full = build_watch_frame(body, StatsWatchView::Summary, 3, "10:52:14", None, 100, 15);
+        let full = build_watch_frame(
+            body,
+            StatsWatchView::Summary,
+            3,
+            "10:52:14",
+            Some("SQLite busy\x1b[31m"),
+            100,
+            24,
+        );
         let lines: Vec<&str> = full.lines().collect();
-        assert!(lines.len() <= 15);
+        assert!(lines.len() <= 24);
+        assert!(full.contains("Warning: SQLite busy") && full.contains("(retrying)"));
+        assert!(!full.contains('\x1b'));
         assert!(lines.last().unwrap().contains(
             "Live [summary]: every 3s · updated 10:52:14 · Tab list · r refresh · q/Esc quit"
         ));
-        assert!(full.contains("  line 4"));
 
-        // Short terminal: strictly bounded to `rows` with truncation indicator
-        let short = build_watch_frame(body, StatsWatchView::List, 3, "10:52:14", None, 80, 5);
-        let short_lines: Vec<&str> = short.lines().collect();
-        assert_eq!(short_lines.len(), 5);
-        assert!(short_lines[3].contains("more line(s)"));
-        assert!(short_lines[4].contains("Live [list]:"));
-        assert!(short_lines[4].contains("Tab summary"));
-
-        // Narrow terminal + transient warning
-        let narrow = build_watch_frame(
-            body,
-            StatsWatchView::Summary,
-            5,
+        let tall_body = (0..40)
+            .map(|i| format!("row {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let clipped = build_watch_frame(
+            &tall_body,
+            StatsWatchView::List,
+            3,
             "10:52:14",
-            Some("SQLite busy\x1b[31m"),
-            36,
-            6,
+            None,
+            80,
+            24,
         );
-        let narrow_lines: Vec<&str> = narrow.lines().collect();
-        assert!(narrow_lines.len() <= 6);
-        for l in &narrow_lines {
-            assert!(
-                UnicodeWidthStr::width(*l) <= 36,
-                "line exceeded 36 cols: `{l}`"
-            );
-            assert!(!l.contains('\x1b'));
-        }
-        assert!(narrow.contains("Warning:"));
+        let clipped_lines: Vec<&str> = clipped.lines().collect();
+        assert_eq!(clipped_lines.len(), 24);
+        assert!(clipped_lines[22].contains("more line(s)"));
+        assert!(clipped_lines[23].contains("Live [list]:"));
 
-        // Ultra-tiny terminals: never panic or exceed row/col budgets
+        let small = build_watch_frame(body, StatsWatchView::Summary, 3, "10:52:14", None, 79, 24);
+        assert_eq!(small, TOO_SMALL_PROMPT);
+        let short = build_watch_frame(body, StatsWatchView::Summary, 3, "10:52:14", None, 80, 23);
+        assert_eq!(short, TOO_SMALL_PROMPT);
+        let tiny = build_watch_frame(body, StatsWatchView::Summary, 3, "10:52:14", None, 20, 5);
+        assert!(UnicodeWidthStr::width(tiny.as_str()) <= 20);
         assert_eq!(
-            build_watch_frame(body, StatsWatchView::Summary, 3, "10:52:14", None, 0, 10),
+            build_watch_frame(body, StatsWatchView::Summary, 3, "10:52:14", None, 0, 24),
             ""
         );
-        assert_eq!(
-            build_watch_frame(body, StatsWatchView::Summary, 3, "10:52:14", None, 80, 0),
-            ""
-        );
-        let one_row = build_watch_frame(body, StatsWatchView::Summary, 3, "10:52:14", None, 40, 1);
-        assert_eq!(one_row.lines().count(), 1);
-        assert!(UnicodeWidthStr::width(one_row.as_str()) <= 40);
     }
 
     #[test]
-    fn watch_fingerprint_detects_db_wal_archive_changes_and_ignores_unrelated_files() {
+    fn watch_fingerprint_detects_sqlite_and_sidecar_changes_and_handles_symlinks() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();
         let cli_conv = home.join(".gemini/antigravity-cli/conversations");
         let app_dir = home.join(".gemini/antigravity");
-        let app_conv = app_dir.join("conversations");
         fs::create_dir_all(&cli_conv).unwrap();
-        fs::create_dir_all(&app_conv).unwrap();
+        fs::create_dir_all(app_dir.join("conversations")).unwrap();
 
-        let fp0_all = compute_stats_watch_fingerprint(home, StatsSource::All).unwrap();
         let fp0_cli = compute_stats_watch_fingerprint(home, StatsSource::Cli).unwrap();
-
-        // Unrelated text file in conversations/ does not alter fingerprint
         fs::write(cli_conv.join("notes.txt"), b"hello").unwrap();
         assert_eq!(
             compute_stats_watch_fingerprint(home, StatsSource::Cli).unwrap(),
             fp0_cli
         );
 
-        // Creating a `.db` changes CLI & All fingerprints
-        let db_path = cli_conv.join("conv1.db");
-        fs::write(&db_path, b"sqlite-stub").unwrap();
+        fs::write(cli_conv.join("conv1.db"), b"sqlite-stub").unwrap();
         let fp1_cli = compute_stats_watch_fingerprint(home, StatsSource::Cli).unwrap();
         assert_ne!(fp1_cli, fp0_cli);
-        assert_ne!(
-            compute_stats_watch_fingerprint(home, StatsSource::All).unwrap(),
-            fp0_all
-        );
 
-        // Writing WAL sidecar alters fingerprint
-        let wal_path = cli_conv.join("conv1.db-wal");
-        fs::write(&wal_path, b"wal-frame-1").unwrap();
+        fs::write(cli_conv.join("conv1.db-wal"), b"wal-frame-1").unwrap();
         let fp2_cli = compute_stats_watch_fingerprint(home, StatsSource::Cli).unwrap();
         assert_ne!(fp2_cli, fp1_cli);
 
-        // Updating app archive affects App & All, NOT Cli
+        fs::write(cli_conv.join("conv1.db-journal"), b"jrn").unwrap();
+        let fp3_cli = compute_stats_watch_fingerprint(home, StatsSource::Cli).unwrap();
+        assert_ne!(fp3_cli, fp2_cli);
+
         fs::write(app_dir.join("token_usage_archive.db"), b"arch-v1").unwrap();
         assert_eq!(
             compute_stats_watch_fingerprint(home, StatsSource::Cli).unwrap(),
-            fp2_cli
+            fp3_cli
         );
         let fp1_app = compute_stats_watch_fingerprint(home, StatsSource::App).unwrap();
         fs::write(app_dir.join("token_usage_archive.db"), b"arch-v2-longer").unwrap();
-        let fp2_app = compute_stats_watch_fingerprint(home, StatsSource::App).unwrap();
-        assert_ne!(fp2_app, fp1_app);
+        assert_ne!(
+            compute_stats_watch_fingerprint(home, StatsSource::App).unwrap(),
+            fp1_app
+        );
 
-        // Symlinked `.gemini` root matches direct access, while symlinks below `.gemini` remain ignored
         let sym_tmp = tempfile::tempdir().unwrap();
         symlink(home.join(".gemini"), sym_tmp.path().join(".gemini")).unwrap();
-        let sym_fp = compute_stats_watch_fingerprint(sym_tmp.path(), StatsSource::All).unwrap();
-        assert!(!sym_fp.entries.is_empty());
         assert_eq!(
-            sym_fp,
+            compute_stats_watch_fingerprint(sym_tmp.path(), StatsSource::All).unwrap(),
             compute_stats_watch_fingerprint(home, StatsSource::All).unwrap()
         );
 
@@ -939,92 +713,35 @@ mod tests {
     }
 
     #[test]
-    fn resolve_winsize_preserves_zero_dimensions_on_ioctl_success_and_falls_back_on_error() {
-        assert_eq!(resolve_winsize(Some((100, 24))), (100, 24));
-        assert_eq!(resolve_winsize(Some((0, 5))), (0, 5));
-        assert_eq!(resolve_winsize(Some((80, 0))), (80, 0));
-        assert_eq!(resolve_winsize(Some((0, 0))), (0, 0));
-        assert_eq!(resolve_winsize(None), (120, 24));
-    }
-
-    #[test]
-    fn decode_next_watch_key_consumes_single_escape_sequence_without_swallowing_following_keys() {
-        let decode_all = |events: Vec<PollRead>| -> Vec<WatchKey> {
-            let mut idx = 0usize;
-            let mut pending = None;
-            let mut keys = Vec::new();
-            while idx < events.len() || pending.is_some() {
-                if let Some(k) = decode_next_watch_key(&mut pending, |_| {
-                    if idx < events.len() {
-                        let ev = events[idx];
-                        idx += 1;
-                        ev
-                    } else {
-                        PollRead::Timeout
-                    }
-                }) {
-                    keys.push(k);
-                }
-            }
-            keys
-        };
-
-        // Standalone Esc followed by 15ms timeout quits cleanly.
+    fn map_crossterm_event_dispatches_watch_keys_and_ignores_arrows_and_alt() {
+        let k = |code, mods| Event::Key(KeyEvent::new(code, mods));
         assert_eq!(
-            decode_all(vec![PollRead::Byte(0x1b), PollRead::Timeout]),
-            vec![WatchKey::Quit]
+            map_crossterm_event(k(KeyCode::Char('q'), KeyModifiers::NONE)),
+            Some(WatchKey::Quit)
         );
-
-        // Standalone CSI up-arrow does not quit.
         assert_eq!(
-            decode_all(vec![
-                PollRead::Byte(0x1b),
-                PollRead::Byte(b'['),
-                PollRead::Byte(b'A'),
-            ]),
-            vec![]
+            map_crossterm_event(k(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Some(WatchKey::Quit)
         );
-
-        // CSI arrow immediately followed by Tab preserves Tab.
         assert_eq!(
-            decode_all(vec![
-                PollRead::Byte(0x1b),
-                PollRead::Byte(b'['),
-                PollRead::Byte(b'A'),
-                PollRead::Byte(b'\t'),
-            ]),
-            vec![WatchKey::ToggleView]
+            map_crossterm_event(k(KeyCode::Esc, KeyModifiers::NONE)),
+            Some(WatchKey::Quit)
         );
-
-        // Parameterized CSI (Ctrl+Up) + Tab, Function key (F5) + r, SS3 Up + Tab, OSC + Tab.
-        let mut seq = Vec::new();
-        for b in b"\x1b[1;5A\t\x1b[15~r\x1bOA\t\x1b]0;win\x07\t\x1b]0;st\x1b\\\t" {
-            seq.push(PollRead::Byte(*b));
-        }
         assert_eq!(
-            decode_all(seq),
-            vec![
-                WatchKey::ToggleView,
-                WatchKey::Refresh,
-                WatchKey::ToggleView,
-                WatchKey::ToggleView,
-                WatchKey::ToggleView,
-            ]
+            map_crossterm_event(k(KeyCode::Tab, KeyModifiers::NONE)),
+            Some(WatchKey::ToggleView)
         );
-
-        // Alt+q is ignored while subsequent plain `q` quits; broken CSI + Ctrl+C preserves Ctrl+C.
-        let mut alt_then_q = Vec::new();
-        for b in b"\x1bqq" {
-            alt_then_q.push(PollRead::Byte(*b));
-        }
-        assert_eq!(decode_all(alt_then_q), vec![WatchKey::Quit]);
         assert_eq!(
-            decode_all(vec![
-                PollRead::Byte(0x1b),
-                PollRead::Byte(b'['),
-                PollRead::Byte(0x03),
-            ]),
-            vec![WatchKey::Quit]
+            map_crossterm_event(k(KeyCode::Char('R'), KeyModifiers::SHIFT)),
+            Some(WatchKey::Refresh)
+        );
+        assert_eq!(
+            map_crossterm_event(k(KeyCode::Up, KeyModifiers::NONE)),
+            None
+        );
+        assert_eq!(
+            map_crossterm_event(k(KeyCode::Char('q'), KeyModifiers::ALT)),
+            None
         );
     }
 }

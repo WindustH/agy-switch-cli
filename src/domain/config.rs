@@ -11,7 +11,7 @@ fn default_config_schema_version() -> u32 {
 /// supporting Blueprint §6.2 item 1 (`network.proxy_url`) and §4.3 item 1 (OAuth client extensions).
 /// Deliberately omits `#[serde(deny_unknown_fields)]` so legacy fields (such as old `targets` or
 /// `notifications` entries) are silently ignored without breaking upgrades.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeadlessConfig {
     #[serde(default = "default_config_schema_version")]
     pub schema_version: u32,
@@ -39,39 +39,6 @@ impl Default for HeadlessConfig {
     }
 }
 
-fn sanitize_backend_for_debug(raw: &str) -> &'static str {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "auto" => "auto",
-        "dual" => "dual",
-        "file" => "file",
-        "keyring" => "keyring",
-        _ => "[INVALID_BACKEND]",
-    }
-}
-
-fn sanitize_slot_for_debug(raw: &str) -> &'static str {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "auto" => "auto",
-        "cli" => "cli",
-        "app" => "app",
-        _ => "[INVALID_SLOT]",
-    }
-}
-
-impl fmt::Debug for HeadlessConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let safe_backend = self.backend.as_deref().map(sanitize_backend_for_debug);
-        let safe_slot = self.slot.as_deref().map(sanitize_slot_for_debug);
-        f.debug_struct("HeadlessConfig")
-            .field("schema_version", &self.schema_version)
-            .field("backend", &safe_backend)
-            .field("slot", &safe_slot)
-            .field("network", &self.network)
-            .field("oauth", &self.oauth)
-            .finish()
-    }
-}
-
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkConfig {
     /// Proxy URL (`http://`, `https://`, `socks5://`, `socks5h://`, or `direct`) per Blueprint §6.2 item 1.
@@ -92,7 +59,7 @@ impl fmt::Debug for NetworkConfig {
     }
 }
 
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OAuthFileConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_client_key: Option<String>,
@@ -101,16 +68,6 @@ pub struct OAuthFileConfig {
     pub required_scopes: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clients: Vec<OAuthClientFileEntry>,
-}
-
-impl fmt::Debug for OAuthFileConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("OAuthFileConfig")
-            .field("active_client_key", &self.active_client_key)
-            .field("required_scopes", &self.required_scopes)
-            .field("clients", &self.clients)
-            .finish()
-    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

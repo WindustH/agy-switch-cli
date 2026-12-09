@@ -6,16 +6,14 @@ use crate::domain::quota::QuotaObservation;
 use crate::domain::token::TokenRecord;
 use crate::error::{format_safe_json_error, CliError, CliResult};
 use crate::store::fs_atomic::{
-    ensure_no_symlink_ancestors, ensure_private_dir, map_io_error, read_regular_file_bounded,
-    write_atomic_durable, write_atomic_durable_create_new, MAX_STORE_FILE_BYTES,
+    ensure_private_dir, map_io_error, read_regular_file_bounded, write_atomic_durable,
+    write_atomic_durable_create_new, MAX_STORE_FILE_BYTES,
 };
-use crate::store::locks::with_account_refresh_lock;
 use crate::store::repository::{select_from_slice, ImportUpsertOutcome, StoreRepository};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
-use std::time::Duration;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,87 +39,10 @@ pub struct ImportReport {
     pub failures: Vec<ImportItemFailure>,
 }
 
-async fn execute_locked_import_item(
-    repo: &StoreRepository,
-    candidate_id_hint: Option<&str>,
-    record: AccountRecord,
-    overwrite: bool,
-    select_if_first: bool,
-    now_unix: i64,
-) -> CliResult<ImportUpsertOutcome> {
-    let pre_match_id = repo.find_matching_account_id_for_import_readonly(
-        candidate_id_hint,
-        &record.token.refresh_token,
-        &record.email,
-        record.token.oauth_client_key.as_deref(),
-    )?;
-
-    if let Some(existing_id) = pre_match_id {
-        return with_account_refresh_lock(
-            repo.paths(),
-            &existing_id,
-            Duration::from_secs(20),
-            || async {
-                repo.with_write_lock(|tx| {
-                    tx.import_account_checked(record, overwrite, select_if_first, now_unix)
-                })
-            },
-        )
-        .await;
-    }
-
-    // No account matched before L3; check inside L3 if a concurrent caller created one in the interim!
-    enum FastPath {
-        Done(Box<ImportUpsertOutcome>),
-        RetryUnderL2(String, Box<AccountRecord>),
-    }
-
-    let first_try = repo.with_write_lock(|tx| {
-        let index = tx.load_index_or_init(now_unix)?;
-        for existing_id in &index.account_order {
-            if let Some(acc) = tx.load_account_opt(existing_id)? {
-                let same_id = candidate_id_hint.is_some_and(|cid| acc.id == cid);
-                let same_rt = !record.token.refresh_token.trim().is_empty()
-                    && (acc.token.refresh_token.trim() == record.token.refresh_token.trim()
-                        || tx
-                            .account_has_superseded_rt_in_tx(&acc, &record.token.refresh_token)?
-                            .0);
-                let same_email = !record.email.trim().is_empty()
-                    && acc.email.eq_ignore_ascii_case(&record.email)
-                    && (acc.token.oauth_client_key == record.token.oauth_client_key
-                        || acc.token.oauth_client_key.is_none()
-                        || record.token.oauth_client_key.is_none());
-                if same_id || same_rt || same_email {
-                    return Ok(FastPath::RetryUnderL2(acc.id, Box::new(record)));
-                }
-            }
-        }
-        let outcome = tx.import_account_checked(record, overwrite, select_if_first, now_unix)?;
-        Ok(FastPath::Done(Box::new(outcome)))
-    })?;
-
-    match first_try {
-        FastPath::Done(outcome) => Ok(*outcome),
-        FastPath::RetryUnderL2(existing_id, rec_box) => {
-            with_account_refresh_lock(
-                repo.paths(),
-                &existing_id,
-                Duration::from_secs(20),
-                || async {
-                    repo.with_write_lock(|tx| {
-                        tx.import_account_checked(*rec_box, overwrite, select_if_first, now_unix)
-                    })
-                },
-            )
-            .await
-        }
-    }
-}
-
 /// Read-only import from a `TransferBundle` v1/v2 backup JSON file.
-/// Coordinates under `L2 -> L3` for existing accounts, skips duplicates by default (without `--overwrite`),
-/// and rejects superseded rotated refresh tokens even when `--overwrite` is requested!
-pub async fn import_transfer_bundle_file(
+/// Skips duplicates by default (without `--overwrite`) and rejects inline-superseded rotated refresh tokens
+/// even when `--overwrite` is requested.
+pub fn import_transfer_bundle_file(
     repo: &StoreRepository,
     bundle_path: &Path,
     overwrite: bool,
@@ -131,11 +52,6 @@ pub async fn import_transfer_bundle_file(
         return Err(CliError::usage(
             "`--from-file` expects a filesystem path to a transfer bundle JSON file, not a literal credential value (redacted).",
         ));
-    }
-    if let Some(parent) = bundle_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            ensure_no_symlink_ancestors(parent)?;
-        }
     }
     let meta = fs::symlink_metadata(bundle_path).map_err(|e| {
         map_io_error(
@@ -230,7 +146,9 @@ pub async fn import_transfer_bundle_file(
         record.name = item.name.filter(|n| !n.trim().is_empty());
         record.custom_label = item.custom_label.filter(|l| !l.trim().is_empty());
 
-        match execute_locked_import_item(repo, None, record, overwrite, true, now_unix).await {
+        match repo
+            .with_write_lock(|tx| tx.import_account_checked(record, overwrite, true, now_unix))
+        {
             Ok(ImportUpsertOutcome::Imported(saved)) => {
                 report.imported_count += 1;
                 report.imported_ids.push(saved.id);
@@ -311,8 +229,6 @@ struct LegacyAccount {
     #[serde(default)]
     disabled_at: Option<i64>,
     #[serde(default)]
-    protected_models: HashSet<String>,
-    #[serde(default)]
     validation_blocked: bool,
     #[serde(default)]
     validation_blocked_until: Option<i64>,
@@ -329,8 +245,8 @@ struct LegacyAccount {
 }
 
 /// Strictly read-only migration from a legacy desktop `agy-switch` directory (e.g. `~/.antigravity_tools`).
-/// NEVER writes, locks, or touches any file inside `legacy_dir`.
-pub async fn import_from_legacy_dir(
+/// Never writes, locks, or touches any file inside `legacy_dir`.
+pub fn import_from_legacy_dir(
     repo: &StoreRepository,
     legacy_dir: &Path,
     overwrite: bool,
@@ -346,16 +262,15 @@ pub async fn import_from_legacy_dir(
             "Source `--from-legacy` directory cannot be the same as target `--data-dir`.",
         ));
     }
-    ensure_no_symlink_ancestors(legacy_dir)?;
-    let meta = fs::symlink_metadata(legacy_dir).map_err(|e| {
+    let meta = fs::metadata(legacy_dir).map_err(|e| {
         map_io_error(
             e,
             &format!("Cannot access legacy directory '{}'", legacy_dir.display()),
         )
     })?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    if !meta.is_dir() {
         return Err(CliError::usage(format!(
-            "Legacy path '{}' must be a real directory, not a symlink or file.",
+            "Legacy path '{}' must be a directory.",
             legacy_dir.display()
         )));
     }
@@ -483,7 +398,6 @@ pub async fn import_from_legacy_dir(
                 is_gcp_tos: leg.token.is_gcp_tos,
             },
             token_version: 1,
-            auth_generation: 0,
             previous_refresh_token_digests: Vec::new(),
             quota: leg.quota,
             disabled: leg.disabled,
@@ -494,7 +408,6 @@ pub async fn import_from_legacy_dir(
             validation_blocked_until: leg.validation_blocked_until,
             validation_blocked_reason: leg.validation_blocked_reason,
             validation_url: leg.validation_url,
-            protected_models: leg.protected_models,
             created_at: if leg.created_at > 0 {
                 leg.created_at
             } else {
@@ -505,9 +418,8 @@ pub async fn import_from_legacy_dir(
             last_switched_out_at: None,
         };
 
-        let cand_id = summary.id.clone();
-        match execute_locked_import_item(repo, Some(&cand_id), record, overwrite, false, now_unix)
-            .await
+        match repo
+            .with_write_lock(|tx| tx.import_account_checked(record, overwrite, false, now_unix))
         {
             Ok(ImportUpsertOutcome::Imported(saved)) => {
                 if legacy_index.current_account_id.as_deref() == Some(summary.id.as_str()) {
@@ -581,11 +493,6 @@ pub fn export_transfer_bundle_file(
         ));
     }
 
-    if let Some(parent) = output_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            ensure_no_symlink_ancestors(parent)?;
-        }
-    }
     match fs::symlink_metadata(output_path) {
         Ok(meta) => {
             if !meta.file_type().is_file() {

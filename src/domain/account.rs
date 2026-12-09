@@ -1,21 +1,12 @@
 use crate::domain::quota::QuotaObservation;
 use crate::domain::token::{token_digest, TokenRecord};
-use crate::paths::hex_encode;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use std::collections::HashSet;
 use std::fmt;
 
 pub const STORE_SCHEMA_VERSION: u32 = 1;
 pub const TRANSFER_SCHEMA_VERSION: u32 = 2;
-/// Inline superseded `refresh_token` SHA-256 digests kept directly in `accounts/<id>.json` (~35 KiB max);
-/// older digests beyond `512` are spilled into `<data_dir>/state/token_lineage/<id>.json` (`MAX_ARCHIVED_RT_DIGESTS = 65_536`).
+/// Inline superseded `refresh_token` SHA-256 digests kept as a bounded FIFO in `accounts/<id>.json`.
 pub const MAX_PREVIOUS_RT_DIGESTS: usize = 512;
-pub const MAX_ARCHIVED_RT_DIGESTS: usize = 65_536;
-/// In-memory retention cap (`512 + 65,536 + 1 = 66,049`): keeping `+ 1` sentinel slot ensures that whenever
-/// in-memory transitions exceed total inline + archive capacity (`66,048`), both in-memory checks (`len >= MAX_IN_MEMORY_RT_DIGESTS`)
-/// and `StoreWriteTx::save_account` (`overflow > MAX_ARCHIVED_RT_DIGESTS`) deterministically observe truncation and set `truncated = true`.
-pub const MAX_IN_MEMORY_RT_DIGESTS: usize = MAX_PREVIOUS_RT_DIGESTS + MAX_ARCHIVED_RT_DIGESTS + 1;
 
 /// Validate `AccountId` strictly against path traversal and control chars (`[A-Za-z0-9_-]{1,128}`).
 pub fn validate_account_id(id: &str) -> Result<(), String> {
@@ -76,12 +67,6 @@ pub struct AccountRecord {
     pub token: TokenRecord,
     #[serde(default)]
     pub token_version: u64,
-    /// Monotonically advancing authorization grant generation on this account.
-    /// Strictly decoupled from routine `token_version` refreshes (`merge_refreshed_token`);
-    /// advances ONLY when a new authorization grant (`reauthorize`, `login`/`add` token bind,
-    /// or `import --overwrite` with a genuinely new external `refresh_token`) takes effect.
-    #[serde(default)]
-    pub auth_generation: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub previous_refresh_token_digests: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -105,9 +90,6 @@ pub struct AccountRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validation_url: Option<String>,
 
-    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
-    pub protected_models: HashSet<String>,
-
     pub created_at: i64,
     pub last_used: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -126,7 +108,6 @@ impl fmt::Debug for AccountRecord {
             .field("custom_label", &self.custom_label)
             .field("token", &self.token)
             .field("token_version", &self.token_version)
-            .field("auth_generation", &self.auth_generation)
             .field(
                 "previous_rt_count",
                 &self.previous_refresh_token_digests.len(),
@@ -162,7 +143,6 @@ impl AccountRecord {
             custom_label: None,
             token,
             token_version: 1,
-            auth_generation: 0,
             previous_refresh_token_digests: Vec::new(),
             quota: None,
             disabled: false,
@@ -173,7 +153,6 @@ impl AccountRecord {
             validation_blocked_until: None,
             validation_blocked_reason: None,
             validation_url: None,
-            protected_models: HashSet::new(),
             created_at: now_unix,
             last_used: 0,
             last_switched_in_at: None,
@@ -188,68 +167,56 @@ impl AccountRecord {
                 .is_none_or(|until| until > now_unix)
     }
 
-    pub fn is_usable_at(&self, now_unix: i64) -> bool {
-        !self.disabled
-            && !self.is_validation_blocked_at(now_unix)
-            && !self.quota.as_ref().is_some_and(|q| q.is_forbidden)
-    }
-
-    pub fn is_usable(&self) -> bool {
-        self.is_usable_at(crate::domain::clock::current_unix_seconds())
-    }
-
-    /// Record a token update/rotation, tracking superseded `refresh_token` SHA-256 digests so
-    /// stale backups or delayed retries can NEVER roll back a server-rotated `refresh_token`.
-    /// Up to `MAX_PREVIOUS_RT_DIGESTS` (`512`) are kept inline in `accounts/<id>.json`, while older
-    /// digests are durably spilled into `<data_dir>/state/token_lineage/<id>.json` by `StoreWriteTx::save_account`.
+    /// Record a token update/rotation, tracking up to `MAX_PREVIOUS_RT_DIGESTS` (`512`)
+    /// superseded `refresh_token` SHA-256 digests inline as a bounded FIFO.
     pub fn record_token_transition(&mut self, new_token: TokenRecord) {
         let old_rt_trimmed = self.token.refresh_token.trim();
         let new_rt_trimmed = new_token.refresh_token.trim();
         if !old_rt_trimmed.is_empty() && old_rt_trimmed != new_rt_trimmed {
-            let old_fp = token_digest(old_rt_trimmed);
-            self.previous_refresh_token_digests.retain(|d| d != &old_fp);
-            self.previous_refresh_token_digests.push(old_fp);
-            if self.previous_refresh_token_digests.len() > MAX_IN_MEMORY_RT_DIGESTS {
-                let excess = self.previous_refresh_token_digests.len() - MAX_IN_MEMORY_RT_DIGESTS;
-                self.previous_refresh_token_digests.drain(0..excess);
-            }
+            push_superseded_digest(
+                &mut self.previous_refresh_token_digests,
+                &token_digest(old_rt_trimmed),
+            );
         }
         self.token_version = self.token_version.saturating_add(1).max(1);
         self.token = new_token;
     }
 
-    /// Record an already-computed SHA-256 `refresh_token` digest as superseded (e.g. from a `PendingAuthRecord`
-    /// whose initial or intermediate `refresh_token` rotated prior to account binding).
+    /// Record an already-computed SHA-256 `refresh_token` digest as superseded.
     pub fn record_superseded_digest(&mut self, digest: &str) {
         let trimmed = digest.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || trimmed == self.token.refresh_token_fingerprint() {
             return;
         }
-        let current_fp = self.token.refresh_token_fingerprint();
-        if trimmed == current_fp {
-            return;
-        }
-        self.previous_refresh_token_digests.retain(|d| d != trimmed);
-        self.previous_refresh_token_digests
-            .push(trimmed.to_string());
-        if self.previous_refresh_token_digests.len() > MAX_IN_MEMORY_RT_DIGESTS {
-            let excess = self.previous_refresh_token_digests.len() - MAX_IN_MEMORY_RT_DIGESTS;
-            self.previous_refresh_token_digests.drain(0..excess);
-        }
+        push_superseded_digest(&mut self.previous_refresh_token_digests, trimmed);
     }
 
     /// Returns `true` if `candidate_rt` matches a previously superseded (rotated-away) `refresh_token`.
     pub fn has_superseded_refresh_token(&self, candidate_rt: &str) -> bool {
         let trimmed = candidate_rt.trim();
-        if trimmed.is_empty() {
-            return false;
-        }
-        let fp = token_digest(trimmed);
-        self.previous_refresh_token_digests.iter().any(|d| d == &fp)
+        !trimmed.is_empty() && self.has_superseded_refresh_token_digest(&token_digest(trimmed))
+    }
+
+    /// Returns `true` if `digest` matches an inline superseded `refresh_token` SHA-256 digest.
+    pub fn has_superseded_refresh_token_digest(&self, digest: &str) -> bool {
+        !digest.is_empty()
+            && self
+                .previous_refresh_token_digests
+                .iter()
+                .any(|d| d == digest)
     }
 
     pub fn update_quota(&mut self, quota: QuotaObservation) {
         self.quota = Some(quota);
+    }
+}
+
+fn push_superseded_digest(digests: &mut Vec<String>, digest: &str) {
+    digests.retain(|d| d != digest);
+    digests.push(digest.to_string());
+    if digests.len() > MAX_PREVIOUS_RT_DIGESTS {
+        let excess = digests.len() - MAX_PREVIOUS_RT_DIGESTS;
+        digests.drain(0..excess);
     }
 }
 
@@ -261,47 +228,20 @@ pub enum PendingAuthFlow {
     Reauthorize { target_account_id: String },
 }
 
-/// Returns `true` when a staged `PendingAuthRecord` (`pending_auth_seq`) is older than or equal to
-/// an already-committed authorization generation (`account_auth_generation`) on the target account.
-/// Legacy pre-upgrade accounts (`account_auth_generation == 0`) allow a legacy pending (`pending_auth_seq == 0`)
-/// to bind once (advancing `auth_generation` to `1`), whereas any committed authorization (`account_auth_generation > 0`)
-/// rejects all earlier or legacy pendings (`pending_auth_seq <= account_auth_generation`).
-pub fn is_pending_superseded_by_account(
-    pending_auth_seq: u64,
-    account_auth_generation: u64,
-) -> bool {
-    account_auth_generation > 0 && pending_auth_seq <= account_auth_generation
-}
-
-/// Compute the next `auth_generation` when committing a non-superseded `PendingAuthRecord` onto an account.
-pub fn next_account_auth_generation_for_pending(
-    prev_account_generation: u64,
-    pending_auth_seq: u64,
-) -> u64 {
-    prev_account_generation
-        .saturating_add(1)
-        .max(pending_auth_seq)
-}
-
 fn is_false(b: &bool) -> bool {
     !*b
 }
 
 /// Durable `0600` pre-userinfo token staging record (`<data_dir>/state/pending_auth/<id>.json`).
-/// Ensures newly issued or rotated tokens from `/token` are persisted BEFORE any auxiliary `userinfo` await!
+/// Ensures newly issued or rotated tokens from `/token` are persisted before `userinfo`.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PendingAuthRecord {
     pub schema_version: u32,
     pub id: String,
     pub flow: PendingAuthFlow,
     pub token: TokenRecord,
-    /// Monotonic store-wide authorization sequence assigned once when this pending grant is first staged
-    /// (never rewritten when refreshing an expiring pending `access_token`, and independent of wall-clock `created_at`).
-    #[serde(default)]
-    pub auth_seq: u64,
     /// Set to `true` once `userinfo` proves a staged `Reauthorize` token belongs to a different Google email
-    /// than `target_account_id`, so subsequent reauthorizations of `target_account_id` never delete the preserved
-    /// foreign token or pollute `target_account_id`'s superseded `refresh_token` lineage with another user's token.
+    /// than `target_account_id`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub email_mismatch: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -311,59 +251,12 @@ pub struct PendingAuthRecord {
     pub created_at: i64,
 }
 
-impl PendingAuthRecord {
-    /// Collision-resistant SHA-256 compare-and-swap fingerprint over the exact token, flow, & `auth_seq` snapshot
-    /// stored in this `PendingAuthRecord` (used to reject stale concurrent binders or deleters at `L3`).
-    pub fn cas_fingerprint(&self) -> String {
-        let mut hasher = Sha256::new();
-        hasher.update(self.id.as_bytes());
-        hasher.update([0]);
-        match &self.flow {
-            PendingAuthFlow::AddToken => hasher.update(b"add_token"),
-            PendingAuthFlow::Login => hasher.update(b"login"),
-            PendingAuthFlow::Reauthorize { target_account_id } => {
-                hasher.update(b"reauthorize:");
-                hasher.update(target_account_id.as_bytes());
-            }
-        }
-        hasher.update([0]);
-        hasher.update(self.auth_seq.to_le_bytes());
-        hasher.update([0]);
-        if self.email_mismatch {
-            hasher.update(b"email_mismatch:1");
-            hasher.update([0]);
-        }
-        hasher.update(self.token.refresh_token.trim().as_bytes());
-        hasher.update([0]);
-        hasher.update(self.token.access_token.trim().as_bytes());
-        hasher.update([0]);
-        hasher.update(self.token.expiry_timestamp.to_le_bytes());
-        hasher.update([0]);
-        if let Some(ref key) = self.token.oauth_client_key {
-            hasher.update(key.as_bytes());
-        }
-        hasher.update([0]);
-        if let Some(ref scopes) = self.token.granted_scopes {
-            for sc in scopes {
-                hasher.update(sc.as_bytes());
-                hasher.update(b" ");
-            }
-        }
-        hasher.update([0]);
-        if let Some(ref inp) = self.input_rt_digest {
-            hasher.update(inp.as_bytes());
-        }
-        hex_encode(&hasher.finalize())
-    }
-}
-
 impl fmt::Debug for PendingAuthRecord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PendingAuthRecord")
             .field("schema_version", &self.schema_version)
             .field("id", &self.id)
             .field("flow", &self.flow)
-            .field("auth_seq", &self.auth_seq)
             .field("email_mismatch", &self.email_mismatch)
             .field("token", &self.token)
             .field("input_rt_digest", &self.input_rt_digest)

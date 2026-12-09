@@ -2,21 +2,14 @@ mod common;
 
 use agy_switch_cli::domain::account::{AccountRecord, DisableReasonCode};
 use agy_switch_cli::domain::quota::{
-    evaluate_quota_observation, ModelQuota, PrimaryModelQuota, QuotaBucket, QuotaEval, QuotaGroup,
-    QuotaObservation, QuotaSourceEnv, DEFAULT_QUOTA_MAX_AGE_SECS,
+    evaluate_quota_observation, ModelQuota, QuotaBucket, QuotaEval, QuotaGroup, QuotaObservation,
+    QuotaSourceEnv, DEFAULT_QUOTA_MAX_AGE_SECS,
 };
 use agy_switch_cli::domain::token::TokenRecord;
 use agy_switch_cli::oauth::registry::OAuthClientRegistry;
-use agy_switch_cli::paths::HeadlessPaths;
 use agy_switch_cli::quota::official_cli::refresh_active_slot_quota_with_runner;
-use agy_switch_cli::session::backend::{
-    BackendPreWriteSnapshot, BackendReplicaInspection, CredentialBackend, FileSessionBackend,
-    KeyringCollectionDigest, ReplicaCasExpectation, SlotInspectState,
-};
-use agy_switch_cli::session::payload::{
-    bytes_sha256_hex, parse_session_payload_bytes, serialize_session_payload,
-    serialize_session_payload_for_account,
-};
+use agy_switch_cli::session::backend::{CredentialBackend, FileSessionBackend};
+use agy_switch_cli::session::payload::serialize_session_payload;
 use agy_switch_cli::session::process::ProcessLease;
 use agy_switch_cli::store::fs_atomic::ensure_private_dir;
 use agy_switch_cli::store::locks::ActiveSlotLock;
@@ -24,40 +17,26 @@ use agy_switch_cli::switching::executor::{
     execute_switch, execute_switch_with_slot_lock, preview_switch_dry_run, SwitchOptions,
 };
 use common::{
-    make_synthetic_account, make_usage_outcome, run_isolated_subtest, write_fake_agy_script,
-    IsolatedEnv, SlotQuotaRunner,
+    make_synthetic_account, run_isolated_subtest, write_fake_agy_script, IsolatedEnv,
+    SlotQuotaRunner,
 };
-use std::collections::HashMap;
 use std::fs;
-use std::sync::{Arc, Mutex};
 
 fn build_quota(
     now: i64,
-    primary_frac: f64,
+    _primary_frac: f64,
     weekly_frac: f64,
     short_5h_frac: Option<f64>,
     reset_rfc3339: &str,
 ) -> QuotaObservation {
-    let mut q = QuotaObservation::new(now, QuotaSourceEnv::Production);
+    let mut q = QuotaObservation::new(now, QuotaSourceEnv::OfficialCli);
     q.models.push(ModelQuota {
         name: "gemini-3.8-flash".into(),
-        percentage: (primary_frac * 100.0).round() as i32,
+        percentage: (weekly_frac * 100.0).round() as i32,
         percentage_known: Some(true),
-        observed_remaining_fraction: Some(primary_frac),
-        primary_quota: Some(PrimaryModelQuota {
-            remaining_fraction: Some(primary_frac),
-            reset_time: reset_rfc3339.into(),
-        }),
         quota_bucket_id: Some("gemini-weekly".into()),
         reset_time: reset_rfc3339.into(),
         display_name: Some("Gemini 3.8 Flash".into()),
-        supports_images: None,
-        supports_thinking: None,
-        thinking_budget: None,
-        recommended: None,
-        max_tokens: None,
-        max_output_tokens: None,
-        supported_mime_types: None,
     });
     let mut buckets = vec![QuotaBucket {
         bucket_id: "gemini-weekly".into(),
@@ -88,21 +67,21 @@ fn build_quota(
 }
 
 #[test]
-fn quota_eval_enforces_min_triad_direct_weekly_only_argon_8hop_forwarding_and_reset_staleness() {
+fn quota_eval_enforces_min_window_direct_weekly_only_argon_and_reset_staleness() {
     let now = 1_800_000_000i64;
     let future_reset = "2099-01-01T00:00:00Z";
     let past_reset = "2020-01-01T00:00:00Z";
 
-    // 1. min(weekly=60%, 5h=80%, primary=12%) == 12%!
-    let q_triad = build_quota(now, 0.12, 0.60, Some(0.80), future_reset);
+    // 1. min(weekly=60%, 5h=40%) == 40%
+    let q_pair = build_quota(now, 0.90, 0.60, Some(0.40), future_reset);
     assert_eq!(
-        evaluate_quota_observation(&q_triad, "gemini", now, DEFAULT_QUOTA_MAX_AGE_SECS),
+        evaluate_quota_observation(&q_pair, "gemini", now, DEFAULT_QUOTA_MAX_AGE_SECS),
         QuotaEval::Known {
-            remaining_percentage: 12.0
+            remaining_percentage: 40.0
         }
     );
 
-    // 2. Weekly-only bucket (no 5h bucket) evaluates directly without subscription_tier inference!
+    // 2. Weekly-only bucket (no 5h bucket) evaluates directly.
     let q_weekly_only = build_quota(now, 0.90, 0.45, None, future_reset);
     assert_eq!(
         evaluate_quota_observation(&q_weekly_only, "gemini", now, DEFAULT_QUOTA_MAX_AGE_SECS),
@@ -111,32 +90,15 @@ fn quota_eval_enforces_min_triad_direct_weekly_only_argon_8hop_forwarding_and_re
         }
     );
 
-    // 3. `reset_time <= now` MUST evaluate to `Stale`, NEVER 100% recovered!
+    // 3. `reset_time <= now` evaluates to `Stale`.
     let q_expired_reset = build_quota(now, 0.90, 0.90, Some(0.90), past_reset);
     assert!(matches!(
         evaluate_quota_observation(&q_expired_reset, "all", now, DEFAULT_QUOTA_MAX_AGE_SECS),
         QuotaEval::Stale { .. }
     ));
 
-    // 4. Independent Argon weekly pool + 8-hop model forwarding
-    let mut q_argon = QuotaObservation::new(now, QuotaSourceEnv::Production);
-    q_argon.models.push(ModelQuota {
-        name: "gemini-4-argon-target".into(),
-        percentage: 33,
-        percentage_known: Some(true),
-        observed_remaining_fraction: Some(0.33),
-        primary_quota: None,
-        quota_bucket_id: Some("gemini-argon-wtu-weekly".into()),
-        reset_time: future_reset.into(),
-        display_name: Some("Gemini 4 Argon".into()),
-        supports_images: None,
-        supports_thinking: None,
-        thinking_budget: None,
-        recommended: None,
-        max_tokens: None,
-        max_output_tokens: None,
-        supported_mime_types: None,
-    });
+    // 4. Independent Argon weekly pool does not bleed into Gemini.
+    let mut q_argon = QuotaObservation::new(now, QuotaSourceEnv::OfficialCli);
     q_argon.quota_groups = Some(vec![QuotaGroup {
         display_name: "Gemini 4 Argon".into(),
         description: None,
@@ -150,31 +112,12 @@ fn quota_eval_enforces_min_triad_direct_weekly_only_argon_8hop_forwarding_and_re
             description: None,
         }],
     }]);
-    let mut rules = HashMap::new();
-    for hop in 0..8 {
-        let from = format!("alias-{hop}");
-        let to = if hop == 7 {
-            "gemini-4-argon-target".to_string()
-        } else {
-            format!("alias-{}", hop + 1)
-        };
-        rules.insert(from, to);
-    }
-    q_argon.model_forwarding_rules = rules;
-
     assert_eq!(
         evaluate_quota_observation(&q_argon, "argon", now, DEFAULT_QUOTA_MAX_AGE_SECS),
         QuotaEval::Known {
             remaining_percentage: 33.0
         }
     );
-    assert_eq!(
-        evaluate_quota_observation(&q_argon, "alias-0", now, DEFAULT_QUOTA_MAX_AGE_SECS),
-        QuotaEval::Known {
-            remaining_percentage: 33.0
-        }
-    );
-    // Shared `gemini` pool does NOT borrow Argon!
     assert!(matches!(
         evaluate_quota_observation(&q_argon, "gemini", now, DEFAULT_QUOTA_MAX_AGE_SECS),
         QuotaEval::Unknown { .. }
@@ -950,467 +893,4 @@ async fn validation_blocked_manual_switch_run_dry_run_and_refresh_unlock() {
     .unwrap()
     .account;
     assert!(!unlocked.validation_blocked);
-}
-
-#[tokio::test]
-async fn dual_symmetric_sync_back_and_superseded_rt_guard_for_refresh_and_switch() {
-    if std::env::var_os("AGY_SUBTEST_V127_F01").is_none() {
-        let tmp_proc = tempfile::tempdir().unwrap();
-        run_isolated_subtest(
-            "dual_symmetric_sync_back_and_superseded_rt_guard_for_refresh_and_switch",
-            "AGY_SUBTEST_V127_F01",
-            &[("AGY_SWITCH_CLI_PROC_ROOT", tmp_proc.path().as_os_str())],
-        );
-        return;
-    }
-    let env = IsolatedEnv::new();
-    env.init_agy_slot_dir();
-
-    let paths = env.paths();
-    let repo = env.repo();
-    let reg = OAuthClientRegistry::parse_from_raw(None, None);
-    let now = 1_800_000_000i64;
-
-    let acc_a = make_synthetic_account(
-        "acc-a",
-        "alice@example.com",
-        "1//RT_R301_A",
-        now + 7200,
-        now,
-    );
-    let acc_b = make_synthetic_account("acc-b", "bob@example.com", "1//RT_R301_B", now + 7200, now);
-    let acc_c = make_synthetic_account(
-        "acc-c",
-        "charlie@example.com",
-        "1//RT_R301_C",
-        now + 7200,
-        now,
-    );
-    repo.with_write_lock(|tx| {
-        tx.upsert_account(acc_a.clone(), false, now)?;
-        tx.upsert_account(acc_b.clone(), true, now)?;
-        tx.upsert_account(acc_c.clone(), false, now)?;
-        Ok(())
-    })
-    .unwrap();
-
-    struct SyntheticDualBackend {
-        keyring: Arc<Mutex<Option<Vec<u8>>>>,
-    }
-    impl SyntheticDualBackend {
-        fn new(initial: &str) -> Self {
-            Self {
-                keyring: Arc::new(Mutex::new(Some(initial.as_bytes().to_vec()))),
-            }
-        }
-        fn keyring_state(&self) -> SlotInspectState {
-            match self.keyring.lock().unwrap().as_deref() {
-                None => SlotInspectState::AbsentInInitializedDir,
-                Some(b) => match parse_session_payload_bytes(b) {
-                    Ok(p) => SlotInspectState::Present(p),
-                    Err(e) => SlotInspectState::Corrupt(e),
-                },
-            }
-        }
-    }
-    impl CredentialBackend for SyntheticDualBackend {
-        fn name(&self) -> &'static str {
-            "dual"
-        }
-        fn uses_keyring(&self) -> bool {
-            true
-        }
-        fn uses_file(&self) -> bool {
-            true
-        }
-        fn inspect_slot(&self, paths: &HeadlessPaths) -> SlotInspectState {
-            let kr = self.keyring_state();
-            if kr.is_absent_clean() {
-                FileSessionBackend.inspect_slot(paths)
-            } else {
-                kr
-            }
-        }
-        fn inspect_replicas(&self, paths: &HeadlessPaths) -> BackendReplicaInspection {
-            let kr_bytes = self.keyring.lock().unwrap().clone();
-            let col = KeyringCollectionDigest {
-                path: "/org/freedesktop/secrets/collection/login".into(),
-                present: kr_bytes.is_some(),
-                digest: kr_bytes.as_deref().map(bytes_sha256_hex),
-                valid_refresh_token_digest: kr_bytes
-                    .as_deref()
-                    .and_then(|b| parse_session_payload_bytes(b).ok())
-                    .map(|p| p.refresh_token_digest),
-            };
-            BackendReplicaInspection {
-                backend_name: "dual",
-                uses_keyring: true,
-                uses_file: true,
-                keyring: Some(self.keyring_state()),
-                keyring_all_collections_uniform: true,
-                keyring_collections: vec![col],
-                file: FileSessionBackend.inspect_slot(paths),
-            }
-        }
-        fn snapshot_before_write(
-            &self,
-            paths: &HeadlessPaths,
-        ) -> agy_switch_cli::error::CliResult<Option<Vec<u8>>> {
-            FileSessionBackend.snapshot_before_write(paths)
-        }
-        fn snapshot_replicas_before_write(
-            &self,
-            paths: &HeadlessPaths,
-        ) -> agy_switch_cli::error::CliResult<BackendPreWriteSnapshot> {
-            let file_bytes = FileSessionBackend.snapshot_before_write(paths)?;
-            let kr_bytes = self.keyring.lock().unwrap().clone();
-            Ok(BackendPreWriteSnapshot {
-                backend_name: "dual",
-                uses_keyring: true,
-                uses_file: true,
-                keyring_bytes: Some(kr_bytes.clone()),
-                keyring_uniform: true,
-                keyring_collections: vec![(
-                    "/org/freedesktop/secrets/collection/login".into(),
-                    kr_bytes,
-                )],
-                file_bytes,
-            })
-        }
-        fn write_slot(
-            &self,
-            paths: &HeadlessPaths,
-            payload: &str,
-        ) -> agy_switch_cli::error::CliResult<()> {
-            FileSessionBackend.write_slot(paths, payload)?;
-            *self.keyring.lock().unwrap() = Some(payload.as_bytes().to_vec());
-            Ok(())
-        }
-        fn write_slot_cas(
-            &self,
-            paths: &HeadlessPaths,
-            payload: &str,
-            expected: &ReplicaCasExpectation,
-        ) -> agy_switch_cli::error::CliResult<()> {
-            if let Some(ref exp_file) = expected.file_expected {
-                let cur_file = FileSessionBackend.snapshot_before_write(paths)?;
-                if !exp_file.matches_bytes(cur_file.as_deref()) {
-                    return Err(agy_switch_cli::error::CliError::partial_commit(
-                        "recovery_incomplete",
-                        "file CAS mismatch",
-                    ));
-                }
-            }
-            self.write_slot(paths, payload)
-        }
-        fn remove_slot(&self, paths: &HeadlessPaths) -> agy_switch_cli::error::CliResult<()> {
-            FileSessionBackend.remove_slot(paths)?;
-            *self.keyring.lock().unwrap() = None;
-            Ok(())
-        }
-        fn read_raw_keyring_secret(&self) -> agy_switch_cli::error::CliResult<Option<Vec<u8>>> {
-            Ok(self.keyring.lock().unwrap().clone())
-        }
-    }
-
-    // 1a. Standalone `refresh_active_slot_quota_with_runner` under `dual` saves equal-AT &
-    //     equal-expiry file-only rotated RT (exact baseline equality boundary!)
-    let payload_b_init = serialize_session_payload_for_account(&acc_b).unwrap();
-    FileSessionBackend
-        .write_slot(&paths, &payload_b_init)
-        .unwrap();
-    let dual_direct_eq = SyntheticDualBackend::new(&payload_b_init);
-    let file_direct_eq_path = paths.active_slot_file.clone();
-    let eq_at = acc_b.token.access_token.clone();
-    let eq_exp_iso = jiff::Timestamp::from_second(acc_b.token.expiry_timestamp)
-        .unwrap()
-        .to_string();
-    let runner_direct_eq = SlotQuotaRunner::from_handler(move |_, _, _| {
-        fs::write(
-            &file_direct_eq_path,
-            serde_json::to_vec(&serde_json::json!({
-                "token": {
-                    "access_token": eq_at,
-                    "token_type": "Bearer",
-                    "refresh_token": "1//RT_F01_B_DIRECT_EQ_REFRESH",
-                    "expiry": eq_exp_iso
-                },
-                "id_token_email": "bob@example.com"
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        Ok(make_usage_outcome(0.88, 0.90, "2099-01-01T00:00:00Z"))
-    });
-    let direct_eq_out = refresh_active_slot_quota_with_runner(
-        &repo,
-        &dual_direct_eq,
-        &runner_direct_eq,
-        false,
-        Some("acc-b"),
-        now + 204,
-    )
-    .await
-    .unwrap();
-    assert!(direct_eq_out.token_synced_back);
-    assert_eq!(
-        repo.read_account_unchecked("acc-b")
-            .unwrap()
-            .token
-            .refresh_token,
-        "1//RT_F01_B_DIRECT_EQ_REFRESH"
-    );
-
-    // 1b. Standalone `refresh_active_slot_quota_with_runner` under `dual` with OMITTED `expiry`
-    //     on file-only rotated RT preserves rotated RT and falls back conservatively to `(1, 0)`!
-    let b_after_eq = repo.read_account_unchecked("acc-b").unwrap();
-    let payload_b_after_eq = serialize_session_payload_for_account(&b_after_eq).unwrap();
-    FileSessionBackend
-        .write_slot(&paths, &payload_b_after_eq)
-        .unwrap();
-    let dual_direct_omit = SyntheticDualBackend::new(&payload_b_after_eq);
-    let file_direct_omit_path = paths.active_slot_file.clone();
-    let runner_direct_omit = SlotQuotaRunner::from_handler(move |_, _, _| {
-        fs::write(
-            &file_direct_omit_path,
-            serde_json::to_vec(&serde_json::json!({
-                "token": {
-                    "access_token": "ya29.B_OMIT_EXP_AT",
-                    "token_type": "Bearer",
-                    "refresh_token": "1//RT_F01_B_DIRECT_REFRESH"
-                },
-                "id_token_email": "bob@example.com"
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        Ok(make_usage_outcome(0.86, 0.89, "2099-01-01T00:00:00Z"))
-    });
-    let direct_omit_out = refresh_active_slot_quota_with_runner(
-        &repo,
-        &dual_direct_omit,
-        &runner_direct_omit,
-        false,
-        Some("acc-b"),
-        now + 205,
-    )
-    .await
-    .unwrap();
-    assert!(direct_omit_out.token_synced_back);
-    let b_after_omit = repo.read_account_unchecked("acc-b").unwrap();
-    assert_eq!(
-        b_after_omit.token.refresh_token,
-        "1//RT_F01_B_DIRECT_REFRESH"
-    );
-    assert_eq!(
-        b_after_omit.token.expiry_timestamp, 1,
-        "F-01 + R2-02: rotated RT with omitted expiry must fall back conservatively to 1"
-    );
-    assert_eq!(b_after_omit.token.expires_in, 0);
-
-    // 2. Manual `execute_switch` under `dual` saves equal-expiry file-only RT rotation before switching
-    let b_for_man = repo.read_account_unchecked("acc-b").unwrap();
-    let payload_b_man = serialize_session_payload_for_account(&b_for_man).unwrap();
-    let dual_man_f01 = SyntheticDualBackend::new(&payload_b_man);
-    fs::write(
-        &paths.active_slot_file,
-        serde_json::to_vec(&serde_json::json!({
-            "token": {
-                "access_token": b_for_man.token.access_token,
-                "token_type": "Bearer",
-                "refresh_token": "1//RT_F01_B_MANUAL_FILE_ROT",
-                "expiry": jiff::Timestamp::from_second(b_for_man.token.expiry_timestamp)
-                    .unwrap()
-                    .to_string()
-            },
-            "id_token_email": "bob@example.com"
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    execute_switch(
-        &repo,
-        &dual_man_f01,
-        &reg,
-        "acc-c",
-        &SwitchOptions {
-            dry_run: false,
-            allow_running: true,
-        },
-        now + 210,
-    )
-    .unwrap();
-    assert_eq!(
-        repo.read_account_unchecked("acc-b")
-            .unwrap()
-            .token
-            .refresh_token,
-        "1//RT_F01_B_MANUAL_FILE_ROT"
-    );
-
-    // 3. Mirror: keyring-only rotated RT with missing expiry beats file holding stored RT + 2099 expiry
-    repo.with_write_lock(|tx| tx.commit_selected_account("acc-b", now + 215))
-        .unwrap();
-    let dual_mirror = SyntheticDualBackend::new(
-        &serde_json::to_string(&serde_json::json!({
-            "token": {
-                "access_token": "ya29.B_KR_MIRROR_NO_EXP",
-                "token_type": "Bearer",
-                "refresh_token": "1//RT_F01_B_KR_MIRROR"
-            },
-            "id_token_email": "bob@example.com"
-        }))
-        .unwrap(),
-    );
-    fs::write(
-        &paths.active_slot_file,
-        serde_json::to_vec(&serde_json::json!({
-            "token": {
-                "access_token": "ya29.B_STALE_LATER_EXP",
-                "token_type": "Bearer",
-                "refresh_token": "1//RT_F01_B_MANUAL_FILE_ROT",
-                "expiry": "2099-12-01T00:00:00Z"
-            },
-            "id_token_email": "bob@example.com"
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    execute_switch(
-        &repo,
-        &dual_mirror,
-        &reg,
-        "acc-c",
-        &SwitchOptions {
-            dry_run: false,
-            allow_running: true,
-        },
-        now + 220,
-    )
-    .unwrap();
-    assert_eq!(
-        repo.read_account_unchecked("acc-b")
-            .unwrap()
-            .token
-            .refresh_token,
-        "1//RT_F01_B_KR_MIRROR"
-    );
-
-    // 4. Superseded historical RT in disk file with 2099 expiry MUST NOT roll back B's current RT
-    repo.with_write_lock(|tx| tx.commit_selected_account("acc-b", now + 225))
-        .unwrap();
-    let b_cur2 = repo.read_account_unchecked("acc-b").unwrap();
-    let payload_b_cur2 = serialize_session_payload_for_account(&b_cur2).unwrap();
-    let dual_sup = SyntheticDualBackend::new(&payload_b_cur2);
-    fs::write(
-        &paths.active_slot_file,
-        serde_json::to_vec(&serde_json::json!({
-            "token": {
-                "access_token": "ya29.B_SUPERSEDED",
-                "token_type": "Bearer",
-                "refresh_token": "1//RT_R301_B",
-                "expiry": "2099-12-31T00:00:00Z"
-            },
-            "id_token_email": "bob@example.com"
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    execute_switch(
-        &repo,
-        &dual_sup,
-        &reg,
-        "acc-c",
-        &SwitchOptions {
-            dry_run: false,
-            allow_running: true,
-        },
-        now + 230,
-    )
-    .unwrap();
-    assert_eq!(
-        repo.read_account_unchecked("acc-b")
-            .unwrap()
-            .token
-            .refresh_token,
-        "1//RT_F01_B_KR_MIRROR"
-    );
-
-    // 5a. File-only external drift (effective keyring still holds saved `acc-c`, disk file drifted
-    //     to foreign stranger): manual `execute_switch` cleanly overrides both replicas AND records
-    //     `acc-c.last_switched_out_at` because the effective keyring slot genuinely held `acc-c`!
-    let c_cur = repo.read_account_unchecked("acc-c").unwrap();
-    let c_payload = serialize_session_payload_for_account(&c_cur).unwrap();
-    let ext_payload = serde_json::to_string(&serde_json::json!({
-        "token": {
-            "access_token": "ya29.EXTERNAL",
-            "token_type": "Bearer",
-            "refresh_token": "1//RT_EXTERNAL_STRANGER",
-            "expiry": "2099-01-01T00:00:00Z"
-        },
-        "id_token_email": "stranger@example.com"
-    }))
-    .unwrap();
-    let dual_file_ext = SyntheticDualBackend::new(&c_payload);
-    fs::write(&paths.active_slot_file, &ext_payload).unwrap();
-    let man_file_ext = execute_switch(
-        &repo,
-        &dual_file_ext,
-        &reg,
-        "acc-a",
-        &SwitchOptions {
-            dry_run: false,
-            allow_running: true,
-        },
-        now + 235,
-    )
-    .unwrap();
-    assert_eq!(man_file_ext.target_account_id, "acc-a");
-    assert!(fs::read_to_string(&paths.active_slot_file)
-        .unwrap()
-        .contains("1//RT_R301_A"));
-    assert_eq!(
-        repo.read_account_unchecked("acc-c")
-            .unwrap()
-            .last_switched_out_at,
-        Some(now + 235)
-    );
-
-    // 5b. Both replicas hold foreign external credential -> manual `execute_switch` cleanly overrides
-    //     AND does NOT fabricate `last_switched_out_at` on stale selected `acc-a`!
-    let a_prev_out = repo
-        .read_account_unchecked("acc-a")
-        .unwrap()
-        .last_switched_out_at;
-    let dual_ext = SyntheticDualBackend::new(&ext_payload);
-    fs::write(&paths.active_slot_file, &ext_payload).unwrap();
-    let man_res = execute_switch(
-        &repo,
-        &dual_ext,
-        &reg,
-        "acc-c",
-        &SwitchOptions {
-            dry_run: false,
-            allow_running: true,
-        },
-        now + 240,
-    )
-    .unwrap();
-    assert_eq!(man_res.target_account_id, "acc-c");
-    assert!(fs::read_to_string(&paths.active_slot_file)
-        .unwrap()
-        .contains("1//RT_R301_C"));
-    assert_eq!(
-        repo.read_account_unchecked("acc-a")
-            .unwrap()
-            .last_switched_out_at,
-        a_prev_out,
-        "External drift switch-away must NOT fabricate last_switched_out_at on stale selected account"
-    );
-    assert_eq!(
-        repo.read_account_unchecked("acc-c")
-            .unwrap()
-            .last_switched_in_at,
-        Some(now + 240)
-    );
 }

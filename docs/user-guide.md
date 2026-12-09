@@ -40,8 +40,8 @@
 
 | 预编译压缩包（按架构区分） | 适用硬件与系统环境 | 内置能力与体积说明 |
 | :--- | :--- | :--- |
-| **`agy-switch-cli-<版本>-x86_64-unknown-linux-musl.tar.gz`** | 常见 Intel / AMD 64 位云服务器、PC、WSL2 与 Docker 容器（`uname -m` 输出 `x86_64`） | **纯静态单文件 ELF**（约 `12.5 MiB`，压缩包约 `5.7 MiB`，无外部 `.so` 动态库依赖），内置核心 CLI、`stats` 本地统计（内嵌 SQLite）、`tui` 交互看板与 D-Bus 系统钥匙串自适应后端 |
-| **`agy-switch-cli-<版本>-aarch64-unknown-linux-musl.tar.gz`** | ARM64 云服务器、树莓派与 ARM 容器（`uname -m` 输出 `aarch64`） | **纯静态单文件 ELF**（约 `11.0 MiB`，压缩包约 `5.4 MiB`，无外部 `.so` 动态库依赖），内置与 `x86_64` 一致的功能特性 |
+| **`agy-switch-cli-<版本>-x86_64-unknown-linux-musl.tar.gz`** | 常见 Intel / AMD 64 位云服务器、PC、WSL2 与 Docker 容器（`uname -m` 输出 `x86_64`） | **纯静态单文件 ELF**（约 `10.5 MiB`，无外部 `.so` 动态库依赖），内置核心 CLI、`stats` 本地统计（内嵌 SQLite）、`tui` 交互看板与 D-Bus 系统钥匙串自适应后端 |
+| **`agy-switch-cli-<版本>-aarch64-unknown-linux-musl.tar.gz`** | ARM64 云服务器、树莓派与 ARM 容器（`uname -m` 输出 `aarch64`） | **纯静态单文件 ELF**（约 `9.3 MiB`，无外部 `.so` 动态库依赖），内置与 `x86_64` 一致的功能特性 |
 
 - **同一份二进制自动适配无头服务器与图形桌面**：
   - 在远程 SSH 服务器、Docker 容器、无桌面 WSL2 中运行时，默认的 `--backend auto` 会自动使用本地文件后端（`file`），零额外配置。
@@ -53,7 +53,7 @@
 
 ```bash
 # 第 1 步：在终端直接下载对应架构的压缩包与 SHA-256 校验文件（需要代理时可先 export https_proxy=... 或给 curl 加 -x）
-VER=v1.3.3
+VER=v1.4.0
 ARCH="$(uname -m)"   # x86_64 或 aarch64
 curl -fLO "https://github.com/MatrixC7/agy-switch-cli/releases/download/${VER}/agy-switch-cli-${VER}-${ARCH}-unknown-linux-musl.tar.gz"
 curl -fLO "https://github.com/MatrixC7/agy-switch-cli/releases/download/${VER}/agy-switch-cli-${VER}-${ARCH}-unknown-linux-musl.tar.gz.sha256"
@@ -209,7 +209,7 @@ agy-switch-cli status --json   # 输出结构化 JSON 巡检报告
 
 标准输出示例：
 ```text
-agy-switch-cli status (v1.3.3)
+agy-switch-cli status (v1.4.0)
   Backend:           dual
   Slot:              cli (/home/alice/.gemini/antigravity-cli/antigravity-oauth-token)
   Store status:      OK
@@ -227,17 +227,18 @@ agy-switch-cli status (v1.3.3)
   - `dual`：同时对桌面系统钥匙串（GNOME Keyring / KDE Wallet）与本地 `cli` 凭据文件执行事务性双写（带有活跃钥匙串的 Linux 图形桌面默认采用此模式）。
   - `keyring`：仅读写系统钥匙串，完全不创建或读写本地凭据文件（仅适用 `cli` 槽位）。
 - **`Slot`（当前生效凭据槽位与路径）**：显示经 `--slot` / `AGY_SWITCH_CLI_SLOT` / `config.json` 与口径 3A 解析后的目标槽位类型（`cli` 或 `app`）及实际磁盘文件路径（`--json` 中对应 `slot` 与 `slot_path` 字段）。
-- **`Store status`（本地账号库健康度）**：校验数据目录（默认 `~/.local/share/agy-switch-cli`）下的账号索引 `index.json`、各账号文件 `accounts/*.json`、可选配置文件 `config.json`、授权暂存记录及历史令牌谱系归档是否完整合法（从 `v1.2.x` 升级残留的旧 `policy.json` 与 `state/daemon_state.json` 会被静默忽略）：
+- **`Store status`（本地账号库健康度）**：校验数据目录（默认 `~/.local/share/agy-switch-cli`）下的账号索引 `index.json`、各账号文件 `accounts/*.json`、可选配置文件 `config.json` 与授权暂存记录是否完整合法（从旧版本升级残留的 `policy.json`、`state/daemon_state.json`、`state/auth_sequence.json`、`state/token_lineage/` 与 `state/pending_lineage/` 会被静默忽略）：
   - 全部校验通过时显示 `OK`。
   - 若存在文件损坏或权限异常，命令会直接输出具体报错原因并返回退出码 `1`。
-- **`Journal status`（切号崩溃恢复日志状态）**：反映内部预写事务日志 `state/switch_journal.json` 的当前状态：
-  - `Clean`：常规健康状态，表示没有任何中断残留的切号事务。
-  - `AbortedUncommitted`：上次切号在修改外部凭据槽位之前就已经提前退出，外部凭据完好无损；后续你正常执行任意写命令（如 `switch`、`accounts` 等）时会自动清理该记录。
-  - `CommittedIndexPending` 或 `RecoveryIncomplete`：上次切号或清槽留下未完成、尚未确认持久化或无法核实的事务（例如中途中断、双写仅更新一侧副本、父目录持久化同步失败，或事务日志元数据损坏/矛盾）。由于 `status` 严格只读不会擅自改写状态，此时会如实报告该状态并返回退出码 `7`；后续执行交互式写命令（如 `agy-switch-cli switch <ID|EMAIL>`、`accounts enable` 等）会先在持有锁与外部凭据防误覆盖（CAS）保护的前提下尝试对账，只有在能够安全核实事务状态并完成耐久性检查后才会清理日志。若重放后仍返回退出码 `7`，请保留日志并按诊断信息排除底层存储、权限或后端问题后再重试，不要手动删除 `state/switch_journal.json`。
+- **`Journal status`（切号崩溃恢复日志状态）**：反映当前槽位对应的按槽独立单阶段预写事务日志（`cli` 槽位为 `state/switch_journal.json`，`app` 槽位为 `state/switch_journal_app.json`）状态：
+  - `Clean`：常规健康状态，表示当前槽位没有任何中断残留的切号事务。
+  - `AbortedUncommitted`：上次切号在修改外部凭据槽位之前就已经提前退出，外部凭据仍与切换前摘要一致；后续正常执行任意写命令（如 `switch`、`accounts` 等）时会自动清理该日志。
+  - `CommittedIndexPending`：外部凭据副本已全部匹配目标摘要，但内部 `index.json`（或删号记录）尚未完成提交；`status` 保持只读并返回退出码 `7`，后续任意写命令会在持有锁的前提下自动补提交索引并清理日志。
+  - `RecoveryIncomplete`：日志损坏、版本/后端不匹配、双写副本不一致，或崩溃后外部写入了新凭据。由于 `status` 与写前对账均遵循故障关闭且不静默自动修复、不覆盖外部新登录凭据，此时会保留现场并返回退出码 `7`；请按诊断指引核查当前生效槽位与 `--backend` 参数，确认凭据无误后再按提示人工清理对应日志文件。
 - **`Slot initialized`（官方凭据槽位是否已初始化）**：
   - `true`：当前生效后端中已经存有 `agy` 登录凭据。
   - `false`：全新环境尚未登录或尚未向槽位写入过凭据（属于正常初始状态；若槽位文件存在但 JSON 内容损坏，`status` 会报错并返回退出码 `1`）。
-- **`Antigravity CLI`（本机官方 `agy` 可执行文件探测）**：在独立进程组（`process_group(0)`）与隔离的空临时目录环境中（清空并覆盖 `HOME`、`XDG_*`、`TMPDIR`、`DBUS_SESSION_BUS_ADDRESS` 与 `NO_PROXY=*`，限时 3 秒，超时或退出时向整个子进程组发送 `SIGKILL` 并回收直接子进程）调用本机 `agy --version` 获取路径与版本号（面向本机可信 `agy` 可执行文件的环境变量、临时目录与进程组隔离，不构成操作系统内核级容器命名空间沙盒）：
+- **`Antigravity CLI`（本机官方 `agy` 可执行文件探测）**：在隔离的空临时目录环境中（清空并覆盖 `HOME`、`XDG_*`、`TMPDIR`、`DBUS_SESSION_BUS_ADDRESS` 与 `NO_PROXY=*`，限时 3 秒，超时或退出时终止并回收子进程）调用本机 `agy --version` 获取路径与版本号（面向本机可信 `agy` 可执行文件的环境变量与临时目录隔离，不构成操作系统内核级容器命名空间沙盒）：
   - 已正常安装时输出实际路径与版本号，如 `/usr/bin/agy v1.5.17`。
   - 当前 `PATH`（及 `AGY_SWITCH_CLI_AGY_BIN`）中尚未安装官方 `agy` 时显示 `not found in PATH`（不视为报错，退出码仍为 `0`）。
   - 若找到了 `agy` 文件但无法执行、返回非零退出码或超过 3 秒卡死，则输出具体错误并返回退出码 `8`。
@@ -246,7 +247,6 @@ agy-switch-cli status (v1.3.3)
   - 在检测到桌面端 App 或 WSL2 后端时另起一行输出路径与版本号；在无头服务器、Docker 容器或未安装环境自动整行隐藏（`--json` 中通过 `antigravity_app_probe.found: false` 如实呈现），不会因可选组件缺失或不可读而导致 `status` 报错退出。
 - **按需出现的底部提示行**（平时环境无异常时不显示）：
   - `Config warning`：`config.json` 文件权限过宽（如 `0644`，建议改为 `chmod 600`）或包含被跳过的无效自定义客户端条目时的温和提示。
-  - `Security warning`：`state/pending_auth/*.json` 或 `state/auth_sequence.json` 含有组或其他用户权限位时的安全收紧提示。
   - `D-Bus note`：在 `cli` 槽位使用纯 `file` 后端且检测到已校验的本机 D-Bus 会话套接字时，先以只读方式查询 `ListNames`，未检测到已运行服务时再查询 `ListActivatableNames`——当 `org.freedesktop.secrets` 已运行、可按需激活，或总线查询本身不确定时输出提示；仅当两者均明确确认不存在 `org.freedesktop.secrets`（如默认空壳 Ubuntu WSL2 `active=0, activatable=0`）或当前位于 `app` 槽位时自动静默不误报。
   - `Keyring note`：当启用钥匙串后端但检测到 `org.freedesktop.secrets` 处于锁定态（`keyring_locked`）或不可访问时，直接给出解锁或切换 `"backend": "file"` + `run -- agy` 的排障指引。
 
@@ -481,7 +481,7 @@ agy-switch-cli switch bob@example.com --allow-running   # 在 /proc 不可读（
 ```
 
 - **切出前自动本地回采同步（Pre-Switch Sync-Back）与切换时间记账**：
-  - 每次切出当前账号 A 之前，程序在 `L1` 槽位锁内会先纯本地检查当前官方槽位/钥匙串中的凭据：若可确认为账号 A（按 `refresh_token` 指纹或当前 `selected_account_id` 配合本地 `id_token` / `id_token_email` 邮箱一致）且官方 `agy` 在运行期间刷新了更新鲜的 `access_token` 或轮换了新的 `refresh_token`，程序会先在 `L3` 写锁内将最新令牌安全合并回 `accounts/<A>.json`（保留 `66,048` 级已淘汰谱系防回退），再原子写入目标账号 B。
+  - 每次切出当前账号 A 之前，程序在 `L1` 槽位锁内会先纯本地检查当前有效槽位中的凭据（`dual` 模式下优先取一致的钥匙串副本，钥匙串为空时回退本地文件）：若可确认为账号 A（按 `refresh_token` 指纹或当前 `selected_account_id` 配合本地 `id_token` / `id_token_email` 邮箱一致）且官方 `agy` 在运行期间刷新了更新鲜的 `access_token` 或轮换了新的 `refresh_token`，程序会先在 `L3` 写锁内将最新令牌安全合并回 `accounts/<A>.json`（保留内联最近 `512` 条已淘汰令牌摘要 FIFO 防回退），再原子写入目标账号 B。
   - 提交阶段在同一个 `L3` 写锁事务内同步更新切出账号的 `last_switched_out_at` 与切入账号的 `last_switched_in_at`（用于 `tui` 主表 `Last Used (dur)` 列展示；若切出前槽位被外部登录替换则不会伪造原账号的 `last_switched_out_at`）。
 - **当已有 `agy` 窗口或 Antigravity App 后端正在运行时执行 `switch`（或 `tui` 切号）会发生什么？**
   - 默认情况下，检测到正在运行的 `agy`（`cli` 槽位）或 Antigravity App `language_server`（`app` 槽位）时**不会报错拦截**，而是立即完成凭据切换，并输出清晰提示：在 `cli` 槽位下说明运行中的旧 `agy` 保持原会话、新启动的 `agy` 立即生效；在 `app` 槽位下提醒关闭 Antigravity App 并等待其后端进程退出后再重新打开生效。
@@ -585,8 +585,8 @@ agy-switch-cli tui
                      Claude/GPT  5h 100% (1h56m)  · Weekly 100% (3d18h)
     ```
     其中灰度池 `Argon` 仅在活跃账号存在该池数据时出现；满额未消耗桶的重置时间展示为 `(—)`；若发生外部漂移且当前槽位不匹配任何已存账号，顶部显示 `— (no active account)` 且不将任何行标为 `*`。
-  - 当常规高度终端宽度偏窄、完整展开行超出列宽时，按实际内容宽度依次自动收紧：中窄窗（如 64 列）保持 2 行并将左侧前缀收紧为 `Quota (2m)`、`Weekly` 简写为 `Wk`；更窄窗口（如 52/44 列）将 `Quota (<age>):` 置于独立标题行、下方保留完整池名或切换短池名 `Gem`/`3P`；极端窄窗则将 `5h` 与 `Wk` 拆行展示，确保两组倒计时始终可见且右括号对齐。
-  - 最小受支持终端尺寸为 **`80×24`**（达到该尺寸及以上时保持输出不越界且关键信息可见）。在较矮终端（`7–13` 行）下，`Quota` 头部当前会自动折叠为单行摘要（如 `Quota (2m ago) : Gem 97%/97% · 3P 100%/100%`）；在 `< 11` 行分屏下顶部状态折叠为紧凑单行；在 `< 7` 行高度下隐藏独立头部并退化为单行列表。低于 `80×24` 的终端排版不属受支持承诺范围，仅保证不崩溃、不泄密及退出时恢复终端状态。
+  - 最小受支持终端尺寸为 **`80×24`**（达到该尺寸及以上时保持完整双行状态头、按池分行 `Quota` 头部、带边框单行主表与双行底栏不越界且关键信息可见；当 80 列左右单行略宽时自动将 `Weekly` 简写为 `Wk` 或将 `Quota (<age>):` 置于独立标题行）。
+  - 当终端尺寸低于 **`80×24`** 时（`tui` 与 `stats ... --watch` 统一口径），界面折叠输出单行安全提示 **`Terminal too small (need >= 80x24; q to quit)`**（超窄时按显示列宽安全截断），并**禁用明文备份导出确认**（防止无法完整展示 `PLAINTEXT` 风险提示时误确认），按 `q` / `Ctrl+C` / `Ctrl+D` 可正常退出并恢复终端状态。
   - 在宽度小于 `152` 列的窗口中自动隐藏冗长的 36 位 `ID` 列；当账号数量超出窗口高度时保持顶栏、表头与底栏固定并跟随光标平滑滚动（标题栏显示 `[Showing X-Y of N]`），同时在表格首行/末行内嵌定高的 **`... (<K> more above)`** 与 **`... (<K> more below)`** 折叠提示行，滚动全程总行数恒定不跳动。
 - **继承全局 `--slot` 与 `--backend` 并在顶栏明确标识（无看板内切换热键）**：
   - `tui` 严格继承全局生效槽位与后端（`cli` 槽位显示 `Session [file]` / `Session [dual]` / `Session [keyring]`，`app` 槽位显示 `Session [app]`），不在看板内部设置易误触的切换热键，保证全局行为一致。
@@ -607,15 +607,11 @@ agy-switch-cli tui
   - **`r` 仅刷新当前活跃 `*` 账号**：只有在光标停留在当前活跃 `*` 账号行（或在 `i` 详情视图查看当前活跃账号）时按 `r`，才会委托本机官方 `agy -p "/usage"` 刷新该活跃槽位；在休眠账号上按 `r` 不会发起任何请求，只在底栏温和提示先按 `s` 切换至该账号再按 `r` 刷新。
 - **`i` 账号详情卡片与数据宽度自适应 / 双列模型展示**：
   - 按 `i` 将表格区切换为当前高亮账号的只读详情卡片，完整展示邮箱与备注、完整 UUID、状态与 `Last used`、禁用或验证原因、OAuth 客户端与访问令牌到期倒计时、上次刷新时间与来源环境、全部配额池的 `Weekly` / `5h` 进度条与本地重置时间（去掉冗余 `resets ` 前缀，满额未消耗桶显示 `—`），以及简写并对齐为 `Gemini` / `Claude/GPT` 的双列圆点 `Groups` 或旧版 `Models` 清单（窄窗自动优雅退化为单列 `· <模型名>`，不劈断模型名）。
-  - **`Quotas` 重置时间按实际内容与卡片内宽多档自适应**（确保时刻与右对齐倒计时不被裁掉）：
-    - 宽窗（内宽足够容纳完整行时）：保留 10 格进度条与完整 `YYYY-MM-DD HH:MM  (6d19h)`。
-    - 中窄窗（如 64 列终端对应内宽 60）：省略年份 `YYYY-`，展示 `MM-DD HH:MM` 与右对齐倒计时，并根据最宽倒计时标签（如 `(expired)`）按需收紧间距或将进度条在 `10..6` 格间微调，保持零省略。
-    - 窄窗（如 52 列终端对应内宽 48）：`5h` 展示 `HH:MM`、`Weekly` 展示 `MM-DD`，按实际最宽倒计时将进度条在 `6..4` 格间自适应缩减（例如常规 6 格、含 `(expired)` 5 格）。
-    - 极窄窗（如 44 列终端对应内宽 40 及以下）：切换短池名 `Gem`/`3P`、短窗口 `Wk`/`5h` 并缩减为 `4..3` 格进度条（更窄时进一步省略进度条或拆为两行），避免截断重置时间与倒计时。
+  - **`Quotas` 重置时间按卡片内宽（`>= 76` 列）自动微调**：宽窗保留 10 格进度条与完整 `YYYY-MM-DD HH:MM  (6d19h)`；在 `80` 列下若重置倒计时较长则自动省略年份 `YYYY-`（或收紧为 8 格进度条），确保时刻与右对齐倒计时完整可见。
   - **快照后继续使用提示**：若该账号在最后一次刷新配额之后又被切出使用（`last_switched_out_at > quota.last_updated + 60s`），详情卡片的 `Updated` 行末尾会诚实追加 **`(used after snapshot · out Xm ago)`**，提醒缓存配额可能已低于显示值。
   - 在详情视图中，使用 `←` / `→` 切换上/下一个账号的详情卡片，使用 `↑` / `↓`、`PgUp` / `PgDn` 或 `g` / `G` 在卡片内上下滚动，按 `i` 或 `Esc` 返回主表；详情页底栏仅在当前查看的是活跃 `*` 账号时显示 `r refresh`。
 - **自适应分组底栏、内联输入与二次确认保护**：
-  - 在常规窗口高度（`>= 14` 行）下，底部常驻展示两行冒号对齐的分组快捷键帮助（`Keys   : ...` 与 `Manage : r refresh (on *) · ...`）；在矮窗口（`< 14` 行）下自动收拢为高优先级单行帮助，窄屏下自动精简缩写而不越界。
+  - 底部常驻展示两行冒号对齐的分组快捷键帮助（`Keys   : ...` 与 `Manage : r refresh (on *) · ...`），在 `80` 列及以上窗口中按宽度在完整文案与精简文案之间切换而不越界。
   - 最底行状态栏按优先级显示：内联文本输入（`o`/`O` 导出路径或 `l` 备注编辑，支持 `Ctrl+U` 清空与 UTF-8 字素级 `Backspace`）、`y` 二次确认（导出明文凭据、批量/全部禁用、删号）、临时操作反馈（**3 秒** info / **5 秒** error）以及存在勾选时的常驻 `Marked (...)` 摘要。
 
 #### `tui` 完整快捷键一览表
@@ -633,8 +629,8 @@ agy-switch-cli tui
 | `e` / **`E`** | `e` 启用已勾选账号（无勾选时启用当前高亮账号）；大写 **`E`** 无需确认，直接将池中所有处于 `disabled` 状态的账号全部恢复为启用 |
 | `d` / **`D`**（必要时配合 **`y`** 确认） | `d` 禁用已勾选账号（勾选 `>= 2` 个时弹出 `y` 确认；无勾选时直接禁用当前高亮账号）；大写 **`D`** 弹出防误触确认提示，按 `y` 禁用全部未禁用账号，按 `Ctrl+C` 退出，按其他键取消 |
 | **`l`** | 在底栏内联编辑当前高亮账号的自定义备注（`custom_label`，支持中文输入与 `Ctrl+U` 清空；留空回车清除备注，`Esc` 取消） |
-| **`o`** / **`O`**（配合路径确认与 **`y`** 明文确认） | `o` 导出已勾选账号（无勾选时导出当前高亮单账号）；大写 **`O`** 导出库内全部账号。默认预填当前目录下带时间戳的防重名 JSON 路径（可按 `Ctrl+U` 清空并自定义，支持 `~/` 展开；误贴可识别凭据值时实时遮蔽为 `[REDACTED]` 并在进入确认前脱敏拒绝），回车后强制在底栏前置展示明文令牌风险与 `[y/N]` 确认提示（终端过窄无法完整展示风险提示时拒绝确认），按 `y` 以 `0600` 权限原子不覆盖写出标准 v2 备份包（默认通过内核原子不替换提交拒绝覆盖已存在文件，并拒绝软链/FIFO） |
-| **`x`** 或 `Delete`（配合 **`y`** 确认） | 删除已勾选账号（无勾选时删除当前高亮账号）：按下后底栏弹出内联确认提示，按 `y` 确认执行删除（若包含当前生效 `*` 账号，确认后会按事务安全清空生效凭据槽位并同步清理账号索引与令牌血统归档；被删 ID 自动从勾选集移出）；按 `Ctrl+C` 立即退出，按其他键取消 |
+| **`o`** / **`O`**（配合路径确认与 **`y`** 明文确认） | `o` 导出已勾选账号（无勾选时导出当前高亮单账号）；大写 **`O`** 导出库内全部账号。默认预填当前目录下带时间戳的防重名 JSON 路径（可按 `Ctrl+U` 清空并自定义，支持 `~/` 展开；误贴可识别凭据值时实时遮蔽为 `[REDACTED]` 并在进入确认前脱敏拒绝），回车后强制在底栏前置展示明文令牌风险与 `[y/N]` 确认提示（终端低于 `80×24` 时禁用确认），按 `y` 以 `0600` 权限原子不覆盖写出标准 v2 备份包（拒绝覆盖已存在文件与叶子符号链接） |
+| **`x`** 或 `Delete`（配合 **`y`** 确认） | 删除已勾选账号（无勾选时删除当前高亮账号）：按下后底栏弹出内联确认提示，按 `y` 确认执行删除（若包含当前生效 `*` 账号，确认后会按事务清空生效凭据槽位并同步清理账号记录与内联令牌摘要；被删 ID 自动从勾选集移出）；按 `Ctrl+C` 立即退出，按其他键取消 |
 | `q` 或 `Esc` 或 `Ctrl+C` / `Ctrl+D` | `q` 与 `Ctrl+C` / `Ctrl+D` 退出看板并恢复原终端界面；`Esc` 按当前上下文优先退出内联输入/二次确认、`i` 详情视图或清空已勾选账号，均未激活时退出看板 |
 
 ---
@@ -647,9 +643,11 @@ agy-switch-cli tui
 
 #### 核心设计边界
 - **纯离线、源目录零写入与有界流式扫描**：
-  - 通过绑定已核验目录句柄的只读 SQLite VFS（`"agy_pinned_ro"`，叠加 `SQLITE_OPEN_READ_ONLY`、`PRAGMA query_only = true` 与内存临时表 `PRAGMA temp_store = MEMORY`）读取本地数据库，不对官方会话目录创建或修改 `-wal` / `-shm` / `-journal` 伴生文件，也不发起联网请求。在支持 Linux OFD 锁的标准环境下对活库使用只读共享内存映射；遇到非标准文件系统或并发写入高负载交错时，允许读到稍旧快照、短暂退避重试或计入 `unreadable_databases` 降级。
+  - 通过混合只读策略读取本地数据库（叠加 `SQLITE_OPEN_READ_ONLY`、`PRAGMA query_only = true` 与内存临时表 `PRAGMA temp_store = MEMORY`），不对官方会话目录创建或修改 `-wal` / `-shm` / `-journal` 伴生文件，也不发起联网请求：
+    - 无 `-wal` / `-journal` / `-shm` 伴生文件的已关闭数据库直接以零拷贝只读不可变 URI（`file://...?mode=ro&immutable=1`）打开。
+    - 存在伴生文件的活跃数据库将主库与 `-wal` / `-journal`（绝不复制源 `-shm`）以 `0600` 权限复制到私有 `0700` 临时目录中读取，并在复制前后核对源文件的 `(dev, ino, size, mtime)` 指纹；若复制期间源库发生变化则短暂退避重试（最多 4 次），仍变化则计入 `unreadable_databases` 降级，退出时自动清理临时目录。
   - 在标准带索引的官方会话库与归档库上，扫描期采用 `steps` / `gen_metadata` 锁步流式游标、索引归档点查（同时打开的数据库句柄恒定 `<= 2`，即 `O(1)` 描述符占用）与容量上限 `500` 的有界最小堆（`O(500)` 候选内存），避免将全量历史调用全部缓存在内存中；对于缺少索引的异常表结构，不将大 BLOB 投入 SQLite 内存排序器，并施加显式行数预算（默认 `50,000` 行，超限时明确降级计入 `unreadable_databases`）。
-  - 在 VFS 实际打开主库与伴生文件时全程强制执行普通文件校验与非阻塞读取，安全跳过符号链接、命名管道以及超过 `64 MiB` 的异常超大记录，并将损坏、无读取权限、超预算无索引表或目录读取异常准确计入 `unreadable_databases`。
+  - 打开主库与伴生文件时安全跳过符号链接与非普通文件，过滤超过 `64 MiB` 的异常超大记录，并将损坏、无读取权限、超预算无索引表或目录读取异常准确计入 `unreadable_databases`。
 - **不做联网 API 费用折算**：
   - Antigravity 订阅按周额度与 5 小时窗口计费，不同订阅套餐并无统一按量单价，因此工具直接展示真实的输入、缓存与输出 Token 数量，不做虚构的美元费用估算。
 - **不主动重启桌面端窗口**：
@@ -763,9 +761,9 @@ Requests (newest first, showing 5)
   11-19 01:58:23  Gemini 4 Carbon (High)         587.1K  584.1K  99.5%   3.4K  15.0s  59.0s   78  ok
 ```
 
-- **十列字段含义与极窄终端降级说明**：
-  - `Time`：请求发起的本机本地时间。宽屏（`>= 95` 列或非 TTY 管道）显示 `MM-DD HH:MM:SS`（跨年份时自动扩展为 `YYYY-MM-DD HH:MM:SS`）；常规窄屏（`< 95` 列且达到十列最小可读宽度时）保留全部 10 列，将时间收紧为 `MM-DD HH:MM` 并动态压缩 `Model` 列宽；若终端宽度低于十列最小可读宽度（例如 `50` 列极窄分屏），自动切换为紧凑多行块格式展示单条请求，确保 `TPS`、`St` 等末尾字段不会被截断丢失。
-  - `Model`：实时会话优先采用包含思考强度后缀的展示标签（protobuf field `21`，如 `Gemini 4 Carbon (High)`，与归档库 `token_usage_archive.db` 中的展示口径一致），在部分调用缺失 field `21` 时回退至原始模型 ID（protobuf field `19`，如 `gemini-pro-orchestrator-neon`）；所有名称均经过已知公共模型家族与受限命名语法过滤校验（自动兼容已知家族的新版本模型标签，拒绝本地非公开自由文本、路径、无扩展名文件名、邮箱、URL、IP 或异常字段，不通过者统一回退为 `"Unknown"`）。
+- **十列字段含义与终端宽度说明**：
+  - `Time`：请求发起的本机本地时间。宽屏（`>= 95` 列或非 TTY 管道）显示 `MM-DD HH:MM:SS`（跨年份时自动扩展为 `YYYY-MM-DD HH:MM:SS`）；`80..94` 列收紧为 `MM-DD HH:MM` 并动态压缩 `Model` 列宽（`--watch` 实时看板在终端低于 `80×24` 时统一显示单行过小提示）。
+  - `Model`：实时会话优先采用包含思考强度后缀的展示标签（protobuf field `21`，如 `Gemini 4 Carbon (High)`，与归档库 `token_usage_archive.db` 中的展示口径一致），在部分调用缺失 field `21` 时回退至原始模型 ID（protobuf field `19`，如 `gemini-pro-orchestrator-neon`）；所有名称均采用**反秘密、路径、邮箱、URL、控制字符与非 ASCII 特征过滤**（不再使用硬编码模型名词典白名单，避免误杀上游新模型；命中敏感/异常特征或超长者统一回退为 `"Unknown"`）。
   - `In` / `Cache` / `Out`：当次请求的**总输入 Token**（未缓存新增输入与缓存命中输入之和，与 `stats summary` 的 `Input` 口径一致）、其中命中上下文缓存的输入 Token 与总输出 Token（自适应紧凑单位；若存在有效归档记录则优先采用归档中的用量值）。
   - `Hit%`：当次请求的缓存命中率百分比（`= Cache / In`，固定保留一位小数，如 `99.5%`、`91.9%`、`0.0%`）；只要存在未缓存输入（即 `Cache < In` 且 `Cache > 0`），上限封顶为 **`99.9%`**（防止 `99.96%` 四舍五入误显示为 `100.0%`），仅当全部输入均命中缓存（`In == Cache` 且 `Cache > 0`）时才显示 `100.0%`（总输入 `In == 0` 时显示 `—`）。
   - `TTFT` / `Dur`：首字到达耗时与请求总耗时（`Dur = ttft + streaming_duration`，流式时长缺省时取 `ttft`）。
@@ -776,7 +774,7 @@ Requests (newest first, showing 5)
   - **共享顶层字段**：`source`（`"all"` / `"cli"` / `"app"`）、`range`（当使用 `--recent` 时为 `{"kind": "recent", "recent": N, "from": ..., "to": ...}`）、`databases_scanned`、`generations_scanned`、`skipped_large_records`、`unreadable_databases`、`last_activity`、`range_last_activity` 与 `generated_at`。
   - **`stats summary --json` 专属字段**：输出 `summary`、`performance` 与 `models` 数组（每项含 `model`、`request_count`、`total_input_tokens`、`uncached_input_tokens`、`cached_input_tokens`、`cache_hit_ratio`、`cache_hit_percent`、`output_tokens`、`total_tokens`）。
   - **`stats list --json` 专属字段**：输出 `total_matching`、`shown_count`、`truncated` 与 `items` 数组（每项含 `timestamp`、`local_time`、`model`、`uncached_input_tokens`、`cached_input_tokens`、`total_input_tokens`、`cache_hit_ratio`、`cache_hit_percent`、`output_tokens`、`total_tokens`、`ttft_seconds`、`duration_seconds`、`output_tps`、`status`）。
-  - **隐私与模型名过滤约束**：结构中不导出 `source_key`、本机路径或账号邮箱。模型名经已知公共模型家族与受限语法过滤，仅保留符合公共模型命名规范的标签，其余统一回退为 `"Unknown"`。
+  - **隐私与模型名过滤约束**：结构中不导出 `source_key`、本机路径或账号邮箱。模型名经反秘密、路径、邮箱、URL、控制字符与非 ASCII 特征过滤，自动兼容上游新模型，异常或疑似敏感文本统一回退为 `"Unknown"`。
 
 ---
 

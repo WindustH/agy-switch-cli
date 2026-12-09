@@ -1,6 +1,6 @@
 [package]
 name = "agy-switch-cli"
-version = "1.3.3"
+version = "1.4.0"
 edition = "2021"
 rust-version = "1.89"
 license = "CC-BY-NC-SA-4.0"
@@ -9,14 +9,14 @@ description = "Headless multi-account manager and credential switcher for Antigr
 [features]
 default = ["tui", "stats", "secret-service-backend"]
 tui = ["dep:crossterm", "dep:comfy-table", "dep:unicode-width", "dep:unicode-segmentation"]
-stats = ["dep:rusqlite", "dep:unicode-width", "dep:unicode-segmentation"]
+stats = ["dep:rusqlite", "dep:crossterm", "dep:unicode-width", "dep:unicode-segmentation"]
 # Pure-Rust D-Bus Secret Service stack (enabled by default in the unified edition; removable via `--no-default-features`)
 # Note: rquest 5.1.0 / 5.2.0 are yanked on crates.io as verified in Phase 0;
 # reqwest + rustls-tls-native-roots is the sole non-yanked TLS HTTP backend.
 secret-service-backend = ["dep:secret-service", "dep:zbus"]
 
 [dependencies]
-clap = { version = "4.5", features = ["derive", "env"] }
+clap = { version = "4.5", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "signal", "net", "io-util", "process"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "socks"] }
 secret-service = { version = "5.2", optional = true, features = ["rt-tokio-crypto-rust"] }
@@ -30,7 +30,6 @@ uuid = { version = "1.10", features = ["v4", "serde"] }
 sha2 = "0.10"
 base64 = "0.22"
 rand = "0.8"
-regex = "1.11"
 thiserror = "2.0"
 dirs = "5.0"
 libc = "0.2"

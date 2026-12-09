@@ -1,23 +1,19 @@
 use crate::domain::account::{RuntimeState, STORE_SCHEMA_VERSION};
 use crate::error::{CliError, CliResult};
-use crate::paths::{normalize_components, HeadlessPaths, SlotKind};
-use crate::store::fs_atomic::{
-    ensure_no_symlink_components_under, ensure_private_dir, read_regular_file_opt_bounded,
-    write_atomic_durable,
-};
+use crate::paths::{HeadlessPaths, SlotKind};
+use crate::store::fs_atomic::{ensure_private_dir, read_regular_file_opt_bounded};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
-use std::io::Read;
-use std::os::unix::fs::MetadataExt;
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 const MAX_LEASE_BYTES: usize = 64 * 1024;
 const MAX_CMDLINE_BYTES: usize = 256 * 1024;
 
-/// Two-factor managed process lease (`<data_dir>/state/leases/<pid>.json`) per Blueprint §7.1.
-/// Binds both `pid` and `/proc/<pid>/stat` field 22 `starttime` (`proc_starttime_ticks`)
-/// so OS PID recycling after `SIGKILL` / power loss can NEVER masquerade as an active lease!
+/// Two-factor managed process lease (`<data_dir>/state/leases/<pid>.json`).
+/// Binds `pid` and `/proc/<pid>/stat` field 22 `starttime` so OS PID recycling does not match.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessLease {
     pub schema_version: u32,
@@ -38,62 +34,32 @@ pub struct ProcIdentity {
     pub uid: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ParsedProcStat {
-    Alive {
-        pid: u32,
-        comm: String,
-        starttime_ticks: u64,
-    },
-    TerminatedZombieOrDead,
-    Malformed,
+/// Read the current process effective UID via `/proc/self` metadata (zero `unsafe`).
+pub(crate) fn current_euid() -> Option<u32> {
+    fs::metadata("/proc/self").ok().map(|m| m.uid())
 }
 
-fn parse_proc_stat_detailed(stat_content: &str) -> ParsedProcStat {
+fn parse_proc_stat(stat_content: &str) -> Option<(u32, String, u64)> {
     let trimmed = stat_content.trim();
-    let Some(open_paren) = trimmed.find('(') else {
-        return ParsedProcStat::Malformed;
-    };
-    let Ok(pid) = trimmed[..open_paren].trim().parse::<u32>() else {
-        return ParsedProcStat::Malformed;
-    };
-    let Some(close_paren) = trimmed.rfind(')') else {
-        return ParsedProcStat::Malformed;
-    };
-    if close_paren <= open_paren {
-        return ParsedProcStat::Malformed;
+    let open = trimmed.find('(')?;
+    let close = trimmed.rfind(')')?;
+    if close <= open {
+        return None;
     }
-    let comm = trimmed[open_paren + 1..close_paren].trim().to_string();
-    let after_comm = &trimmed[close_paren + 1..];
-    let fields: Vec<&str> = after_comm.split_whitespace().collect();
-    let Some(state_char) = fields.first().and_then(|s| s.chars().next()) else {
-        return ParsedProcStat::Malformed;
-    };
-    if matches!(state_char, 'Z' | 'X' | 'x') {
-        return ParsedProcStat::TerminatedZombieOrDead;
+    let pid = trimmed[..open].trim().parse::<u32>().ok()?;
+    let comm = trimmed[open + 1..close].trim().to_string();
+    let mut fields = trimmed[close + 1..].split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    if matches!(state, 'Z' | 'X' | 'x') {
+        return None;
     }
-    let Some(starttime_ticks) = fields.get(19).and_then(|s| s.parse::<u64>().ok()) else {
-        return ParsedProcStat::Malformed;
-    };
-    ParsedProcStat::Alive {
-        pid,
-        comm,
-        starttime_ticks,
-    }
+    let starttime_ticks = fields.nth(18)?.parse::<u64>().ok()?;
+    Some((pid, comm, starttime_ticks))
 }
 
-/// Parse `/proc/<pid>/stat` safely by slicing AFTER the last `')'` first, defending against
-/// executable names containing spaces, parentheses, or newlines!
-/// Zombie (`Z`) and dead (`X`/`x`) processes are treated as terminated (`None`).
+/// Parse `/proc/<pid>/stat` after the last `')'`, rejecting zombie (`Z`) and dead (`X`/`x`) entries.
 pub fn parse_proc_stat_starttime(stat_content: &str) -> Option<(u32, u64)> {
-    match parse_proc_stat_detailed(stat_content) {
-        ParsedProcStat::Alive {
-            pid,
-            starttime_ticks,
-            ..
-        } => Some((pid, starttime_ticks)),
-        ParsedProcStat::TerminatedZombieOrDead | ParsedProcStat::Malformed => None,
-    }
+    parse_proc_stat(stat_content).map(|(pid, _, st)| (pid, st))
 }
 
 pub fn proc_root() -> PathBuf {
@@ -103,81 +69,21 @@ pub fn proc_root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/proc"))
 }
 
-fn is_proc_vanished_io(err: &std::io::Error) -> bool {
-    err.kind() == std::io::ErrorKind::NotFound
-        || err.raw_os_error() == Some(libc::ESRCH)
-        || err.raw_os_error() == Some(libc::ENOENT)
-}
-
-#[derive(Debug)]
-enum StrictProcOutcome {
-    Alive(ProcIdentity),
-    VanishedOrZombie,
-    Unverified(String),
-}
-
-fn inspect_proc_pid_strict(proc_dir: &Path, pid: u32) -> StrictProcOutcome {
+/// Inspect a single `/proc/<pid>` directory, returning `None` if the process exited, is zombie,
+/// or cannot be read (per-PID errors are skipped rather than treated as `Unverified`).
+pub fn inspect_proc_pid(proc_dir: &Path, pid: u32) -> Option<ProcIdentity> {
     let entry_dir = proc_dir.join(pid.to_string());
-    let meta = match fs::metadata(&entry_dir) {
-        Ok(m) => m,
-        Err(e) if is_proc_vanished_io(&e) => return StrictProcOutcome::VanishedOrZombie,
-        Err(e) => {
-            return StrictProcOutcome::Unverified(format!(
-                "Cannot inspect process entry '{}': {e}",
-                entry_dir.display()
-            ))
-        }
-    };
-
-    let stat_text = match fs::read_to_string(entry_dir.join("stat")) {
-        Ok(s) => s,
-        Err(e) if is_proc_vanished_io(&e) => return StrictProcOutcome::VanishedOrZombie,
-        Err(e) => {
-            return StrictProcOutcome::Unverified(format!(
-                "Cannot read '{}' for process {pid}: {e}",
-                entry_dir.join("stat").display()
-            ))
-        }
-    };
-
-    let (parsed_pid, stat_comm, starttime_ticks) = match parse_proc_stat_detailed(&stat_text) {
-        ParsedProcStat::Alive {
-            pid: p,
-            comm,
-            starttime_ticks: st,
-        } => (p, comm, st),
-        ParsedProcStat::TerminatedZombieOrDead => return StrictProcOutcome::VanishedOrZombie,
-        ParsedProcStat::Malformed => {
-            return StrictProcOutcome::Unverified(format!(
-                "Malformed proc stat record for process {pid}."
-            ))
-        }
-    };
+    let uid = fs::metadata(&entry_dir).ok()?.uid();
+    let stat_text = fs::read_to_string(entry_dir.join("stat")).ok()?;
+    let (parsed_pid, stat_comm, starttime_ticks) = parse_proc_stat(&stat_text)?;
     if parsed_pid != pid {
-        return StrictProcOutcome::Unverified(format!(
-            "Process {pid} stat PID mismatch ({parsed_pid})."
-        ));
+        return None;
     }
-
-    let exe_path = match fs::read_link(entry_dir.join("exe")) {
-        Ok(p) => Some(p),
-        Err(e) if is_proc_vanished_io(&e) => None,
-        Err(_) => None,
-    };
-
-    let comm_file = match fs::read_to_string(entry_dir.join("comm")) {
-        Ok(s) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
-        Err(e) if is_proc_vanished_io(&e) => None,
-        Err(e) => {
-            if exe_path.is_none() && stat_comm.is_empty() {
-                return StrictProcOutcome::Unverified(format!(
-                    "Cannot determine executable name for process {pid}: {e}"
-                ));
-            }
-            None
-        }
-    };
-
+    let exe_path = fs::read_link(entry_dir.join("exe")).ok();
+    let comm_file = fs::read_to_string(entry_dir.join("comm"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let exe_basename = exe_path
         .as_ref()
         .and_then(|p| p.file_name())
@@ -186,20 +92,13 @@ fn inspect_proc_pid_strict(proc_dir: &Path, pid: u32) -> StrictProcOutcome {
         .or(comm_file)
         .or_else(|| (!stat_comm.is_empty()).then_some(stat_comm));
 
-    StrictProcOutcome::Alive(ProcIdentity {
+    Some(ProcIdentity {
         pid,
         starttime_ticks,
         exe_basename,
         exe_path,
-        uid: meta.uid(),
+        uid,
     })
-}
-
-pub fn inspect_proc_pid(proc_dir: &Path, pid: u32) -> Option<ProcIdentity> {
-    match inspect_proc_pid_strict(proc_dir, pid) {
-        StrictProcOutcome::Alive(info) => Some(info),
-        StrictProcOutcome::VanishedOrZombie | StrictProcOutcome::Unverified(_) => None,
-    }
 }
 
 pub fn write_process_lease(
@@ -208,8 +107,7 @@ pub fn write_process_lease(
     account_id: &str,
     now_unix: i64,
 ) -> CliResult<ProcessLease> {
-    let proc_dir = proc_root();
-    let proc_info = inspect_proc_pid(&proc_dir, pid).ok_or_else(|| {
+    let proc_info = inspect_proc_pid(&proc_root(), pid).ok_or_else(|| {
         CliError::io(
             "lease_proc_missing",
             format!("Child process {pid} disappeared before lease registration."),
@@ -223,26 +121,27 @@ pub fn write_process_lease(
         account_id: account_id.to_string(),
         started_at: now_unix,
     };
-    ensure_no_symlink_components_under(&paths.data_dir, &paths.leases_dir())?;
     ensure_private_dir(&paths.leases_dir())?;
     let lease_path = paths.leases_dir().join(format!("{pid}.json"));
-    ensure_no_symlink_components_under(&paths.data_dir, &lease_path)?;
-    let bytes = serde_json::to_vec_pretty(&lease)
+    let bytes = serde_json::to_vec(&lease)
         .map_err(|_| CliError::data("Failed to serialize process lease."))?;
-    write_atomic_durable(&lease_path, &bytes)?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&lease_path)
+        .map_err(|e| CliError::io("lease_write_failed", format!("Failed writing lease: {e}")))?;
+    file.write_all(&bytes)
+        .map_err(|e| CliError::io("lease_write_failed", format!("Failed writing lease: {e}")))?;
     Ok(lease)
 }
 
 pub fn remove_process_lease(paths: &HeadlessPaths, pid: u32) {
-    let lease_path = paths.leases_dir().join(format!("{pid}.json"));
-    if ensure_no_symlink_components_under(&paths.data_dir, &lease_path).is_ok() {
-        let _ = fs::remove_file(lease_path);
-    }
+    let _ = fs::remove_file(paths.leases_dir().join(format!("{pid}.json")));
 }
 
-/// Sweep stale dead leases ONLY when caller holds `StoreWriteLock`.
-/// Read-only commands (`status`) NEVER call this function; only removes leases confirmed dead/recycled
-/// (never deletes leases when `/proc` is unreadable!).
+/// Sweep stale or corrupt leases when caller holds `StoreWriteLock`. Never called by read-only commands.
 pub fn cleanup_stale_leases_under_write_lock(paths: &HeadlessPaths) {
     let proc_dir = proc_root();
     if fs::read_dir(&proc_dir).is_err() {
@@ -261,17 +160,12 @@ pub fn cleanup_stale_leases_under_write_lock(paths: &HeadlessPaths) {
         else {
             continue;
         };
-        let Ok(lease) = serde_json::from_slice::<ProcessLease>(&bytes) else {
+        let keep = serde_json::from_slice::<ProcessLease>(&bytes)
+            .ok()
+            .filter(|l| l.schema_version == STORE_SCHEMA_VERSION)
+            .is_some_and(|l| is_lease_alive(&proc_dir, &l));
+        if !keep {
             let _ = fs::remove_file(path);
-            continue;
-        };
-        match inspect_proc_pid_strict(&proc_dir, lease.pid) {
-            StrictProcOutcome::Alive(live)
-                if live.starttime_ticks == lease.proc_starttime_ticks => {}
-            StrictProcOutcome::Alive(_) | StrictProcOutcome::VanishedOrZombie => {
-                let _ = fs::remove_file(path);
-            }
-            StrictProcOutcome::Unverified(_) => {}
         }
     }
 }
@@ -281,10 +175,10 @@ pub fn is_lease_alive(proc_dir: &Path, lease: &ProcessLease) -> bool {
         .is_some_and(|live| live.starttime_ticks == lease.proc_starttime_ticks)
 }
 
-fn open_proc_table() -> Result<(PathBuf, fs::ReadDir), String> {
+fn open_proc_table() -> Result<(PathBuf, fs::ReadDir, u32), String> {
     let proc_dir = proc_root();
     match fs::metadata(&proc_dir) {
-        Ok(meta) if meta.is_dir() => {}
+        Ok(m) if m.is_dir() => {}
         Ok(_) => {
             return Err(format!(
                 "Process table '{}' is not a directory.",
@@ -298,222 +192,123 @@ fn open_proc_table() -> Result<(PathBuf, fs::ReadDir), String> {
             ));
         }
     }
-    let proc_entries = fs::read_dir(&proc_dir).map_err(|e| {
+    let entries = fs::read_dir(&proc_dir).map_err(|e| {
         format!(
             "Cannot enumerate process table '{}' ({e}).",
             proc_dir.display()
         )
     })?;
-    Ok((proc_dir, proc_entries))
+    let uid = current_euid().ok_or_else(|| "Cannot read `/proc/self` owner UID.".to_string())?;
+    Ok((proc_dir, entries, uid))
 }
 
-fn visit_same_uid_alive_procs(
+fn visit_same_uid_procs(
     proc_dir: &Path,
-    proc_entries: fs::ReadDir,
+    entries: fs::ReadDir,
+    current_uid: u32,
     skip_pid: impl Fn(u32) -> bool,
-    mut on_proc: impl FnMut(u32, &Path, ProcIdentity) -> Result<(), String>,
-) -> Result<(), String> {
+    mut on_proc: impl FnMut(u32, &Path, ProcIdentity),
+) {
     let own_pid = std::process::id();
-    let current_uid = unsafe { libc::geteuid() };
-    for entry_res in proc_entries {
-        let entry = entry_res.map_err(|e| format!("Process table iteration failed: {e}"))?;
-        let Some(name_str) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        let Ok(pid) = name_str.parse::<u32>() else {
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
             continue;
         };
         if pid == own_pid || skip_pid(pid) {
             continue;
         }
-        let pid_dir = proc_dir.join(&name_str);
-        let pid_meta = match fs::metadata(&pid_dir) {
-            Ok(m) => m,
-            Err(e) if is_proc_vanished_io(&e) => continue,
-            Err(e) => {
-                return Err(format!(
-                    "Cannot stat process directory '{}': {e}",
-                    pid_dir.display()
-                ));
-            }
-        };
-        if pid_meta.uid() != current_uid {
+        let Some(info) = inspect_proc_pid(proc_dir, pid) else {
             continue;
-        }
-        match inspect_proc_pid_strict(proc_dir, pid) {
-            StrictProcOutcome::Alive(info) => on_proc(pid, &pid_dir, info)?,
-            StrictProcOutcome::VanishedOrZombie => continue,
-            StrictProcOutcome::Unverified(detail) => return Err(detail),
+        };
+        if info.uid == current_uid {
+            on_proc(pid, &proc_dir.join(pid.to_string()), info);
         }
     }
-    Ok(())
 }
 
-struct AgyExeMatcher {
-    canonical_bin: Option<PathBuf>,
-    target_basename: String,
-}
-
-impl AgyExeMatcher {
-    fn from_env() -> Self {
-        let canonical_bin = std::env::var_os("AGY_SWITCH_CLI_AGY_BIN")
-            .filter(|v| !v.is_empty())
+fn matches_agy_exe(canonical_bin: Option<&Path>, info: &ProcIdentity) -> bool {
+    if let Some(target_bin) = canonical_bin {
+        let Some(exe_p) = info.exe_path.as_ref() else {
+            return false;
+        };
+        let clean = exe_p
+            .to_str()
+            .and_then(|s| s.strip_suffix(" (deleted)"))
             .map(PathBuf::from)
-            .map(|p| fs::canonicalize(&p).unwrap_or(p));
-        let target_basename = canonical_bin
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            .unwrap_or("agy")
-            .to_string();
-        Self {
-            canonical_bin,
-            target_basename,
-        }
-    }
-
-    fn matches(&self, pid: u32, info: &ProcIdentity) -> Result<bool, String> {
-        if let Some(ref target_bin) = self.canonical_bin {
-            if let Some(ref exe_p) = info.exe_path {
-                let clean_exe = exe_p
-                    .to_str()
-                    .and_then(|s| s.strip_suffix(" (deleted)"))
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| exe_p.clone());
-                let norm = fs::canonicalize(&clean_exe).unwrap_or(clean_exe);
-                Ok(&norm == target_bin)
-            } else if info.exe_basename.as_deref().is_some_and(|b| {
-                b == "agy"
-                    || b == self.target_basename
-                    || (b.len() >= 15 && self.target_basename.starts_with(b))
-            }) {
-                Err(format!(
-                    "Cannot verify executable symlink for same-UID candidate process {pid}."
-                ))
-            } else {
-                Ok(false)
-            }
-        } else {
-            info.exe_basename
-                .as_deref()
-                .map(|base| base == "agy")
-                .ok_or_else(|| {
-                    format!("Cannot verify executable basename for same-UID process {pid}.")
-                })
-        }
+            .unwrap_or_else(|| exe_p.clone());
+        let norm = fs::canonicalize(&clean).unwrap_or(clean);
+        norm == target_bin
+    } else {
+        info.exe_basename.as_deref() == Some("agy")
     }
 }
 
-fn split_nul_cmdline(cmdline_bytes: &[u8]) -> Vec<String> {
-    cmdline_bytes
-        .split(|&b| b == 0)
-        .filter(|part| !part.is_empty())
-        .map(|part| String::from_utf8_lossy(part).into_owned())
-        .collect()
-}
-
-/// Fail-closed read-only runtime process observation (`Idle`, `ManagedRunning`, `UnmanagedRunning`, `Unverified`) per Blueprint §2.2 & §7.1.
-/// Any inability to enumerate `proc_dir`, inspect `leases_dir`, or read a live same-UID candidate returns `RuntimeState::Unverified`.
-/// Dispatches strictly by `paths.slot_kind`:
-/// - `SlotKind::Cli`: managed `agy` leases + unmanaged same-UID `agy` processes;
-/// - `SlotKind::App`: same-UID Antigravity App backend (`language_server` with `--override_ide_name antigravity` and `--subclient_type hub`).
+/// Read-only runtime process observation (`Idle`, `ManagedRunning`, `UnmanagedRunning`, `Unverified`).
+/// Returns `Unverified` ONLY when the `/proc` root directory itself cannot be opened/enumerated;
+/// individual exited/unreadable PID entries and corrupt lease files are skipped.
 pub fn observe_runtime_state(paths: &HeadlessPaths) -> RuntimeState {
-    if paths.slot_kind == SlotKind::App {
-        return observe_app_runtime_state();
-    }
-    let (proc_dir, proc_entries) = match open_proc_table() {
-        Ok(pair) => pair,
+    let (proc_dir, proc_entries, current_uid) = match open_proc_table() {
+        Ok(tuple) => tuple,
         Err(detail) => return RuntimeState::Unverified { detail },
     };
-
-    // 1. Read active two-factor managed leases (fail-closed on unreadable/corrupt lease store)
-    let mut managed_by_pid: HashMap<u32, String> = HashMap::new();
-    if let Err(e) = ensure_no_symlink_components_under(&paths.data_dir, &paths.leases_dir()) {
-        return RuntimeState::Unverified { detail: e.message };
+    if paths.slot_kind == SlotKind::App {
+        return observe_app_runtime_state(&proc_dir, proc_entries, current_uid);
     }
-    match fs::read_dir(paths.leases_dir()) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return RuntimeState::Unverified {
-                detail: format!(
-                    "Cannot read managed leases directory '{}': {e}",
-                    paths.leases_dir().display()
-                ),
+
+    let mut managed_by_pid: HashMap<u32, String> = HashMap::new();
+    if let Ok(entries) = fs::read_dir(paths.leases_dir()) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
             };
-        }
-        Ok(entries) => {
-            for entry_res in entries {
-                let entry = match entry_res {
-                    Ok(e) => e,
-                    Err(e) => {
-                        return RuntimeState::Unverified {
-                            detail: format!("Error reading leases directory entry: {e}"),
-                        };
-                    }
-                };
-                let path = entry.path();
-                let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                if !fname.ends_with(".json") || fname.contains(".tmp.") {
-                    continue;
-                }
-                let bytes =
-                    match read_regular_file_opt_bounded(&path, MAX_LEASE_BYTES, "Process lease") {
-                        Ok(Some(b)) => b,
-                        Ok(None) => continue,
-                        Err(e) => return RuntimeState::Unverified { detail: e.message },
-                    };
-                let lease: ProcessLease = match serde_json::from_slice::<ProcessLease>(&bytes) {
-                    Ok(l) if l.schema_version == STORE_SCHEMA_VERSION => l,
-                    _ => {
-                        return RuntimeState::Unverified {
-                            detail: format!("Corrupt process lease file '{}'.", path.display()),
-                        };
-                    }
-                };
-                match inspect_proc_pid_strict(&proc_dir, lease.pid) {
-                    StrictProcOutcome::Alive(live)
-                        if live.starttime_ticks == lease.proc_starttime_ticks =>
-                    {
-                        managed_by_pid.insert(lease.pid, lease.account_id);
-                    }
-                    StrictProcOutcome::Alive(_) | StrictProcOutcome::VanishedOrZombie => {}
-                    StrictProcOutcome::Unverified(detail) => {
-                        return RuntimeState::Unverified { detail };
-                    }
-                }
+            if !fname.ends_with(".json") || fname.contains(".tmp.") {
+                continue;
+            }
+            let Ok(Some(bytes)) =
+                read_regular_file_opt_bounded(&path, MAX_LEASE_BYTES, "Process lease")
+            else {
+                continue;
+            };
+            let Ok(lease) = serde_json::from_slice::<ProcessLease>(&bytes) else {
+                continue;
+            };
+            if lease.schema_version == STORE_SCHEMA_VERSION && is_lease_alive(&proc_dir, &lease) {
+                managed_by_pid.insert(lease.pid, lease.account_id);
             }
         }
     }
 
-    // 2. Conservative fail-closed same-UID scan for official `agy` processes
-    let matcher = AgyExeMatcher::from_env();
-    let mut unmanaged_pids: BTreeSet<u32> = BTreeSet::new();
-    if let Err(detail) = visit_same_uid_alive_procs(
+    let canonical_bin = std::env::var_os("AGY_SWITCH_CLI_AGY_BIN")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .map(|p| fs::canonicalize(&p).unwrap_or(p));
+    let mut unmanaged_pids = BTreeSet::new();
+    visit_same_uid_procs(
         &proc_dir,
         proc_entries,
+        current_uid,
         |pid| managed_by_pid.contains_key(&pid),
-        |pid, _pid_dir, info| {
-            if matcher.matches(pid, &info)? {
+        |pid, _, info| {
+            if matches_agy_exe(canonical_bin.as_deref(), &info) {
                 unmanaged_pids.insert(pid);
             }
-            Ok(())
         },
-    ) {
-        return RuntimeState::Unverified { detail };
-    }
+    );
 
     if !unmanaged_pids.is_empty() {
-        let mut managed_accounts: Vec<String> = managed_by_pid.into_values().collect();
-        managed_accounts.sort();
-        managed_accounts.dedup();
+        let mut managed_account_ids: Vec<String> = managed_by_pid.into_values().collect();
+        managed_account_ids.sort();
+        managed_account_ids.dedup();
         return RuntimeState::UnmanagedRunning {
             pids: unmanaged_pids.into_iter().collect(),
-            managed_account_ids: managed_accounts,
+            managed_account_ids,
         };
     }
-
     if !managed_by_pid.is_empty() {
         let mut pids: Vec<u32> = managed_by_pid.keys().copied().collect();
         pids.sort_unstable();
@@ -526,7 +321,6 @@ pub fn observe_runtime_state(paths: &HeadlessPaths) -> RuntimeState {
             pids,
         };
     }
-
     RuntimeState::Idle
 }
 
@@ -544,112 +338,98 @@ const SUBCLIENT_TYPE_FLAGS: [&str; 4] = [
 ];
 
 fn path_indicates_antigravity_language_server(path: &Path) -> bool {
-    let raw_str = path.to_string_lossy();
-    let clean = raw_str.strip_suffix(" (deleted)").unwrap_or(&raw_str);
-    let clean_path = Path::new(clean);
-    let fname_ok = clean_path
+    let raw = path.to_string_lossy();
+    let clean = Path::new(raw.strip_suffix(" (deleted)").unwrap_or(&raw));
+    let fname_ok = clean
         .file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|n| n == "language_server" || n.starts_with("language_server"));
-    if !fname_ok {
-        return false;
-    }
-    clean_path.components().any(|c| match c {
-        std::path::Component::Normal(part) => part
-            .to_string_lossy()
-            .to_ascii_lowercase()
-            .contains("antigravity"),
-        _ => false,
-    })
+        .is_some_and(|n| n.starts_with("language_server"));
+    fname_ok
+        && clean.components().any(|c| match c {
+            std::path::Component::Normal(p) => p
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .contains("antigravity"),
+            _ => false,
+        })
 }
 
-fn flag_equals_value(args: &[String], flag_names: &[&str], expected_value: &str) -> bool {
-    let mut idx = 1usize;
-    while idx < args.len() {
-        let arg = args[idx].as_str();
+fn flag_equals_value(args: &[String], flags: &[&str], expected: &str) -> bool {
+    for (idx, arg) in args.iter().enumerate().skip(1) {
         if arg == "--" {
             break;
         }
-        for flag in flag_names {
-            if arg == *flag {
-                if let Some(val) = args.get(idx + 1) {
-                    if val.eq_ignore_ascii_case(expected_value) {
-                        return true;
-                    }
+        for flag in flags {
+            if arg == flag {
+                if args
+                    .get(idx + 1)
+                    .is_some_and(|v| v.eq_ignore_ascii_case(expected))
+                {
+                    return true;
                 }
-            } else if let Some(rest) = arg.strip_prefix(flag) {
-                if let Some(val) = rest.strip_prefix('=') {
-                    if val.eq_ignore_ascii_case(expected_value) {
-                        return true;
-                    }
+            } else if let Some(val) = arg.strip_prefix(flag).and_then(|r| r.strip_prefix('=')) {
+                if val.eq_ignore_ascii_case(expected) {
+                    return true;
                 }
             }
         }
-        idx += 1;
     }
     false
 }
 
-/// Inspect a candidate same-UID `language_server` process's NUL-delimited `/proc/<pid>/cmdline`
-/// (and optional `/proc/<pid>/exe` target) to determine whether it is an active Antigravity App
-/// hub backend (`.antigravity-server/.../language_server` with `--override_ide_name antigravity`
-/// and `--subclient_type hub`).
+/// Inspect a same-UID `language_server` `/proc/<pid>/cmdline` (and optional `exe`) for Antigravity App hub.
 pub(crate) fn is_antigravity_app_backend_cmdline(
     cmdline_bytes: &[u8],
     exe_path: Option<&Path>,
-) -> Result<bool, &'static str> {
-    let args = split_nul_cmdline(cmdline_bytes);
-    if args.is_empty() {
-        return Err("empty command line");
-    }
+) -> bool {
+    let args: Vec<String> = cmdline_bytes
+        .split(|&b| b == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .collect();
+    let Some(argv0) = args.first() else {
+        return false;
+    };
     let path_matches = exe_path.is_some_and(path_indicates_antigravity_language_server)
-        || path_indicates_antigravity_language_server(Path::new(&args[0]));
-    if !path_matches {
-        return Ok(false);
-    }
-    let ide_ok = flag_equals_value(&args, &OVERRIDE_IDE_NAME_FLAGS, "antigravity");
-    let subclient_ok = flag_equals_value(&args, &SUBCLIENT_TYPE_FLAGS, "hub");
-    Ok(ide_ok && subclient_ok)
+        || path_indicates_antigravity_language_server(Path::new(argv0));
+    path_matches
+        && flag_equals_value(&args, &OVERRIDE_IDE_NAME_FLAGS, "antigravity")
+        && flag_equals_value(&args, &SUBCLIENT_TYPE_FLAGS, "hub")
 }
 
-fn observe_app_runtime_state() -> RuntimeState {
-    let (proc_dir, proc_entries) = match open_proc_table() {
-        Ok(pair) => pair,
-        Err(detail) => return RuntimeState::Unverified { detail },
-    };
-    let mut app_pids: BTreeSet<u32> = BTreeSet::new();
-    if let Err(detail) = visit_same_uid_alive_procs(
-        &proc_dir,
+fn observe_app_runtime_state(
+    proc_dir: &Path,
+    proc_entries: fs::ReadDir,
+    current_uid: u32,
+) -> RuntimeState {
+    let mut app_pids = BTreeSet::new();
+    visit_same_uid_procs(
+        proc_dir,
         proc_entries,
+        current_uid,
         |_| false,
         |pid, pid_dir, info| {
-            let is_candidate = info
+            if !info
                 .exe_basename
                 .as_deref()
-                .ok_or_else(|| {
-                    format!("Cannot verify executable basename for same-UID process {pid}.")
-                })?
-                .starts_with("language_server");
-            if !is_candidate {
-                return Ok(());
+                .is_some_and(|b| b.starts_with("language_server"))
+            {
+                return;
             }
-            let Some(cmdline_bytes) = read_proc_cmdline_bounded(pid_dir, pid)? else {
-                return Ok(());
+            let Ok(file) = fs::File::open(pid_dir.join("cmdline")) else {
+                return;
             };
-            match is_antigravity_app_backend_cmdline(&cmdline_bytes, info.exe_path.as_deref()) {
-                Ok(true) => {
-                    app_pids.insert(pid);
-                    Ok(())
-                }
-                Ok(false) => Ok(()),
-                Err(reason) => Err(format!(
-                    "Cannot verify Antigravity App backend command line for process {pid} ({reason})."
-                )),
+            let mut buf = Vec::new();
+            if file
+                .take(MAX_CMDLINE_BYTES as u64)
+                .read_to_end(&mut buf)
+                .is_ok()
+                && is_antigravity_app_backend_cmdline(&buf, info.exe_path.as_deref())
+            {
+                app_pids.insert(pid);
             }
         },
-    ) {
-        return RuntimeState::Unverified { detail };
-    }
+    );
     if app_pids.is_empty() {
         RuntimeState::Idle
     } else {
@@ -660,280 +440,19 @@ fn observe_app_runtime_state() -> RuntimeState {
     }
 }
 
-fn read_proc_cmdline_bounded(entry_dir: &Path, pid: u32) -> Result<Option<Vec<u8>>, String> {
-    let cmdline_path = entry_dir.join("cmdline");
-    let file = match fs::File::open(&cmdline_path) {
-        Ok(f) => f,
-        Err(e) if is_proc_vanished_io(&e) => {
-            if !entry_dir.exists() {
-                return Ok(None);
-            }
-            return Err(format!(
-                "Cannot read '{}' for live process {pid}: {e}",
-                cmdline_path.display()
-            ));
-        }
-        Err(e) => {
-            return Err(format!(
-                "Cannot read '{}' for process {pid}: {e}",
-                cmdline_path.display()
-            ));
-        }
-    };
-    let mut buf = Vec::new();
-    file.take((MAX_CMDLINE_BYTES + 1) as u64)
-        .read_to_end(&mut buf)
-        .map_err(|e| {
-            format!(
-                "Failed reading '{}' for process {pid}: {e}",
-                cmdline_path.display()
-            )
-        })?;
-    if buf.len() > MAX_CMDLINE_BYTES {
-        return Err(format!(
-            "Command line '{}' for process {pid} exceeds {MAX_CMDLINE_BYTES} bytes.",
-            cmdline_path.display()
-        ));
-    }
-    Ok(Some(buf))
-}
-
-const GEMINI_DIR_FLAGS: [&str; 4] = ["--gemini-dir", "--gemini_dir", "-gemini-dir", "-gemini_dir"];
-const APP_DATA_DIR_FLAGS: [&str; 4] = [
-    "--app-data-dir",
-    "--app_data_dir",
-    "-app-data-dir",
-    "-app_data_dir",
-];
-
-fn is_known_slot_dir_flag(arg: &str) -> bool {
-    GEMINI_DIR_FLAGS
-        .iter()
-        .chain(APP_DATA_DIR_FLAGS.iter())
-        .any(|flag| arg == *flag || arg.starts_with(&format!("{flag}=")))
-}
-
-enum AgyFlagMatch<'a> {
-    NotMatched,
-    Value { value: &'a str, consumed_next: bool },
-    MissingOrEmpty,
-}
-
-fn parse_agy_flag_value<'a>(
-    arg: &'a str,
-    next: Option<&'a str>,
-    names: &[&str],
-) -> AgyFlagMatch<'a> {
-    for flag in names {
-        if arg == *flag {
-            return match next {
-                Some(v) if !v.trim().is_empty() && v != "--" && !is_known_slot_dir_flag(v) => {
-                    AgyFlagMatch::Value {
-                        value: v,
-                        consumed_next: true,
-                    }
-                }
-                _ => AgyFlagMatch::MissingOrEmpty,
-            };
-        }
-        if let Some(rest) = arg.strip_prefix(flag) {
-            if let Some(val) = rest.strip_prefix('=') {
-                return if !val.trim().is_empty() {
-                    AgyFlagMatch::Value {
-                        value: val,
-                        consumed_next: false,
-                    }
-                } else {
-                    AgyFlagMatch::MissingOrEmpty
-                };
-            }
-        }
-    }
-    AgyFlagMatch::NotMatched
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ParsedCmdlineSlotDir {
-    /// Process omitted both `--gemini-dir` and `--app-data-dir`, using the official default slot.
-    OfficialDefault(PathBuf),
-    /// Process supplied explicit directory flag(s) that resolved deterministically.
-    Explicit(PathBuf),
-    /// Command line is empty, has incomplete/empty directory flag(s), or uses a relative
-    /// `--gemini-dir` whose `/proc/<pid>/cwd` could not be verified -> fail closed (`Unverified`).
-    Indeterminate(&'static str),
-}
-
-/// Resolve the effective credential slot directory (`<gemini-dir>/<app-data-dir>`) of an `agy`
-/// process from its NUL-delimited `/proc/<pid>/cmdline` bytes (NEVER reads `/proc/<pid>/environ`).
-pub(crate) fn parse_agy_cmdline_slot_dir(
-    cmdline_bytes: &[u8],
-    home_dir: &Path,
-    proc_cwd: Option<&Path>,
-) -> ParsedCmdlineSlotDir {
-    let args = split_nul_cmdline(cmdline_bytes);
-    if args.is_empty() {
-        return ParsedCmdlineSlotDir::Indeterminate("empty command line");
-    }
-
-    let mut gemini_dir_arg: Option<String> = None;
-    let mut app_data_dir_arg: Option<String> = None;
-
-    let mut idx = 1usize;
-    while idx < args.len() {
-        let arg = args[idx].as_str();
-        if arg == "--" {
-            break;
-        }
-        let next = args.get(idx + 1).map(String::as_str);
-        match parse_agy_flag_value(arg, next, &GEMINI_DIR_FLAGS) {
-            AgyFlagMatch::Value {
-                value,
-                consumed_next,
-            } => {
-                gemini_dir_arg = Some(value.to_string());
-                idx += if consumed_next { 2 } else { 1 };
-                continue;
-            }
-            AgyFlagMatch::MissingOrEmpty => {
-                return ParsedCmdlineSlotDir::Indeterminate("incomplete or empty `--gemini-dir`");
-            }
-            AgyFlagMatch::NotMatched => {}
-        }
-        match parse_agy_flag_value(arg, next, &APP_DATA_DIR_FLAGS) {
-            AgyFlagMatch::Value {
-                value,
-                consumed_next,
-            } => {
-                app_data_dir_arg = Some(value.to_string());
-                idx += if consumed_next { 2 } else { 1 };
-                continue;
-            }
-            AgyFlagMatch::MissingOrEmpty => {
-                return ParsedCmdlineSlotDir::Indeterminate("incomplete or empty `--app-data-dir`");
-            }
-            AgyFlagMatch::NotMatched => {}
-        }
-        idx += 1;
-    }
-
-    if gemini_dir_arg.is_none() && app_data_dir_arg.is_none() {
-        return ParsedCmdlineSlotDir::OfficialDefault(normalize_components(
-            &home_dir.join(".gemini").join("antigravity-cli"),
-        ));
-    }
-
-    let gemini_dir = match gemini_dir_arg {
-        Some(raw) => {
-            let p = PathBuf::from(&raw);
-            if p.is_absolute() {
-                normalize_components(&p)
-            } else if let Some(cwd) = proc_cwd.filter(|c| c.is_absolute()) {
-                normalize_components(&cwd.join(p))
-            } else {
-                return ParsedCmdlineSlotDir::Indeterminate(
-                    "relative `--gemini-dir` without verified `/proc/<pid>/cwd`",
-                );
-            }
-        }
-        None => normalize_components(&home_dir.join(".gemini")),
-    };
-
-    let slot_dir = match app_data_dir_arg {
-        Some(raw) => {
-            let p = PathBuf::from(raw);
-            if p.is_absolute() {
-                normalize_components(&p)
-            } else {
-                normalize_components(&gemini_dir.join(p))
-            }
-        }
-        None => normalize_components(&gemini_dir.join("antigravity-cli")),
-    };
-
-    ParsedCmdlineSlotDir::Explicit(slot_dir)
-}
-
-/// Fail-closed read-only runtime process observation scoped strictly to a specific external
-/// credential slot directory (`<gemini-dir>/<app-data-dir>`).
-/// Inspects only same-UID `agy` processes' `/proc/<pid>/cmdline` (never `/proc/<pid>/environ`)
-/// so native `agy` sessions bound to `~/.gemini/antigravity-cli` do not trigger false positives.
-pub fn observe_slot_runtime_state(paths: &HeadlessPaths, target_slot_dir: &Path) -> RuntimeState {
-    let (proc_dir, proc_entries) = match open_proc_table() {
-        Ok(pair) => pair,
-        Err(detail) => return RuntimeState::Unverified { detail },
-    };
-    let canonical_target =
-        fs::canonicalize(target_slot_dir).unwrap_or_else(|_| normalize_components(target_slot_dir));
-    let matcher = AgyExeMatcher::from_env();
-    let mut matched_pids: BTreeSet<u32> = BTreeSet::new();
-    if let Err(detail) = visit_same_uid_alive_procs(
-        &proc_dir,
-        proc_entries,
-        |_| false,
-        |pid, pid_dir, info| {
-            if !matcher.matches(pid, &info)? {
-                return Ok(());
-            }
-            let Some(cmdline_bytes) = read_proc_cmdline_bounded(pid_dir, pid)? else {
-                return Ok(());
-            };
-            if cmdline_bytes.is_empty() {
-                return Err(format!(
-                    "Empty command line for running `agy` process {pid}; cannot verify bound credential slot."
-                ));
-            }
-            let proc_cwd = fs::read_link(pid_dir.join("cwd")).ok();
-            let proc_slot_dir = match parse_agy_cmdline_slot_dir(
-                &cmdline_bytes,
-                &paths.home_dir,
-                proc_cwd.as_deref(),
-            ) {
-                ParsedCmdlineSlotDir::OfficialDefault(dir)
-                | ParsedCmdlineSlotDir::Explicit(dir) => dir,
-                ParsedCmdlineSlotDir::Indeterminate(reason) => {
-                    return Err(format!(
-                        "Cannot verify bound credential slot for running `agy` process {pid}: {reason}."
-                    ));
-                }
-            };
-            let canonical_proc_slot = fs::canonicalize(&proc_slot_dir)
-                .unwrap_or_else(|_| normalize_components(&proc_slot_dir));
-            if canonical_proc_slot == canonical_target {
-                matched_pids.insert(pid);
-            }
-            Ok(())
-        },
-    ) {
-        return RuntimeState::Unverified { detail };
-    }
-    if matched_pids.is_empty() {
-        RuntimeState::Idle
-    } else {
-        RuntimeState::UnmanagedRunning {
-            pids: matched_pids.into_iter().collect(),
-            managed_account_ids: Vec::new(),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn parses_proc_stat_starttime_even_with_evil_comm_names() {
-        // Standard comm
+    fn parses_proc_stat_starttime_with_nested_parens_and_rejects_zombies() {
         let stat1 = "12345 (agy) S 1000 12345 12345 0 -1 4194304 100 0 0 0 10 5 0 0 20 0 4 0 987654321 1234567 100";
         assert_eq!(parse_proc_stat_starttime(stat1), Some((12345, 987654321)));
-
-        // Evil comm containing spaces and nested closing parentheses `)`!
         let stat_evil = "4242 (weird ) name (agy) v2) R 1 4242 4242 0 -1 0 0 0 0 0 1 2 3 4 20 0 1 0 555666777 99999 10";
         assert_eq!(
             parse_proc_stat_starttime(stat_evil),
             Some((4242, 555666777))
         );
-
-        // Zombie (`Z`) and dead (`X`) processes MUST be rejected as terminated!
         let stat_zombie = "5001 (agy) Z 1 5001 5001 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 555666777 0 0";
         assert_eq!(parse_proc_stat_starttime(stat_zombie), None);
         let stat_dead = "5002 (agy) X 1 5002 5002 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 555666777 0 0";
@@ -941,12 +460,10 @@ mod tests {
     }
 
     #[test]
-    fn stale_lease_with_recycled_pid_and_different_starttime_is_ignored_without_deleting_in_readonly(
-    ) {
+    fn stale_lease_with_recycled_pid_is_ignored_without_deleting_in_readonly() {
         let tmp = tempfile::tempdir().unwrap();
         let fake_proc = tmp.path().join("proc");
         fs::create_dir_all(fake_proc.join("777")).unwrap();
-        // Recycled PID 777 now has starttime 999999 instead of 111111!
         fs::write(
             fake_proc.join("777/stat"),
             "777 (bash) S 1 777 777 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 999999 1000 10",
@@ -969,146 +486,36 @@ mod tests {
         };
         let lease_file = paths.leases_dir().join("777.json");
         fs::write(&lease_file, serde_json::to_vec(&stale).unwrap()).unwrap();
-
         assert!(!is_lease_alive(&fake_proc, &stale));
-        // Matching starttime IS alive
-        let live_lease = ProcessLease {
-            proc_starttime_ticks: 999999,
-            ..stale
-        };
-        assert!(is_lease_alive(&fake_proc, &live_lease));
+        assert!(is_lease_alive(
+            &fake_proc,
+            &ProcessLease {
+                proc_starttime_ticks: 999999,
+                ..stale
+            }
+        ));
         assert!(lease_file.exists());
     }
 
     #[test]
-    fn parses_agy_cmdline_slot_dir_across_flag_variants_and_double_dash_barrier() {
-        let home = Path::new("/home/alice");
-
-        // Default `agy` (no flags) -> OfficialDefault(~/.gemini/antigravity-cli)
-        assert_eq!(
-            parse_agy_cmdline_slot_dir(b"/usr/bin/agy\0", home, None),
-            ParsedCmdlineSlotDir::OfficialDefault(PathBuf::from(
-                "/home/alice/.gemini/antigravity-cli"
+    fn app_backend_cmdline_matcher_identifies_hub_and_rejects_others() {
+        let hub = b"/home/alice/.antigravity-server/bin/2.36.0/language_server\0--override_ide_name\0antigravity\0--subclient_type\0hub\0";
+        assert!(is_antigravity_app_backend_cmdline(
+            hub,
+            Some(Path::new(
+                "/home/alice/.antigravity-server/bin/2.36.0/language_server"
             ))
-        );
-
-        // `agy --gemini-dir <abs> --app-data-dir custom-slot`
-        assert_eq!(
-            parse_agy_cmdline_slot_dir(
-                b"/usr/bin/agy\0--gemini-dir\0/home/alice/.custom/profiles/p1\0--app-data-dir\0custom-slot\0",
-                home,
-                None,
-            ),
-            ParsedCmdlineSlotDir::Explicit(PathBuf::from(
-                "/home/alice/.custom/profiles/p1/custom-slot"
-            ))
-        );
-
-        // `=` and underscore single-dash forms
-        assert_eq!(
-            parse_agy_cmdline_slot_dir(
-                b"/usr/bin/agy\0--gemini_dir=/var/lib/harness/p1\0-app_data_dir=custom-slot\0",
-                home,
-                None,
-            ),
-            ParsedCmdlineSlotDir::Explicit(PathBuf::from("/var/lib/harness/p1/custom-slot"))
-        );
-
-        // Relative `--gemini-dir` WITH verified absolute `cwd` resolves deterministically;
-        // WITHOUT verified absolute `cwd` MUST fail closed (`Indeterminate`), never guess `HOME`!
-        assert_eq!(
-            parse_agy_cmdline_slot_dir(
-                b"/usr/bin/agy\0--gemini-dir\0./profile\0--app-data-dir\0custom-slot\0",
-                home,
-                Some(Path::new("/srv/runner")),
-            ),
-            ParsedCmdlineSlotDir::Explicit(PathBuf::from("/srv/runner/profile/custom-slot"))
-        );
-        assert!(matches!(
-            parse_agy_cmdline_slot_dir(
-                b"/usr/bin/agy\0--gemini-dir\0./profile\0--app-data-dir\0custom-slot\0",
-                home,
-                None,
-            ),
-            ParsedCmdlineSlotDir::Indeterminate(_)
         ));
-        assert!(matches!(
-            parse_agy_cmdline_slot_dir(
-                b"/usr/bin/agy\0--gemini-dir\0.gemini\0--app-data-dir\0custom-slot\0",
-                home,
-                Some(Path::new("relative/cwd")),
-            ),
-            ParsedCmdlineSlotDir::Indeterminate(_)
-        ));
-
-        // Incomplete or empty directory flags MUST fail closed (`Indeterminate`), never look like default!
-        for bad_cmdline in [
-            &b""[..],
-            &b"/usr/bin/agy\0--gemini-dir\0"[..],
-            &b"/usr/bin/agy\0--gemini-dir=\0--app-data-dir\0custom-slot\0"[..],
-            &b"/usr/bin/agy\0--gemini-dir\0--app-data-dir\0custom-slot\0"[..],
-            &b"/usr/bin/agy\0--gemini-dir\0/var/p\0--app-data-dir=\0"[..],
-            &b"/usr/bin/agy\0--gemini-dir\0/var/p\0--app-data-dir\0"[..],
-        ] {
-            assert!(
-                matches!(
-                    parse_agy_cmdline_slot_dir(bad_cmdline, home, Some(Path::new("/srv/runner"))),
-                    ParsedCmdlineSlotDir::Indeterminate(_)
-                ),
-                "expected Indeterminate for {:?}",
-                String::from_utf8_lossy(bad_cmdline)
-            );
-        }
-
-        // `--` stops flag scanning so positional args are ignored
-        assert_eq!(
-            parse_agy_cmdline_slot_dir(
-                b"/usr/bin/agy\0-p\0--\0--gemini-dir\0/should/be/ignored\0--app-data-dir\0fake\0",
-                home,
-                None,
-            ),
-            ParsedCmdlineSlotDir::OfficialDefault(PathBuf::from(
-                "/home/alice/.gemini/antigravity-cli"
-            ))
-        );
-    }
-
-    #[test]
-    fn app_backend_cmdline_matcher_identifies_antigravity_server_hub_and_rejects_unrelated_servers()
-    {
-        let wsl_cmd = b"/home/alice/.antigravity-server/bin/2.36.0/language_server\0--standalone\0--override_ide_name\0antigravity\0--subclient_type\0hub\0--app_data_dir\0antigravity\0--exit_on_stdin_close\0";
-        assert_eq!(
-            is_antigravity_app_backend_cmdline(
-                wsl_cmd,
-                Some(Path::new(
-                    "/home/alice/.antigravity-server/bin/2.36.0/language_server"
-                ))
-            ),
-            Ok(true)
-        );
-
-        let eq_cmd = b"/home/alice/.antigravity-server/bin/2.36.0/language_server\0--override_ide_name=antigravity\0--subclient_type=hub\0";
-        assert_eq!(is_antigravity_app_backend_cmdline(eq_cmd, None), Ok(true));
-
-        // Unrelated LSP binary must NOT match
+        let eq = b"/home/alice/.antigravity-server/bin/2.36.0/language_server\0--override_ide_name=antigravity\0--subclient_type=hub\0";
+        assert!(is_antigravity_app_backend_cmdline(eq, None));
         let unrelated =
             b"/usr/bin/language_server\0--override_ide_name\0antigravity\0--subclient_type\0hub\0";
-        assert_eq!(
-            is_antigravity_app_backend_cmdline(
-                unrelated,
-                Some(Path::new("/usr/bin/language_server"))
-            ),
-            Ok(false)
-        );
-
-        // Missing `--subclient_type hub` must NOT match
-        let missing_hub = b"/home/alice/.antigravity-server/bin/2.36.0/language_server\0--override_ide_name\0antigravity\0";
-        assert_eq!(
-            is_antigravity_app_backend_cmdline(missing_hub, None),
-            Ok(false)
-        );
-
-        // Empty cmdline fails closed (`Err`)
-        assert!(is_antigravity_app_backend_cmdline(b"", None).is_err());
+        assert!(!is_antigravity_app_backend_cmdline(
+            unrelated,
+            Some(Path::new("/usr/bin/language_server"))
+        ));
+        let missing = b"/home/alice/.antigravity-server/bin/2.36.0/language_server\0--override_ide_name\0antigravity\0";
+        assert!(!is_antigravity_app_backend_cmdline(missing, None));
+        assert!(!is_antigravity_app_backend_cmdline(b"", None));
     }
 }

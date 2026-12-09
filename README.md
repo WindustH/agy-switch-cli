@@ -23,7 +23,7 @@
 从本仓库 Releases 下载对应架构（`x86_64` / `aarch64`）的预编译压缩包并校验 SHA256：
 
 ```bash
-VER=v1.3.3
+VER=v1.4.0
 ARCH="$(uname -m)"   # x86_64 或 aarch64
 curl -fLO "https://github.com/MatrixC7/agy-switch-cli/releases/download/${VER}/agy-switch-cli-${VER}-${ARCH}-unknown-linux-musl.tar.gz"
 curl -fLO "https://github.com/MatrixC7/agy-switch-cli/releases/download/${VER}/agy-switch-cli-${VER}-${ARCH}-unknown-linux-musl.tar.gz.sha256"
@@ -128,7 +128,7 @@ systemctl --user daemon-reload 2>/dev/null || true
 | 文档 | 内容概要 |
 |---|---|
 | **[《完整使用、配置与部署手册》](docs/user-guide.md)** | 安装、双槽位与四种后端、全量命令与退出码、`config.json`、WSL2 专章、排障与卸载 |
-| **[《技术架构、安全机制与验收台账》](docs/architecture-and-verification.md)** | 目录拓扑、四级锁与防回退设计、零写入 SQLite VFS、跨架构构建与验收边界 |
+| **[《技术架构、安全机制与验收台账》](docs/architecture-and-verification.md)** | 目录拓扑、双层锁与单阶段崩溃恢复日志、零写入混合只读 SQLite 统计、跨架构构建与验收边界 |
 | **[《重构溯源与第三方合规声明》](PROVENANCE.md)** | 上游衍生关系、改动范围与第三方依赖合规说明 |
 | **[《许可证全文》](LICENSE)** | `CC-BY-NC-SA-4.0` 许可条款全文 |
 

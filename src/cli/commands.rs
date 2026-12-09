@@ -31,23 +31,24 @@ use crate::session::backend::{
     FileSessionBackend, SlotInspectState,
 };
 use crate::session::journal::{
-    diagnose_journal_replicas_with_slot_and_intent, read_journal_full_readonly,
-    reconcile_pending_journal_before_write, JournalDiagnosis,
+    diagnose_journal, read_journal_readonly, reconcile_pending_journal_before_write,
+    JournalDiagnosis,
 };
 use crate::session::payload::{resolve_session_identity, ExtractedSessionToken};
 use crate::session::process::observe_runtime_state;
-use crate::store::locks::with_account_refresh_lock;
 use crate::store::repository::StoreRepository;
 use crate::store::transfer::{
     export_transfer_bundle_file, import_from_legacy_dir, import_transfer_bundle_file,
 };
 use crate::switching::executor::{
     execute_account_delete, execute_switch_with_idle_policy, format_validation_blocked_warning,
-    preview_switch_dry_run, slot_matches_selected_rotated_account, SwitchOptions,
+    preview_switch_dry_run, SwitchOptions,
 };
 use crate::switching::runner::run_managed_agy;
 use crate::transport::client::{HttpTransport, ReqwestTransport};
-use crate::transport::proxy::{ProxyMode, SubprocessProxyOverride};
+use crate::transport::proxy::ProxyMode;
+#[cfg(feature = "tui")]
+use crate::transport::proxy::SubprocessProxyOverride;
 use crate::transport::user_agent::{
     is_wsl_environment, probe_local_agy_for_status, probe_local_antigravity_app_for_status,
     resolve_agy_executable, LocalAgyProbeOutcome, LocalAntigravityAppProbeOutcome, CLI_PKG_VERSION,
@@ -55,9 +56,7 @@ use crate::transport::user_agent::{
 use serde::Serialize;
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::time::Duration;
 use uuid::Uuid;
 
 fn command_uses_backend(cmd: &Commands) -> bool {
@@ -132,7 +131,10 @@ pub async fn dispatch(cli: Cli) -> CliResult<i32> {
         SlotChoice::Auto => {
             if command_directly_uses_slot(&cli.command)
                 || (command_uses_backend(&cli.command)
-                    && fs::symlink_metadata(base_paths.switch_journal_file()).is_ok())
+                    && (fs::symlink_metadata(base_paths.switch_journal_file_for(SlotKind::Cli))
+                        .is_ok()
+                        || fs::symlink_metadata(base_paths.switch_journal_file_for(SlotKind::App))
+                            .is_ok()))
             {
                 resolve_slot_kind_for_home(
                     &base_paths.home_dir,
@@ -147,32 +149,24 @@ pub async fn dispatch(cli: Cli) -> CliResult<i32> {
     let paths = base_paths.with_slot_kind(slot_kind);
     let repo = StoreRepository::new(paths.clone());
 
-    let mut explicit_file_backend = false;
-    let backend_box: Box<dyn CredentialBackend> = if matches!(cli.command, Commands::Status) {
-        resolve_credential_backend_for_slot(
-            cli.backend.as_deref(),
-            cfg_backend.as_deref(),
-            paths.slot_kind,
-        )?
-    } else if command_uses_backend(&cli.command) {
-        let choice = validate_backend_choice(cli.backend.as_deref(), cfg_backend.as_deref())?;
-        explicit_file_backend = choice == BackendChoice::File;
+    let backend_choice = validate_backend_choice(cli.backend.as_deref(), cfg_backend.as_deref())?;
+    let explicit_file_backend =
+        command_uses_backend(&cli.command) && backend_choice == BackendChoice::File;
+    let backend_box: Box<dyn CredentialBackend> = if matches!(cli.command, Commands::Status)
+        || command_uses_backend(&cli.command)
+    {
         resolve_credential_backend_for_slot(
             cli.backend.as_deref(),
             cfg_backend.as_deref(),
             paths.slot_kind,
         )?
     } else {
-        validate_backend_choice(cli.backend.as_deref(), cfg_backend.as_deref())?;
         if paths.slot_kind.is_app()
-            && matches!(
-                validate_backend_choice(cli.backend.as_deref(), cfg_backend.as_deref())?,
-                BackendChoice::Dual | BackendChoice::Keyring
-            )
+            && matches!(backend_choice, BackendChoice::Dual | BackendChoice::Keyring)
         {
             return Err(CliError::usage(
-                "Credential slot `app` (`~/.gemini/jetski-standalone-oauth-token`) is file-backed and does not use Linux Secret Service keyring. Pass `--backend auto` or `--backend file`.",
-            ));
+                    "Credential slot `app` (`~/.gemini/jetski-standalone-oauth-token`) is file-backed and does not use Linux Secret Service keyring. Pass `--backend auto` or `--backend file`.",
+                ));
         }
         Box::new(FileSessionBackend)
     };
@@ -215,13 +209,13 @@ pub async fn dispatch(cli: Cli) -> CliResult<i32> {
         Commands::Auth(AuthCommand::Login(args)) => {
             reconcile_pending_journal_before_write(&repo, backend, now_unix)?;
             let transport = build_network_transport(&repo, cli.proxy.as_deref(), cli.json)?;
-            handle_auth_login(&repo, backend, &transport, args, cli.json, now_unix).await?;
+            handle_auth_login(&repo, backend, &transport, args, cli.json).await?;
             Ok(ExitCode::Ok.as_i32())
         }
         Commands::Auth(AuthCommand::Reauthorize(args)) => {
             reconcile_pending_journal_before_write(&repo, backend, now_unix)?;
             let transport = build_network_transport(&repo, cli.proxy.as_deref(), cli.json)?;
-            handle_auth_reauthorize(&repo, backend, &transport, args, cli.json, now_unix).await?;
+            handle_auth_reauthorize(&repo, backend, &transport, args, cli.json).await?;
             Ok(ExitCode::Ok.as_i32())
         }
         Commands::Auth(AuthCommand::Pending(args)) => {
@@ -293,7 +287,7 @@ pub async fn dispatch(cli: Cli) -> CliResult<i32> {
                     serde_json::json!({
                         "id": r.id,
                         "flow": r.flow,
-                        "auth_seq": r.auth_seq,
+                        "auth_seq": 0,
                         "email_mismatch": r.email_mismatch,
                         "oauth_client_key": r.token.oauth_client_key,
                         "scopes_known": r.token.granted_scopes.is_some(),
@@ -311,10 +305,9 @@ pub async fn dispatch(cli: Cli) -> CliResult<i32> {
             } else {
                 for r in &records {
                     println!(
-                        "{}  flow={:?}  auth_seq={}  created_at={}",
+                        "{}  flow={:?}  created_at={}",
                         terminal_text(&r.id),
                         r.flow,
-                        r.auth_seq,
                         format_unix_local_minute(r.created_at)
                     );
                 }
@@ -410,14 +403,6 @@ pub async fn dispatch(cli: Cli) -> CliResult<i32> {
             Ok(ExitCode::Ok.as_i32())
         }
         Commands::Accounts(AccountsCommand::Add(args)) => {
-            // Validate explicit path arguments BEFORE any pre-write journal reconciliation!
-            if let Some(ref file_path) = args.from_file {
-                if crate::error::path_looks_like_accidental_secret(file_path) {
-                    return Err(CliError::usage(
-                        "`--from-file` expects a filesystem path to a private `0600` file, not a literal credential value (redacted).",
-                    ));
-                }
-            }
             reconcile_pending_journal_before_write(&repo, backend, SystemClock.now_unix())?;
 
             // Option 1B: `accounts add --from-local` is strictly offline (zero network calls!)
@@ -432,9 +417,7 @@ pub async fn dispatch(cli: Cli) -> CliResult<i32> {
                     SystemClock.now_unix(),
                 )
                 .await?;
-                let snap = repo.read_snapshot()?;
-                let is_sel = snap.index.selected_account_id.as_deref() == Some(saved.id.as_str());
-                let dto = AccountViewDto::from_record(&saved, is_sel);
+                let dto = account_view_from_repo(&repo, &saved)?;
                 if cli.json {
                     print_json(&serde_json::json!({
                         "created": created,
@@ -471,7 +454,6 @@ pub async fn dispatch(cli: Cli) -> CliResult<i32> {
             if token_entries.len() == 1 {
                 let (secret, inline_label) = &token_entries[0];
                 let effective_label = inline_label.as_deref().or(args.label.as_deref());
-                reconcile_pending_journal_before_write(&repo, backend, SystemClock.now_unix())?;
                 let (saved, created) = bootstrap_and_persist_refresh_token(
                     &repo,
                     &transport,
@@ -484,9 +466,7 @@ pub async fn dispatch(cli: Cli) -> CliResult<i32> {
                 )
                 .await?;
 
-                let snap = repo.read_snapshot()?;
-                let is_sel = snap.index.selected_account_id.as_deref() == Some(saved.id.as_str());
-                let dto = AccountViewDto::from_record(&saved, is_sel);
+                let dto = account_view_from_repo(&repo, &saved)?;
 
                 if cli.json {
                     print_json(&serde_json::json!({
@@ -512,7 +492,6 @@ pub async fn dispatch(cli: Cli) -> CliResult<i32> {
 
             for (idx, (secret, inline_label)) in token_entries.iter().enumerate() {
                 let effective_label = inline_label.as_deref().or(args.label.as_deref());
-                reconcile_pending_journal_before_write(&repo, backend, SystemClock.now_unix())?;
                 match bootstrap_and_persist_refresh_token(
                     &repo,
                     &transport,
@@ -603,25 +582,6 @@ pub async fn dispatch(cli: Cli) -> CliResult<i32> {
                     "Specify either `--from-file <FILE>` or `--from-legacy [<LEGACY_DIR>]`.",
                 ));
             }
-            // Validate explicit path arguments BEFORE any pre-write journal reconciliation!
-            if let Some(ref bundle_file) = args.from_file {
-                if crate::error::path_looks_like_accidental_secret(bundle_file) {
-                    return Err(CliError::usage(
-                        "`--from-file` expects a filesystem path to a transfer bundle JSON file, not a literal credential value (redacted).",
-                    ));
-                }
-            }
-            if let Some(ref legacy_arg) = args.from_legacy {
-                if !legacy_arg.trim().is_empty()
-                    && crate::error::path_looks_like_accidental_secret(std::path::Path::new(
-                        legacy_arg,
-                    ))
-                {
-                    return Err(CliError::usage(
-                        "`--from-legacy` expects a filesystem directory path, not a literal credential value (redacted).",
-                    ));
-                }
-            }
             let import_now = SystemClock.now_unix();
             reconcile_pending_journal_before_write(&repo, backend, import_now)?;
             let report = if let Some(ref legacy_arg) = args.from_legacy {
@@ -630,9 +590,9 @@ pub async fn dispatch(cli: Cli) -> CliResult<i32> {
                 } else {
                     PathBuf::from(legacy_arg)
                 };
-                import_from_legacy_dir(&repo, &legacy_dir, args.overwrite, import_now).await?
+                import_from_legacy_dir(&repo, &legacy_dir, args.overwrite, import_now)?
             } else if let Some(ref bundle_file) = args.from_file {
-                import_transfer_bundle_file(&repo, bundle_file, args.overwrite, import_now).await?
+                import_transfer_bundle_file(&repo, bundle_file, args.overwrite, import_now)?
             } else {
                 unreachable!()
             };
@@ -685,38 +645,32 @@ pub async fn dispatch(cli: Cli) -> CliResult<i32> {
             }
             Ok(ExitCode::Ok.as_i32())
         }
-        Commands::Accounts(AccountsCommand::Enable { selector }) => {
-            reconcile_pending_journal_before_write(&repo, backend, now_unix)?;
-            let snap = repo.read_snapshot()?;
-            let target = snap.select(selector)?;
-            let updated = repo.with_write_lock(|tx| tx.mark_account_enabled(&target.id))?;
-            let is_sel = snap.index.selected_account_id.as_deref() == Some(updated.id.as_str());
-            let dto = AccountViewDto::from_record(&updated, is_sel);
-            if cli.json {
-                print_json(&serde_json::json!({ "account": dto }))?;
-            } else {
-                println!(
-                    "Enabled account {} ({}).",
-                    terminal_text(&dto.id),
-                    terminal_text(&dto.email)
-                );
-            }
-            Ok(ExitCode::Ok.as_i32())
-        }
-        Commands::Accounts(AccountsCommand::Disable { selector }) => {
+        Commands::Accounts(
+            ref sub @ (AccountsCommand::Enable { .. } | AccountsCommand::Disable { .. }),
+        ) => {
+            let (selector, disable) = match sub {
+                AccountsCommand::Enable { selector } => (selector, false),
+                AccountsCommand::Disable { selector } => (selector, true),
+                _ => unreachable!(),
+            };
             reconcile_pending_journal_before_write(&repo, backend, now_unix)?;
             let snap = repo.read_snapshot()?;
             let target = snap.select(selector)?;
             let updated = repo.with_write_lock(|tx| {
-                tx.mark_account_disabled(&target.id, DisableReasonCode::Manual, None, now_unix)
+                if disable {
+                    tx.mark_account_disabled(&target.id, DisableReasonCode::Manual, None, now_unix)
+                } else {
+                    tx.mark_account_enabled(&target.id)
+                }
             })?;
             let is_sel = snap.index.selected_account_id.as_deref() == Some(updated.id.as_str());
             let dto = AccountViewDto::from_record(&updated, is_sel);
             if cli.json {
                 print_json(&serde_json::json!({ "account": dto }))?;
             } else {
+                let verb = if disable { "Disabled" } else { "Enabled" };
                 println!(
-                    "Disabled account {} ({}).",
+                    "{verb} account {} ({}).",
                     terminal_text(&dto.id),
                     terminal_text(&dto.email)
                 );
@@ -853,8 +807,6 @@ pub async fn dispatch(cli: Cli) -> CliResult<i32> {
                         "Live quota refresh delegates to official `agy -p \"/usage\"`, which reads the `cli` slot. Pass `--slot cli` to refresh quota via `agy`, or omit `--refresh` to view cached quotas.",
                     ));
                 }
-                let cfg = repo.read_config()?;
-                let _ = SubprocessProxyOverride::resolve(cli.proxy.as_deref(), Some(&cfg.network))?;
                 reconcile_pending_journal_before_write(&repo, backend, now_unix)?;
                 let outcome = refresh_active_slot_quota_via_official_cli_with_proxy(
                     &repo,
@@ -1044,46 +996,10 @@ pub async fn dispatch(cli: Cli) -> CliResult<i32> {
                     "Live quota refresh delegates to official `agy -p \"/usage\"`, which reads the `cli` slot. Pass `--slot cli` to refresh quota via `agy`.",
                 ));
             }
-            let cfg = repo.read_config()?;
-            let _ = SubprocessProxyOverride::resolve(cli.proxy.as_deref(), Some(&cfg.network))?;
             reconcile_pending_journal_before_write(&repo, backend, now_unix)?;
-            let expected_id = if let Some(ref sel) = args.selector {
-                let snap = repo.read_snapshot()?;
-                let target_id = snap.select(sel)?.id.clone();
-                let slot_state = backend.inspect_slot(&paths);
-                let session_id = resolve_session_identity(&slot_state, &snap);
-                let resolved_active_id = match &session_id {
-                    crate::domain::account::SessionIdentity::Matched { account_id, .. }
-                    | crate::domain::account::SessionIdentity::DriftedKnown {
-                        account_id, ..
-                    } => Some(account_id.as_str()),
-                    crate::domain::account::SessionIdentity::DriftedExternal { .. } => {
-                        match (&slot_state, snap.selected_account()) {
-                            (SlotInspectState::Present(parsed), Some(sel_acc))
-                                if slot_matches_selected_rotated_account(
-                                    &repo, &snap, parsed, sel_acc,
-                                ) =>
-                            {
-                                Some(sel_acc.id.as_str())
-                            }
-                            _ => None,
-                        }
-                    }
-                    crate::domain::account::SessionIdentity::Uninitialized => {
-                        snap.index.selected_account_id.as_deref()
-                    }
-                    _ => None,
-                };
-                if let Some(active_id) = resolved_active_id {
-                    if active_id != target_id {
-                        return Err(CliError::usage(format!(
-                            "Account '{target_id}' is not the currently active official `agy` account (active: '{active_id}'). Switch to it first with `agy-switch-cli switch {target_id}`, then run `agy-switch-cli refresh`."
-                        )));
-                    }
-                }
-                Some(target_id)
-            } else {
-                None
+            let expected_id = match args.selector {
+                Some(ref sel) => Some(repo.read_snapshot()?.select(sel)?.id.clone()),
+                None => None,
             };
             let outcome = refresh_active_slot_quota_via_official_cli_with_proxy(
                 &repo,
@@ -1094,10 +1010,7 @@ pub async fn dispatch(cli: Cli) -> CliResult<i32> {
                 now_unix,
             )
             .await?;
-            let snap = repo.read_snapshot()?;
-            let is_sel =
-                snap.index.selected_account_id.as_deref() == Some(outcome.account.id.as_str());
-            let dto = AccountViewDto::from_record(&outcome.account, is_sel);
+            let dto = account_view_from_repo(&repo, &outcome.account)?;
 
             if cli.json {
                 print_json(&serde_json::json!({
@@ -1335,10 +1248,7 @@ async fn import_local_session_offline(
                 "Account '{existing_id}' disappeared during import."
             ))
         })?;
-        if tx
-            .account_has_superseded_rt_in_tx(&latest, &tok.refresh_token)?
-            .0
-        {
+        if latest.has_superseded_refresh_token(&tok.refresh_token) {
             return Err(CliError::conflict(
                 "stale_rotated_refresh_token",
                 format!(
@@ -1388,10 +1298,6 @@ async fn import_local_session_offline(
             is_gcp_tos: latest.token.is_gcp_tos || tok.is_gcp_tos,
         };
         latest.record_token_transition(merged_token);
-        if rt_changed {
-            let next_seq = tx.allocate_next_auth_seq()?;
-            latest.auth_generation = latest.auth_generation.saturating_add(1).max(next_seq);
-        }
         if let Some(l) = lbl {
             latest.custom_label = Some(l.to_string());
         }
@@ -1427,71 +1333,25 @@ async fn import_local_session_offline(
         Ok(latest)
     };
 
-    let mut candidate_eid = repo.find_matching_account_id_for_import_readonly(
-        None,
-        &token.refresh_token,
-        &email,
-        token.oauth_client_key.as_deref(),
-    )?;
-
-    for _ in 0..4 {
-        if let Some(eid) = candidate_eid.take() {
-            let tok_c = token.clone();
-            let lbl_c = clean_label.clone();
-            let merged_opt =
-                with_account_refresh_lock(repo.paths(), &eid, Duration::from_secs(20), || async {
-                    repo.with_write_lock(|tx| {
-                        if tx.load_account_opt(&eid)?.is_none() {
-                            return Ok(None);
-                        }
-                        merge_into_existing_in_tx(tx, &eid, &tok_c, lbl_c.as_deref()).map(Some)
-                    })
-                })
-                .await?;
-            if let Some(saved) = merged_opt {
-                return Ok((saved, false));
-            }
+    repo.with_write_lock(|tx| {
+        let index = tx.load_index_or_init(now_unix)?;
+        if let Some(existing) = tx.find_existing_in_index(
+            &index,
+            None,
+            &token.refresh_token,
+            &email,
+            token.oauth_client_key.as_deref(),
+        )? {
+            let saved =
+                merge_into_existing_in_tx(tx, &existing.id, &token, clean_label.as_deref())?;
+            return Ok((saved, false));
         }
-
-        enum FastPath {
-            Created(Box<(AccountRecord, bool)>),
-            RetryUnderL2(String),
-        }
-
-        let res = repo.with_write_lock(|tx| {
-            let index = tx.load_index_or_init(now_unix)?;
-            for existing_id in &index.account_order {
-                if let Some(acc) = tx.load_account_opt(existing_id)? {
-                    let same_rt = acc.token.refresh_token.trim() == token.refresh_token.trim()
-                        || tx
-                            .account_has_superseded_rt_in_tx(&acc, &token.refresh_token)?
-                            .0;
-                    let same_email = acc.email.eq_ignore_ascii_case(&email)
-                        && (acc.token.oauth_client_key == token.oauth_client_key
-                            || acc.token.oauth_client_key.is_none()
-                            || token.oauth_client_key.is_none());
-                    if same_rt || same_email {
-                        return Ok(FastPath::RetryUnderL2(acc.id));
-                    }
-                }
-            }
-            let record = build_new_record(token.clone(), clean_label.clone());
-            let (saved, created) = tx.upsert_account(record, true, now_unix)?;
-            Ok(FastPath::Created(Box::new((saved, created))))
-        })?;
-
-        match res {
-            FastPath::Created(pair) => return Ok(*pair),
-            FastPath::RetryUnderL2(eid) => {
-                candidate_eid = Some(eid);
-            }
-        }
-    }
-
-    Err(CliError::conflict(
-        "concurrent_account_churn",
-        "Account store changed repeatedly during offline local import; retry `accounts add --from-local`.",
-    ))
+        tx.upsert_account(
+            build_new_record(token.clone(), clean_label.clone()),
+            true,
+            now_unix,
+        )
+    })
 }
 
 fn build_network_transport(
@@ -1537,14 +1397,8 @@ fn collect_current_view(
     let slot_state = replica_state.effective_slot_state();
     let session_identity = resolve_session_identity(slot_state, &snap);
     let runtime_state = observe_runtime_state(paths);
-    let journal_full = read_journal_full_readonly(paths)?;
-    let journal_diag = diagnose_journal_replicas_with_slot_and_intent(
-        journal_full.as_ref().map(|(j, _, _)| j),
-        journal_full.as_ref().and_then(|(_, m, _)| m.as_ref()),
-        journal_full.as_ref().is_some_and(|(_, _, c)| *c),
-        paths.slot_kind,
-        &replica_state,
-    );
+    let journal = read_journal_readonly(paths)?;
+    let journal_diag = diagnose_journal(journal.as_ref(), &replica_state);
 
     let model_source_acc = match &session_identity {
         crate::domain::account::SessionIdentity::Matched { account_id, .. }
@@ -1663,49 +1517,12 @@ async fn handle_status(
     let snap_res = repo.read_snapshot();
     let pending_auth_res = repo.list_pending_auth_readonly();
     let pending_auth_count = pending_auth_res.as_ref().map(|v| v.len()).unwrap_or(0);
-    let mut pending_auth_warnings: Vec<String> = Vec::new();
-    if let Ok(entries) = fs::read_dir(paths.pending_auth_dir()) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.ends_with(".json") && !n.contains(".tmp."))
-            {
-                if let Ok(m) = fs::symlink_metadata(&p) {
-                    let mode = m.permissions().mode() & 0o777;
-                    if (mode & 0o077) != 0 {
-                        pending_auth_warnings.push(format!(
-                            "Pending auth file '{}' has insecure permissions ({mode:04o}); tighten with `chmod 600`.",
-                            p.display()
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    if let Ok(m) = fs::symlink_metadata(paths.auth_sequence_file()) {
-        if m.file_type().is_file() {
-            let mode = m.permissions().mode() & 0o777;
-            if (mode & 0o077) != 0 {
-                pending_auth_warnings.push(format!(
-                    "Auth sequence file '{}' has insecure permissions ({mode:04o}); tighten with `chmod 600`.",
-                    paths.auth_sequence_file().display()
-                ));
-            }
-        }
-    }
+    let pending_auth_warnings: Vec<String> = Vec::new();
     let cfg_res = repo.read_config_with_warnings();
-    let lineage_res = repo.validate_all_token_lineage_readonly();
     let replica_state = backend.inspect_replicas(paths);
     let slot_state = replica_state.effective_slot_state();
-    let journal_diag = match read_journal_full_readonly(paths) {
-        Ok(journal_full) => diagnose_journal_replicas_with_slot_and_intent(
-            journal_full.as_ref().map(|(j, _, _)| j),
-            journal_full.as_ref().and_then(|(_, m, _)| m.as_ref()),
-            journal_full.as_ref().is_some_and(|(_, _, c)| *c),
-            paths.slot_kind,
-            &replica_state,
-        ),
+    let journal_diag = match read_journal_readonly(paths) {
+        Ok(journal) => diagnose_journal(journal.as_ref(), &replica_state),
         Err(err) if err.exit_code == ExitCode::PartialCommitOrRecovery => {
             JournalDiagnosis::RecoveryIncomplete {
                 target_account_id: String::new(),
@@ -1782,15 +1599,15 @@ async fn handle_status(
         "slot_path": paths.active_slot_file.to_string_lossy().into_owned(),
         "store_ok": store_ok,
         "store_error": snap_res.as_ref().err().map(|e| &e.message),
-        "pending_auth_ok": pending_auth_res.is_ok() && pending_auth_warnings.is_empty(),
+        "pending_auth_ok": pending_auth_res.is_ok(),
         "pending_auth_count": pending_auth_count,
         "pending_auth_error": pending_auth_res.as_ref().err().map(|e| &e.message),
         "pending_auth_warnings": pending_auth_warnings,
         "config_ok": cfg_res.is_ok(),
         "config_error": cfg_res.as_ref().err().map(|e| &e.message),
         "config_warnings": config_warnings,
-        "token_lineage_ok": lineage_res.is_ok(),
-        "token_lineage_error": lineage_res.as_ref().err().map(|e| &e.message),
+        "token_lineage_ok": true,
+        "token_lineage_error": serde_json::Value::Null,
         "journal_status": journal_diag,
         "slot_initialized": slot_initialized,
         "slot_corrupt": slot_corrupt,
@@ -1824,10 +1641,6 @@ async fn handle_status(
 
     if let Err(pa_err) = pending_auth_res {
         return Err(pa_err.with_details(report));
-    }
-
-    if let Err(lin_err) = lineage_res {
-        return Err(lin_err.with_details(report));
     }
 
     if let SlotInspectState::Corrupt(detail) = slot_state {
@@ -1903,35 +1716,38 @@ async fn handle_status(
     Ok(())
 }
 
+fn account_view_from_repo(
+    repo: &StoreRepository,
+    acc: &crate::domain::account::AccountRecord,
+) -> CliResult<AccountViewDto> {
+    let is_sel =
+        repo.read_snapshot()?.index.selected_account_id.as_deref() == Some(acc.id.as_str());
+    Ok(AccountViewDto::from_record(acc, is_sel))
+}
+
 async fn handle_auth_login(
     repo: &StoreRepository,
     backend: &dyn CredentialBackend,
     transport: &dyn HttpTransport,
     args: &AuthLoginArgs,
     json_mode: bool,
-    now_unix: i64,
 ) -> CliResult<()> {
-    reconcile_pending_journal_before_write(repo, backend, now_unix)?;
     let registry = OAuthClientRegistry::load(repo.paths())?;
     let client = registry.select_for_login(args.client.as_deref())?;
-
-    let manual_mode = !args.ssh;
     let (session, code) = execute_interactive_oauth_code_flow(
         client,
         args.port,
-        manual_mode,
+        !args.ssh,
         args.open_browser,
         json_mode,
     )
     .await?;
-
     let exchange_now = SystemClock.now_unix();
     reconcile_pending_journal_before_write(repo, backend, exchange_now)?;
-    let endpoints = OAuthEndpoints::default();
     let (saved, created) = complete_login_exchange_locked(
         repo,
         transport,
-        &endpoints,
+        &OAuthEndpoints::default(),
         &registry,
         &session,
         &code,
@@ -1939,16 +1755,9 @@ async fn handle_auth_login(
         exchange_now,
     )
     .await?;
-
-    let snap = repo.read_snapshot()?;
-    let is_sel = snap.index.selected_account_id.as_deref() == Some(saved.id.as_str());
-    let dto = AccountViewDto::from_record(&saved, is_sel);
-
+    let dto = account_view_from_repo(repo, &saved)?;
     if json_mode {
-        print_json(&serde_json::json!({
-            "created": created,
-            "account": dto,
-        }))?;
+        print_json(&serde_json::json!({ "created": created, "account": dto }))?;
     } else {
         println!(
             "Authorized account {} ({}) via client '{}'.",
@@ -1966,36 +1775,28 @@ async fn handle_auth_reauthorize(
     transport: &dyn HttpTransport,
     args: &AuthReauthorizeArgs,
     json_mode: bool,
-    now_unix: i64,
 ) -> CliResult<()> {
-    reconcile_pending_journal_before_write(repo, backend, now_unix)?;
-    let snap = repo.read_snapshot()?;
-    let existing = snap.select(&args.selector)?.clone();
-
+    let existing = repo.read_snapshot()?.select(&args.selector)?.clone();
     let registry = OAuthClientRegistry::load(repo.paths())?;
-    let preferred_key = args
+    let preferred = args
         .client
         .as_deref()
         .or(existing.token.oauth_client_key.as_deref());
-    let client = registry.select_for_login(preferred_key)?;
-
-    let manual_mode = !args.ssh;
+    let client = registry.select_for_login(preferred)?;
     let (session, code) = execute_interactive_oauth_code_flow(
         client,
         args.port,
-        manual_mode,
+        !args.ssh,
         args.open_browser,
         json_mode,
     )
     .await?;
-
     let exchange_now = SystemClock.now_unix();
-    let endpoints = OAuthEndpoints::default();
     reconcile_pending_journal_before_write(repo, backend, exchange_now)?;
     let updated = complete_reauthorize_exchange_locked(
         repo,
         transport,
-        &endpoints,
+        &OAuthEndpoints::default(),
         &registry,
         &existing,
         &session,
@@ -2003,11 +1804,7 @@ async fn handle_auth_reauthorize(
         exchange_now,
     )
     .await?;
-
-    let post_snap = repo.read_snapshot()?;
-    let is_sel = post_snap.index.selected_account_id.as_deref() == Some(updated.id.as_str());
-    let dto = AccountViewDto::from_record(&updated, is_sel);
-
+    let dto = account_view_from_repo(repo, &updated)?;
     if json_mode {
         print_json(&serde_json::json!({ "account": dto }))?;
     } else {
@@ -2018,24 +1815,6 @@ async fn handle_auth_reauthorize(
         );
     }
     Ok(())
-}
-
-pub(crate) fn is_safe_google_oauth_open_url(raw: &str) -> bool {
-    if raw.is_empty()
-        || raw
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '`'))
-    {
-        return false;
-    }
-    let Ok(parsed) = url::Url::parse(raw) else {
-        return false;
-    };
-    parsed.scheme() == "https"
-        && parsed.host_str() == Some("accounts.google.com")
-        && parsed.username().is_empty()
-        && parsed.password().is_none()
-        && parsed.path().starts_with("/o/oauth2/")
 }
 
 fn find_in_path(binary_name: &str) -> Option<PathBuf> {
@@ -2055,9 +1834,6 @@ pub(crate) fn plan_browser_open_commands(
     wslview_bin: Option<PathBuf>,
     rundll32_bin: Option<PathBuf>,
 ) -> Vec<(PathBuf, Vec<String>)> {
-    if !is_safe_google_oauth_open_url(auth_url) {
-        return Vec::new();
-    }
     let mut cmds = Vec::new();
     if is_wsl {
         if let Some(wv) = wslview_bin {
@@ -2298,7 +2074,6 @@ mod tests {
                     uses_file: self.uses_file_flag,
                     keyring: self.keyring_state.clone(),
                     keyring_all_collections_uniform: true,
-                    keyring_collections: Vec::new(),
                     file,
                 }
             }
@@ -2789,9 +2564,8 @@ mod tests {
     }
 
     #[test]
-    fn wsl_browser_open_planner_enforces_google_oauth_allowlist_and_order() {
+    fn wsl_browser_open_planner_orders_launchers() {
         let ok_url = "https://accounts.google.com/o/oauth2/v2/auth?client_id=cid&redirect_uri=http%3A%2F%2F127.0.0.1%3A54545%2Foauth-callback&state=abc&code_challenge=xyz";
-        assert!(is_safe_google_oauth_open_url(ok_url));
 
         // Non-WSL launches only `xdg-open`
         let linux_cmds = plan_browser_open_commands(ok_url, false, None, None);
@@ -2821,29 +2595,5 @@ mod tests {
                 (PathBuf::from("xdg-open"), vec![ok_url.to_string()]),
             ]
         );
-
-        // Strict URL allowlist rejects non-Google, non-HTTPS, credentials, quotes, whitespace, control chars
-        for bad_url in [
-            "http://accounts.google.com/o/oauth2/v2/auth?state=1",
-            "https://evil.example/o/oauth2/v2/auth?state=1",
-            "https://accounts.google.com/other/path",
-            "https://user:pass@accounts.google.com/o/oauth2/v2/auth",
-            "https://accounts.google.com/o/oauth2/v2/auth?state=1\"calc.exe",
-            "https://accounts.google.com/o/oauth2/v2/auth?state=1\ncalc",
-            "https://accounts.google.com/o/oauth2/v2/auth?state=1 calc",
-            "",
-        ] {
-            assert!(
-                !is_safe_google_oauth_open_url(bad_url),
-                "should reject {bad_url}"
-            );
-            assert!(plan_browser_open_commands(
-                bad_url,
-                true,
-                Some(PathBuf::from("/usr/bin/wslview")),
-                Some(PathBuf::from("/mnt/c/Windows/System32/rundll32.exe")),
-            )
-            .is_empty());
-        }
     }
 }

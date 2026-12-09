@@ -15,7 +15,7 @@ dependencies = [
 
 [[package]]
 name = "agy-switch-cli"
-version = "1.3.3"
+version = "1.4.0"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -25,7 +25,6 @@ dependencies = [
  "jiff",
  "libc",
  "rand 0.8.8",
- "regex",
  "reqwest",
  "rusqlite",
  "secret-service",
@@ -1519,18 +1518,6 @@ dependencies = [
  "getrandom 0.2.17",
  "libredox",
  "thiserror 1.0.69",
-]
-
-[[package]]
-name = "regex"
-version = "1.13.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f020237b6c8eed93db2e2cb53c00c60a8e1bc73da7d073199a1180401450218d"
-dependencies = [
- "aho-corasick",
- "memchr",
- "regex-automata",
- "regex-syntax",
 ]
 
 [[package]]

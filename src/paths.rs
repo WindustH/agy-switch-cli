@@ -94,13 +94,12 @@ fn path_entry_exists_nofollow(path: &Path) -> bool {
 /// Canonicalize an existing directory once; fall back to its lexically normalized path when missing,
 /// non-directory, dangling symlink, or unreadable so downstream validation preserves existing errors.
 fn resolve_trusted_base_dir(path: &Path) -> PathBuf {
-    let normalized = normalize_components(path);
-    if let Ok(canon) = std::fs::canonicalize(&normalized) {
+    if let Ok(canon) = std::fs::canonicalize(path) {
         if std::fs::metadata(&canon).is_ok_and(|m| m.is_dir()) {
             return canon;
         }
     }
-    normalized
+    normalize_components(path)
 }
 
 /// Resolve the trusted `.gemini` root once:
@@ -294,12 +293,16 @@ impl HeadlessPaths {
         self.data_dir.join("state")
     }
 
-    pub fn switch_journal_file(&self) -> PathBuf {
-        self.state_dir().join("switch_journal.json")
+    pub fn switch_journal_file_for(&self, slot_kind: SlotKind) -> PathBuf {
+        let name = match slot_kind {
+            SlotKind::Cli => "switch_journal.json",
+            SlotKind::App => "switch_journal_app.json",
+        };
+        self.state_dir().join(name)
     }
 
-    pub fn auth_sequence_file(&self) -> PathBuf {
-        self.state_dir().join("auth_sequence.json")
+    pub fn switch_journal_file(&self) -> PathBuf {
+        self.switch_journal_file_for(self.slot_kind)
     }
 
     pub fn leases_dir(&self) -> PathBuf {
@@ -314,39 +317,12 @@ impl HeadlessPaths {
         self.pending_auth_dir().join(format!("{id}.json"))
     }
 
-    pub fn token_lineage_dir(&self) -> PathBuf {
-        self.state_dir().join("token_lineage")
-    }
-
-    pub fn token_lineage_file(&self, account_id: &str) -> PathBuf {
-        self.token_lineage_dir().join(format!("{account_id}.json"))
-    }
-
-    pub fn pending_lineage_dir(&self) -> PathBuf {
-        self.state_dir().join("pending_lineage")
-    }
-
-    pub fn pending_lineage_file(&self, pending_id: &str) -> PathBuf {
-        self.pending_lineage_dir()
-            .join(format!("{pending_id}.json"))
-    }
-
     pub fn store_locks_dir(&self) -> PathBuf {
         self.data_dir.join("locks")
     }
 
     pub fn store_lock_file(&self) -> PathBuf {
         self.store_locks_dir().join("store.lock")
-    }
-
-    pub fn account_refresh_lock_file(&self, account_id: &str) -> PathBuf {
-        self.store_locks_dir()
-            .join(format!("refresh-{account_id}.lock"))
-    }
-
-    pub fn pending_auth_lock_file(&self, pending_id: &str) -> PathBuf {
-        self.store_locks_dir()
-            .join(format!("pending-{pending_id}.lock"))
     }
 
     pub fn global_locks_dir(&self) -> PathBuf {
@@ -371,10 +347,9 @@ impl HeadlessPaths {
         self.global_locks_dir().join(format!("slot-{digest}.lock"))
     }
 
-    /// Additional UID-scoped lock acquired SECOND (after `active_slot_lock_file`) when using a keyring backend (`dual` / `keyring`).
+    /// Additional lock acquired SECOND (after `active_slot_lock_file`) when using a keyring backend (`dual` / `keyring`).
     pub fn keyring_lock_file(&self) -> PathBuf {
-        let uid = unsafe { libc::geteuid() };
-        self.global_locks_dir().join(format!("keyring-{uid}.lock"))
+        self.global_locks_dir().join("keyring.lock")
     }
 
     pub fn default_legacy_dir(&self) -> PathBuf {
@@ -437,10 +412,7 @@ pub fn normalize_components(path: &Path) -> PathBuf {
             Component::CurDir => {}
             Component::ParentDir => match out.components().next_back() {
                 Some(Component::RootDir) => {}
-                Some(Component::Normal(_))
-                    if !std::fs::symlink_metadata(&out)
-                        .is_ok_and(|m| m.file_type().is_symlink()) =>
-                {
+                Some(Component::Normal(_)) => {
                     out.pop();
                 }
                 _ => out.push(".."),

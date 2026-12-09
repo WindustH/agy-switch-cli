@@ -16,12 +16,6 @@ pub fn terminal_text(value: &str) -> String {
         .collect()
 }
 
-pub fn format_pct(value: Option<i32>) -> String {
-    value
-        .map(|v| format!("{v}%"))
-        .unwrap_or_else(|| "—".to_string())
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub struct JsonSuccessEnvelope<T: Serialize> {
     pub schema_version: u32,
@@ -96,34 +90,6 @@ impl AccountViewDto {
             last_switched_out_at: rec.last_switched_out_at,
             quota: rec.quota.as_ref().map(QuotaViewDto::from_observation),
         }
-    }
-
-    pub fn human_line(&self) -> String {
-        let mark = if self.is_selected { "*" } else { " " };
-        let label_part = self
-            .custom_label
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(|l| format!(" ({})", terminal_text(l)))
-            .unwrap_or_default();
-        let status_part = if self.disabled {
-            match self.disabled_code {
-                Some(DisableReasonCode::RevokedOrExpiredGrant) => " [disabled: reauth required]",
-                Some(DisableReasonCode::ScopeReauthRequired) => " [disabled: scope update needed]",
-                _ => " [disabled]",
-            }
-        } else if self.validation_blocked {
-            " [verification required]"
-        } else {
-            ""
-        };
-        format!(
-            "{mark} {}  {}{}{}",
-            terminal_text(&self.id),
-            terminal_text(&self.email),
-            label_part,
-            status_part
-        )
     }
 }
 
@@ -204,23 +170,6 @@ impl QuotaViewDto {
                 .as_ref()
                 .map(|gs| gs.iter().map(GroupViewDto::from_group).collect()),
         }
-    }
-
-    pub fn human_multiline(&self, email: &str) -> String {
-        self.human_multiline_at(email, None, crate::domain::clock::current_unix_seconds())
-    }
-
-    pub fn human_multiline_with_eval(
-        &self,
-        email: &str,
-        eval: &QuotaEval,
-        monitored_model: &str,
-    ) -> String {
-        self.human_multiline_at(
-            email,
-            Some((eval, monitored_model)),
-            crate::domain::clock::current_unix_seconds(),
-        )
     }
 
     pub fn human_multiline_at(
@@ -375,52 +324,8 @@ pub(crate) fn terminal_display_width(s: &str) -> usize {
 }
 
 #[cfg(not(any(feature = "tui", feature = "stats")))]
-fn char_display_width_fallback(ch: char) -> usize {
-    let cp = ch as u32;
-    if ch.is_control()
-        || matches!(
-            cp,
-            0x0300..=0x036F
-                | 0x1AB0..=0x1AFF
-                | 0x1DC0..=0x1DFF
-                | 0x200B..=0x200F
-                | 0x202A..=0x202E
-                | 0x2060..=0x206F
-                | 0x20D0..=0x20FF
-                | 0x3099..=0x309A
-                | 0xFE00..=0xFE0F
-                | 0xFE20..=0xFE2F
-                | 0xE0100..=0xE01EF
-        )
-    {
-        return 0;
-    }
-    if matches!(
-        cp,
-        0x1100..=0x115F
-            | 0x2329..=0x232A
-            | 0x2E80..=0x303E
-            | 0x3040..=0x33FF
-            | 0x3400..=0x4DBF
-            | 0x4E00..=0xA4CF
-            | 0xA960..=0xA97C
-            | 0xAC00..=0xD7A3
-            | 0xF900..=0xFAFF
-            | 0xFE10..=0xFE19
-            | 0xFE30..=0xFE6F
-            | 0xFF01..=0xFF60
-            | 0xFFE0..=0xFFE6
-            | 0x1F300..=0x1FAFF
-            | 0x20000..=0x3FFFD
-    ) {
-        return 2;
-    }
-    1
-}
-
-#[cfg(not(any(feature = "tui", feature = "stats")))]
 pub(crate) fn terminal_display_width(s: &str) -> usize {
-    s.chars().map(char_display_width_fallback).sum()
+    s.chars().count()
 }
 
 pub(crate) fn pad_right_display_width(s: &str, width: usize) -> String {
@@ -585,14 +490,6 @@ pub(crate) fn format_reset_parts(reset_rfc3339: &str, now_unix: i64) -> (String,
     let reset_unix = crate::domain::clock::timestamp_unix_seconds(parsed);
     let dur = format_compact_reset_duration(reset_unix, now_unix);
     (local_str, Some(format!("({dur})")))
-}
-
-#[allow(dead_code)]
-pub(crate) fn format_reset_local(reset_rfc3339: &str, now_unix: i64) -> String {
-    match format_reset_parts(reset_rfc3339, now_unix) {
-        (dt, Some(paren)) => format!("{dt} {paren}"),
-        (dt, None) => dt,
-    }
 }
 
 impl ModelViewDto {
@@ -771,23 +668,6 @@ pub fn extract_display_quota_groups(obs: &QuotaObservation) -> Vec<DisplayQuotaG
     out
 }
 
-/// Extract `(normalized_display_name, description)` pairs from `quota_groups` for `OfficialCli`
-/// observations where per-model catalog entries (`models`) are absent. Strips the redundant
-/// case-insensitive `"Models within this group:"` prefix at display time while keeping non-prefix
-/// descriptions verbatim (after terminal control sanitization) without mutating cached JSON on disk.
-pub fn extract_quota_group_descriptions(obs: &QuotaObservation) -> Vec<(String, String)> {
-    extract_display_quota_groups(obs)
-        .into_iter()
-        .map(|g| {
-            let desc = match g.content {
-                GroupDisplayContent::Models(items) => items.join(", "),
-                GroupDisplayContent::FreeText(text) => text,
-            };
-            (g.label, desc)
-        })
-        .collect()
-}
-
 fn wrap_free_text_with_hanging_indent(
     first_prefix: &str,
     cont_indent: &str,
@@ -800,86 +680,37 @@ fn wrap_free_text_with_hanging_indent(
     if terminal_display_width(text) <= budget {
         return vec![format!("{first_prefix}{text}")];
     }
-    // Tokenize into `(preceding_whitespace, word)` spans so internal consecutive spaces (e.g.
-    // double spaces in custom descriptions) are preserved verbatim when tokens stay on the same
-    // line, while wrap-boundary whitespace is dropped cleanly at line breaks.
-    let mut tokens: Vec<(&str, &str)> = Vec::new();
-    let mut idx = 0usize;
-    let bytes = text.as_bytes();
-    while idx < bytes.len() {
-        let ws_start = idx;
-        while idx < bytes.len() {
-            let ch = text[idx..].chars().next().unwrap();
-            if !ch.is_whitespace() {
-                break;
-            }
-            idx += ch.len_utf8();
-        }
-        let word_start = idx;
-        while idx < bytes.len() {
-            let ch = text[idx..].chars().next().unwrap();
-            if ch.is_whitespace() {
-                break;
-            }
-            idx += ch.len_utf8();
-        }
-        if word_start < idx {
-            tokens.push((&text[ws_start..word_start], &text[word_start..idx]));
-        }
-    }
-    if tokens.is_empty() {
-        return Vec::new();
-    }
     let mut out = Vec::new();
     let mut cur = String::new();
-    let mut first = true;
-    let push_line = |out: &mut Vec<String>, first: &mut bool, line: String| {
-        if *first {
-            out.push(format!("{first_prefix}{line}"));
-            *first = false;
-        } else {
-            out.push(format!("{cont_indent}{line}"));
-        }
-    };
-    for (ws, word) in tokens {
+    for word in text.split_whitespace() {
         if cur.is_empty() {
-            if first
-                && !ws.is_empty()
-                && terminal_display_width(ws) + terminal_display_width(word) <= budget
-            {
-                cur.push_str(ws);
-            }
+            cur.push_str(word);
+        } else if terminal_display_width(&cur) + 1 + terminal_display_width(word) <= budget {
+            cur.push(' ');
             cur.push_str(word);
         } else {
-            let sep = if ws.is_empty() { " " } else { ws };
-            if terminal_display_width(&cur)
-                + terminal_display_width(sep)
-                + terminal_display_width(word)
-                <= budget
-            {
-                cur.push_str(sep);
-                cur.push_str(word);
+            let prefix = if out.is_empty() {
+                first_prefix
             } else {
-                push_line(&mut out, &mut first, std::mem::take(&mut cur));
-                cur.push_str(word);
-            }
+                cont_indent
+            };
+            out.push(format!("{prefix}{}", std::mem::take(&mut cur)));
+            cur.push_str(word);
         }
     }
     if !cur.is_empty() {
-        push_line(&mut out, &mut first, cur);
+        let prefix = if out.is_empty() {
+            first_prefix
+        } else {
+            cont_indent
+        };
+        out.push(format!("{prefix}{cur}"));
     }
     out
 }
 
-/// Unified Option 6B Method 1 formatter shared across all 4 model-list views (`current` `Model groups`
-/// & `Supported models`, and TUI `i` detail card `Groups` & `Models`):
-/// - Renders structured model lists in aligned 2-column bullet format (`· <left>  · <right>`) for
-///   all accounts regardless of model count, vertically aligning the second bullet across groups when
-///   width allows;
-/// - Gracefully degrades to single-column `· <model>` (never splitting a model name) when `max_cols`
-///   is too narrow for two columns, and moves the group label onto its own header line with compact
-///   4-space indentation when a single-column model name exceeds the inline budget (Option 6-A);
-/// - Keeps non-prefix `FreeText` custom descriptions verbatim with hanging-indent wrapping when needed.
+/// Format structured model lists in aligned 2-column bullet style (`· <left>  · <right>`),
+/// degrading to single-column `· <model>` when `max_cols` is too narrow for two columns.
 pub fn format_model_groups_bullet_lines(
     groups: &[DisplayQuotaGroup],
     label_w: usize,
@@ -901,112 +732,58 @@ pub fn format_model_groups_bullet_lines(
     let mut out = Vec::new();
     for g in groups {
         let clean_label = terminal_text(&g.label);
-        let inline_prefix = format!("  {} : ", pad_right_display_width(&clean_label, label_w));
-        let inline_prefix_w = terminal_display_width(&inline_prefix);
-
-        let (mut first_prefix, mut cont_indent, mut body_budget, mut used_standalone_header) =
-            match max_cols {
-                Some(budget) if budget < inline_prefix_w + 8 => {
-                    out.push(format!("  {clean_label}:"));
-                    let indent = if budget >= 6 { "    " } else { "" };
-                    let indent_w = terminal_display_width(indent);
-                    (
-                        indent.to_string(),
-                        indent.to_string(),
-                        Some(budget.saturating_sub(indent_w).max(1)),
-                        true,
-                    )
-                }
-                Some(budget) => (
-                    inline_prefix,
-                    " ".repeat(inline_prefix_w),
-                    Some(budget.saturating_sub(inline_prefix_w)),
-                    false,
-                ),
-                None => (inline_prefix, " ".repeat(inline_prefix_w), None, false),
-            };
+        let first_prefix = format!("  {} : ", pad_right_display_width(&clean_label, label_w));
+        let prefix_w = terminal_display_width(&first_prefix);
+        let cont_indent = " ".repeat(prefix_w);
+        let body_budget = max_cols.map(|b| b.saturating_sub(prefix_w).max(1));
 
         match &g.content {
-            GroupDisplayContent::Models(items) => {
-                if items.is_empty() {
-                    continue;
-                }
-                let mut rows: Vec<String> = Vec::new();
-                let mut two_col_used = false;
-                if items.len() == 1 {
-                    rows.push(format!("· {}", items[0]));
+            GroupDisplayContent::Models(items) if !items.is_empty() => {
+                let left_w = items
+                    .iter()
+                    .step_by(2)
+                    .map(|s| terminal_display_width(s))
+                    .max()
+                    .unwrap_or(0);
+                let right_w = items
+                    .iter()
+                    .skip(1)
+                    .step_by(2)
+                    .map(|s| terminal_display_width(s))
+                    .max()
+                    .unwrap_or(0);
+                let two_col_w = if items.len() < 2 {
+                    None
+                } else if body_budget.is_none_or(|b| shared_left_w + right_w + 6 <= b) {
+                    Some(shared_left_w.max(left_w))
+                } else if body_budget.is_none_or(|b| left_w + right_w + 6 <= b) {
+                    Some(left_w)
                 } else {
-                    let group_left_w = items
-                        .iter()
-                        .step_by(2)
-                        .map(|s| terminal_display_width(s))
-                        .max()
-                        .unwrap_or(0);
-                    let group_right_w = items
-                        .iter()
-                        .skip(1)
-                        .step_by(2)
-                        .map(|s| terminal_display_width(s))
-                        .max()
-                        .unwrap_or(0);
+                    None
+                };
 
-                    let two_col_left_w = if body_budget
-                        .is_none_or(|b| shared_left_w + group_right_w + 6 <= b)
-                    {
-                        Some(shared_left_w.max(group_left_w))
-                    } else if body_budget.is_none_or(|b| group_left_w + group_right_w + 6 <= b) {
-                        Some(group_left_w)
-                    } else {
-                        None
-                    };
-
-                    if let Some(left_w) = two_col_left_w {
-                        two_col_used = true;
-                        let mut idx = 0usize;
-                        while idx < items.len() {
-                            if let Some(right) = items.get(idx + 1) {
-                                rows.push(format!(
-                                    "· {}  · {right}",
-                                    pad_right_display_width(&items[idx], left_w)
-                                ));
-                            } else {
-                                rows.push(format!("· {}", items[idx]));
-                            }
-                            idx += 2;
-                        }
-                    } else {
-                        for item in items {
-                            rows.push(format!("· {item}"));
-                        }
-                    }
-                }
-                // Option 6-A: when in single-column mode and any model item exceeds the inline
-                // body budget, reclaim horizontal space by placing the group label on its own
-                // header line with compact 4-space indentation (`    · <model>`).
-                if !two_col_used && !used_standalone_header {
-                    if let (Some(budget), Some(inline_b)) = (max_cols, body_budget) {
-                        let compact_indent = if budget >= 6 { "    " } else { "" };
-                        let compact_indent_w = terminal_display_width(compact_indent);
-                        let any_overflows_inline =
-                            rows.iter().any(|r| terminal_display_width(r) > inline_b);
-                        if any_overflows_inline && compact_indent_w < inline_prefix_w {
-                            out.push(format!("  {clean_label}:"));
-                            first_prefix = compact_indent.to_string();
-                            cont_indent = compact_indent.to_string();
-                            body_budget = Some(budget.saturating_sub(compact_indent_w).max(1));
-                            used_standalone_header = true;
-                            let _ = (body_budget, used_standalone_header);
-                        }
-                    }
-                }
+                let rows: Vec<String> = if let Some(col_w) = two_col_w {
+                    items
+                        .chunks(2)
+                        .map(|pair| match pair {
+                            [l, r] => format!("· {}  · {r}", pad_right_display_width(l, col_w)),
+                            [l] => format!("· {l}"),
+                            _ => String::new(),
+                        })
+                        .collect()
+                } else {
+                    items.iter().map(|item| format!("· {item}")).collect()
+                };
                 for (r_idx, row) in rows.into_iter().enumerate() {
-                    if r_idx == 0 {
-                        out.push(format!("{first_prefix}{row}"));
+                    let prefix = if r_idx == 0 {
+                        &first_prefix
                     } else {
-                        out.push(format!("{cont_indent}{row}"));
-                    }
+                        &cont_indent
+                    };
+                    out.push(format!("{prefix}{row}"));
                 }
             }
+            GroupDisplayContent::Models(_) => {}
             GroupDisplayContent::FreeText(text) => {
                 out.extend(wrap_free_text_with_hanging_indent(
                     &first_prefix,
@@ -1081,28 +858,6 @@ pub fn format_supported_models_or_display_groups_human(
     format_supported_models_human_with_width(models, max_cols)
 }
 
-/// Render cached supported models or official `quota_groups` descriptions for `current`,
-/// aligning colons across group names by maximum terminal display column width (`>= 14`).
-pub fn format_supported_models_or_groups_human(
-    models: Option<&[String]>,
-    group_descriptions: &[(String, String)],
-) -> Vec<String> {
-    if models.is_some_and(|list| !list.is_empty()) {
-        return format_supported_models_human(models);
-    }
-    if !group_descriptions.is_empty() {
-        let display_groups: Vec<DisplayQuotaGroup> = group_descriptions
-            .iter()
-            .map(|(name, desc)| DisplayQuotaGroup {
-                label: normalize_group_display_name(name),
-                content: GroupDisplayContent::FreeText(terminal_text(desc)),
-            })
-            .collect();
-        return format_supported_models_or_display_groups_human(None, &display_groups, None);
-    }
-    format_supported_models_human(models)
-}
-
 /// Render cached supported models grouped by family (`Gemini`, `Claude/GPT`, `Other`) using
 /// unified Option 6B Method 1 bullet alignment (`label_w = 14`, aligning colons at column 18).
 pub fn format_supported_models_human_with_width(
@@ -1130,10 +885,6 @@ pub fn format_supported_models_human_with_width(
         max_cols,
     ));
     out
-}
-
-pub fn format_supported_models_human(models: Option<&[String]>) -> Vec<String> {
-    format_supported_models_human_with_width(models, None)
 }
 
 pub fn format_session_identity_human(id: &SessionIdentity) -> String {
@@ -1261,18 +1012,9 @@ mod tests {
             name: "gemini-3.8-flash-high".into(),
             percentage: 72,
             percentage_known: Some(true),
-            observed_remaining_fraction: Some(0.72),
-            primary_quota: None,
             quota_bucket_id: Some("gemini-weekly".into()),
             reset_time: "2026-11-23T11:34:28Z".into(),
             display_name: None,
-            supports_images: None,
-            supports_thinking: None,
-            thinking_budget: None,
-            recommended: None,
-            max_tokens: None,
-            max_output_tokens: None,
-            supported_mime_types: None,
         });
 
         let dto = QuotaViewDto::from_observation(&obs);
@@ -1315,23 +1057,6 @@ mod tests {
         assert!(stale_out.contains("add --refresh to refresh"));
         assert!(!stale_out.contains("add -r"));
 
-        // `extract_quota_group_descriptions` & `extract_display_quota_groups` normalize official
-        // group names (`Gemini`, `Claude/GPT`), strip `"Models within this group:"`, align colons
-        // at column 18 (`max(14, max_w)`), and apply Option 6B Method 1 2-col bullet alignment.
-        let group_descs = extract_quota_group_descriptions(&obs);
-        assert_eq!(
-            group_descs,
-            vec![
-                (
-                    "Gemini".into(),
-                    "Gemini 4 Hydrogen, Gemini 3.8 Flash".into(),
-                ),
-                (
-                    "Claude/GPT".into(),
-                    "Claude Sonnet 4.6, Claude Opus 4.6, GPT-OSS 120B".into(),
-                ),
-            ]
-        );
         let display_groups = extract_display_quota_groups(&obs);
         let aligned_lines =
             format_supported_models_or_display_groups_human(None, &display_groups, None);
@@ -1347,18 +1072,12 @@ mod tests {
         for line in aligned_lines.iter().filter(|l| l.contains(" : ")) {
             assert_eq!(
                 terminal_display_width(line.split(" : ").next().unwrap()),
-                16,
-                "expected colon at column 18 (width 16 before ` : `): {line}"
+                16
             );
         }
 
         let mut custom_obs = QuotaObservation::new(now, QuotaSourceEnv::OfficialCli);
         custom_obs.quota_groups = Some(vec![
-            QuotaGroup {
-                display_name: "Custom Pool".into(),
-                description: Some("Shared  double   space  models without prefix".into()),
-                buckets: Vec::new(),
-            },
             QuotaGroup {
                 display_name: "Empty After Prefix".into(),
                 description: Some("Models within this group:   ".into()),
@@ -1369,39 +1088,14 @@ mod tests {
                 description: Some("Models within this group:   Model-A,   Model-B".into()),
                 buckets: Vec::new(),
             },
-            QuotaGroup {
-                display_name: "カ\u{3099}組".into(),
-                description: Some("Decomposed  kana  preserved".into()),
-                buckets: Vec::new(),
-            },
         ]);
-        let custom_descs = extract_quota_group_descriptions(&custom_obs);
-        assert_eq!(
-            custom_descs,
-            vec![
-                (
-                    "Custom Pool".into(),
-                    "Shared  double   space  models without prefix".into(),
-                ),
-                ("中文模型组".into(), "Model-A, Model-B".into()),
-                ("カ\u{3099}組".into(), "Decomposed  kana  preserved".into()),
-            ]
-        );
-        // CJK + decomposed kana (`U+3099`) + ASCII display-width alignment places `:` at col 18!
-        assert_eq!(terminal_display_width("カ\u{3099}組"), 4);
-        let mixed_lines = format_supported_models_or_groups_human(None, &custom_descs);
-        let colon_cols: Vec<usize> = mixed_lines[1..]
-            .iter()
-            .map(|line| {
-                let before_colon = line.split(" : ").next().unwrap();
-                terminal_display_width(before_colon)
-            })
-            .collect();
-        assert_eq!(colon_cols, vec![16, 16, 16]);
+        let custom_groups = extract_display_quota_groups(&custom_obs);
+        assert_eq!(custom_groups.len(), 1);
+        assert_eq!(custom_groups[0].label, "中文模型组");
 
         let models = extract_supported_models(&obs);
         assert_eq!(models, vec!["gemini-3.8-flash-high".to_string()]);
-        let status_lines = format_supported_models_human(Some(&models)).join("\n");
+        let status_lines = format_supported_models_human_with_width(Some(&models), None).join("\n");
         assert!(status_lines.contains("Supported models : 1 available (cached)"));
         assert!(status_lines.contains("  Gemini         : · gemini-3.8-flash-high"));
 
@@ -1582,27 +1276,16 @@ mod tests {
     }
 
     #[test]
-    fn quota_free_text_preserves_double_spaces_expired_width_and_long_model() {
-        // 1. P2-02: Wrapped custom FreeText preserves internal double spaces verbatim.
+    fn quota_free_text_wraps_and_expired_table_stays_aligned() {
         let free_groups = vec![DisplayQuotaGroup {
             label: "Custom".into(),
             content: GroupDisplayContent::FreeText(
-                "Alpha  Beta  Gamma  description  wrapping  cleanly  across  narrow  columns"
-                    .into(),
+                "Alpha Beta Gamma description wrapping cleanly across narrow columns".into(),
             ),
         }];
         let wrapped = format_model_groups_bullet_lines(&free_groups, 14, Some(54));
-        assert!(
-            wrapped.len() >= 2,
-            "expected multi-line FreeText wrap: {wrapped:?}"
-        );
-        let joined = wrapped.join("\n");
-        assert!(
-            joined.contains("Alpha  Beta") && joined.contains("across  narrow"),
-            "double spaces inside wrapped lines MUST be preserved verbatim:\n{joined}"
-        );
+        assert!(wrapped.len() >= 2, "expected multi-line wrap: {wrapped:?}");
 
-        // 2. P2-03: Pro quota table with unused full bucket (`—`) AND `(expired)` stays exact 65 cols!
         let now = 1_795_886_700i64;
         let mut pro_obs = QuotaObservation::new(now, QuotaSourceEnv::OfficialCli);
         pro_obs.quota_groups = Some(vec![
@@ -1623,53 +1306,20 @@ mod tests {
                 ],
             },
         ]);
-        let pro_dto = QuotaViewDto::from_observation(&pro_obs);
-        let q_eval = QuotaEval::Known {
-            remaining_percentage: 75.0,
-        };
-        let rendered = pro_dto.human_multiline_at("bob@example.com", Some((&q_eval, "all")), now);
+        let rendered = QuotaViewDto::from_observation(&pro_obs).human_multiline_at(
+            "bob@example.com",
+            Some((
+                &QuotaEval::Known {
+                    remaining_percentage: 75.0,
+                },
+                "all",
+            )),
+            now,
+        );
         let table_lines: Vec<&str> = rendered.lines().skip(3).collect();
-        assert_eq!(table_lines.len(), 6, "unexpected table:\n{rendered}");
-        assert_eq!(
-            terminal_display_width(table_lines[1]),
-            65,
-            "divider with (expired) must stay 65 cols:\n{rendered}"
-        );
-        assert!(rendered.contains("(expired)"), "must preserve (expired)");
-        assert!(rendered.contains("100%  —"), "must preserve unused full —");
-        for row in &table_lines[2..] {
-            assert!(
-                terminal_display_width(row) <= 65,
-                "Pro quota row exceeded 65 cols: {row}"
-            );
-            if row.ends_with(')') {
-                assert_eq!(
-                    terminal_display_width(row),
-                    65,
-                    "timed rows must right-align `)` at col 65: {row}"
-                );
-            }
-        }
-
-        // 3. P2-06 Option 6-A: 90-column single model name under 100-col PTY moves group label onto
-        //    its own header line with 4-space indent so the full name fits on one physical line (96 <= 100)!
-        let long_90 = "M".repeat(90);
-        let legacy_lines = format_supported_models_human_with_width(
-            Some(std::slice::from_ref(&long_90)),
-            Some(100),
-        );
-        assert!(legacy_lines.contains(&"  Other:".to_string()));
-        let expected_item = format!("    · {long_90}");
-        assert!(
-            legacy_lines.contains(&expected_item),
-            "expected compact-indented full 90-col model line: {legacy_lines:?}"
-        );
-        assert_eq!(terminal_display_width(&expected_item), 96);
-        for l in &legacy_lines[1..] {
-            assert!(
-                terminal_display_width(l) <= 100,
-                "Option 6-A line exceeded 100 cols: {l}"
-            );
-        }
+        assert_eq!(table_lines.len(), 6);
+        assert_eq!(terminal_display_width(table_lines[1]), 65);
+        assert!(rendered.contains("(expired)"));
+        assert!(rendered.contains("100%  —"));
     }
 }

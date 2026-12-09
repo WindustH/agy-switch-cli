@@ -213,18 +213,9 @@ pub fn make_rich_sample_account(id: &str, email: &str, now: i64) -> AccountRecor
         name: "gemini-3.8-flash".into(),
         percentage: 75,
         percentage_known: Some(true),
-        observed_remaining_fraction: Some(0.75),
-        primary_quota: None,
         quota_bucket_id: Some("gemini-5h".into()),
         reset_time: "2099-01-01T00:00:00Z".into(),
         display_name: Some("Gemini 3.8 Flash".into()),
-        supports_images: None,
-        supports_thinking: None,
-        thinking_budget: None,
-        recommended: None,
-        max_tokens: None,
-        max_output_tokens: None,
-        supported_mime_types: None,
     });
     q.quota_groups = Some(vec![QuotaGroup {
         display_name: "Gemini Models".into(),
@@ -350,7 +341,6 @@ pub mod secret_service {
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     #[derive(Clone, Copy, Debug)]
     pub enum SecretServiceLayout {
@@ -359,9 +349,6 @@ pub mod secret_service {
         /// `/org/freedesktop/secrets/collection/login` + `/org/freedesktop/secrets/collection/default`;
         /// `ReadAlias("default")` -> `default`, `ReadAlias("login")` -> `/`.
         LoginAndDefault,
-        /// `/org/freedesktop/secrets/collection/login` + `/org/freedesktop/secrets/collection/custom_default`;
-        /// `ReadAlias("default")` -> `custom_default`, `ReadAlias("login")` -> `login`.
-        LoginAndCustomDefault,
     }
 
     impl SecretServiceLayout {
@@ -369,7 +356,6 @@ pub mod secret_service {
             match self {
                 Self::SingleLogin => "login_only",
                 Self::LoginAndDefault => "login_and_default",
-                Self::LoginAndCustomDefault => "login_and_custom_default",
             }
         }
     }
@@ -395,12 +381,9 @@ LOGIN_PATH = "/org/freedesktop/secrets/collection/login"
 if LAYOUT == "login_only":
     DEFAULT_PATH = None
     DEFAULT_LABEL = None
-elif LAYOUT == "login_and_default":
+else:
     DEFAULT_PATH = "/org/freedesktop/secrets/collection/default"
     DEFAULT_LABEL = "default"
-else:
-    DEFAULT_PATH = "/org/freedesktop/secrets/collection/custom_default"
-    DEFAULT_LABEL = "custom_default"
 
 state = {
     "sessions": {},
@@ -409,7 +392,6 @@ state = {
     "unlock_calls": 0,
     "create_calls": 0,
     "delete_calls": 0,
-    "last_reseed_seq": -1,
     "login_locked": False,
     "default_locked": False,
 }
@@ -453,34 +435,6 @@ def load_ctrl():
         locked = bool(cfg["item_locked"])
         for it in state["items"].values():
             it["locked"] = locked
-
-    reseed_seq = cfg.get("_reseed_seq", 0)
-    if cfg.get("reseed") and reseed_seq != state["last_reseed_seq"]:
-        state["last_reseed_seq"] = reseed_seq
-        state["delete_calls"] = 0
-        state["create_calls"] = 0
-        for p, it in list(state["items"].items()):
-            it["obj"].remove_from_connection()
-            state["items"].pop(p, None)
-        attrs = {"service": "gemini", "username": "antigravity"}
-        pairs = [("login", LOGIN_PATH)]
-        if DEFAULT_PATH is not None:
-            pairs.append(("default", DEFAULT_PATH))
-        for key, cpath in pairs:
-            val = cfg.get(key)
-            if val is not None:
-                iid = state["next_id"]
-                state["next_id"] += 1
-                ipath = f"{cpath}/i{iid}"
-                obj = ItemObj(bus, ipath)
-                state["items"][ipath] = {
-                    "obj": obj,
-                    "col": cpath,
-                    "attrs": dict(attrs),
-                    "secret": val.encode("utf-8"),
-                    "locked": False,
-                }
-        dump_stats()
 
     if DEFAULT_PATH is not None and (cfg.get("inject_conflict") or cfg.get("inject_conflict_secret")):
         conflict_path = f"{DEFAULT_PATH}/iconflict"
@@ -554,12 +508,8 @@ class ItemObj(dbus.service.Object):
         return (session_path, dbus.ByteArray(iv), dbus.ByteArray(ct), "text/plain")
     @dbus.service.method("org.freedesktop.Secret.Item", in_signature="", out_signature="o")
     def Delete(self):
-        cfg = load_ctrl()
+        load_ctrl()
         state["delete_calls"] += 1
-        fail_del = int(cfg.get("fail_delete_from_call", -1))
-        if fail_del >= 0 and state["delete_calls"] >= fail_del:
-            dump_stats()
-            raise dbus.DBusException("simulated Delete failure on second collection")
         state["items"].pop(self.path, None)
         self.remove_from_connection()
         dump_stats()
@@ -606,12 +556,6 @@ class CollectionObj(dbus.service.Object):
     def CreateItem(self, props, secret, replace):
         cfg = load_ctrl()
         state["create_calls"] += 1
-        if cfg.get("exit_provider_on_create"):
-            os._exit(1)
-        kill_pid = int(cfg.get("kill_dbus_on_create_pid", 0))
-        if kill_pid > 0:
-            os.kill(kill_pid, 9)
-            os._exit(1)
         if cfg.get("fail_create"):
             dump_stats()
             raise dbus.DBusException(cfg.get("fail_msg", "err"))
@@ -647,8 +591,8 @@ class ServiceObj(dbus.service.Object):
     def __init__(self, conn):
         super().__init__(conn, "/org/freedesktop/secrets")
     def visible_cols(self):
-        cfg = load_ctrl()
-        if DEFAULT_PATH is None or cfg.get("hide_default"):
+        load_ctrl()
+        if DEFAULT_PATH is None:
             return [dbus.ObjectPath(LOGIN_PATH)]
         return [dbus.ObjectPath(LOGIN_PATH), dbus.ObjectPath(DEFAULT_PATH)]
     @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="ss", out_signature="v")
@@ -679,22 +623,12 @@ class ServiceObj(dbus.service.Object):
         return (dbus.ByteArray(srv_bytes, variant_level=1), dbus.ObjectPath(spath))
     @dbus.service.method("org.freedesktop.Secret.Service", in_signature="s", out_signature="o")
     def ReadAlias(self, name):
-        cfg = load_ctrl()
+        load_ctrl()
         name = str(name)
-        if name == "default" and cfg.get("fail_read_alias"):
-            raise dbus.DBusException("simulated ReadAlias D-Bus failure")
         if LAYOUT == "login_only":
             if name in ("default", "login"):
                 return dbus.ObjectPath(LOGIN_PATH)
             return dbus.ObjectPath("/")
-        if LAYOUT == "login_and_default":
-            if name == "default":
-                return dbus.ObjectPath(DEFAULT_PATH)
-            return dbus.ObjectPath("/")
-        if name == "default" and cfg.get("hide_default"):
-            return dbus.ObjectPath("/")
-        if name == "login":
-            return dbus.ObjectPath(LOGIN_PATH)
         if name == "default":
             return dbus.ObjectPath(DEFAULT_PATH)
         return dbus.ObjectPath("/")
@@ -755,7 +689,6 @@ GLib.MainLoop().run()
         ctrl_file: PathBuf,
         stats_file: PathBuf,
         ready_file: PathBuf,
-        reseed_seq: AtomicU64,
     }
 
     impl PrivateSecretServiceFixture {
@@ -831,11 +764,7 @@ GLib.MainLoop().run()
             let mock_py = env.tmp_path().join(format!("{prefix}_mock_ss.py"));
             fs::write(&mock_py, MOCK_SECRET_SERVICE_PY).unwrap();
 
-            let mut init_obj = initial_ctrl;
-            if let Some(map) = init_obj.as_object_mut() {
-                map.insert("_reseed_seq".into(), serde_json::json!(1));
-            }
-            fs::write(&ctrl_file, serde_json::to_vec(&init_obj).unwrap()).unwrap();
+            fs::write(&ctrl_file, serde_json::to_vec(&initial_ctrl).unwrap()).unwrap();
 
             Some(Self {
                 py_proc: None,
@@ -847,7 +776,6 @@ GLib.MainLoop().run()
                 ctrl_file,
                 stats_file,
                 ready_file,
-                reseed_seq: AtomicU64::new(1),
             })
         }
 
@@ -921,11 +849,7 @@ GLib.MainLoop().run()
             self.dbus_pid
         }
 
-        pub fn set_ctrl(&self, mut ctrl: serde_json::Value) {
-            let seq = self.reseed_seq.fetch_add(1, Ordering::SeqCst) + 1;
-            if let Some(map) = ctrl.as_object_mut() {
-                map.insert("_reseed_seq".into(), serde_json::json!(seq));
-            }
+        pub fn set_ctrl(&self, ctrl: serde_json::Value) {
             let tmp = self.ctrl_file.with_extension("json.tmp");
             fs::write(&tmp, serde_json::to_vec(&ctrl).unwrap()).unwrap();
             fs::rename(&tmp, &self.ctrl_file).unwrap();
@@ -1137,5 +1061,123 @@ pub mod stats_fixture {
         ]
         .concat();
         pb_b(1, &wrapped)
+    }
+}
+
+pub type MockHandler = std::sync::Arc<
+    dyn Fn(
+            &agy_switch_cli::transport::client::HttpRequest,
+        ) -> Result<
+            agy_switch_cli::transport::client::HttpResponse,
+            agy_switch_cli::transport::client::TransportError,
+        > + Send
+        + Sync,
+>;
+
+/// Deterministic offline mock transport migrated from `src/transport/client.rs` to test harness.
+#[derive(Clone, Default)]
+pub struct MockTransport {
+    queued: std::sync::Arc<
+        std::sync::Mutex<
+            std::collections::VecDeque<
+                Result<
+                    agy_switch_cli::transport::client::HttpResponse,
+                    agy_switch_cli::transport::client::TransportError,
+                >,
+            >,
+        >,
+    >,
+    handler: Option<MockHandler>,
+    recorded: std::sync::Arc<std::sync::Mutex<Vec<agy_switch_cli::transport::client::HttpRequest>>>,
+    artificial_delay: std::time::Duration,
+}
+
+impl MockTransport {
+    pub fn from_queue(
+        responses: impl IntoIterator<
+            Item = Result<
+                agy_switch_cli::transport::client::HttpResponse,
+                agy_switch_cli::transport::client::TransportError,
+            >,
+        >,
+    ) -> Self {
+        Self {
+            queued: std::sync::Arc::new(std::sync::Mutex::new(responses.into_iter().collect())),
+            handler: None,
+            recorded: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            artificial_delay: std::time::Duration::ZERO,
+        }
+    }
+
+    pub fn from_handler(
+        f: impl Fn(
+                &agy_switch_cli::transport::client::HttpRequest,
+            ) -> Result<
+                agy_switch_cli::transport::client::HttpResponse,
+                agy_switch_cli::transport::client::TransportError,
+            > + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        Self {
+            queued: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+            handler: Some(std::sync::Arc::new(f)),
+            recorded: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            artificial_delay: std::time::Duration::ZERO,
+        }
+    }
+
+    pub fn with_delay(mut self, delay: std::time::Duration) -> Self {
+        self.artificial_delay = delay;
+        self
+    }
+
+    pub fn recorded_requests(&self) -> Vec<agy_switch_cli::transport::client::HttpRequest> {
+        self.recorded.lock().unwrap().clone()
+    }
+
+    pub fn json_response(
+        status: u16,
+        value: serde_json::Value,
+    ) -> agy_switch_cli::transport::client::HttpResponse {
+        agy_switch_cli::transport::client::HttpResponse {
+            status,
+            headers: std::collections::HashMap::from([(
+                "content-type".into(),
+                "application/json".into(),
+            )]),
+            body: serde_json::to_vec(&value).unwrap(),
+        }
+    }
+}
+
+impl agy_switch_cli::transport::client::HttpTransport for MockTransport {
+    fn execute<'a>(
+        &'a self,
+        req: agy_switch_cli::transport::client::HttpRequest,
+    ) -> agy_switch_cli::transport::client::BoxFuture<
+        'a,
+        Result<
+            agy_switch_cli::transport::client::HttpResponse,
+            agy_switch_cli::transport::client::TransportError,
+        >,
+    > {
+        Box::pin(async move {
+            if !self.artificial_delay.is_zero() {
+                tokio::time::sleep(self.artificial_delay).await;
+            }
+            self.recorded.lock().unwrap().push(req.clone());
+            if let Some(ref h) = self.handler {
+                return h(&req);
+            }
+            self.queued.lock().unwrap().pop_front().unwrap_or_else(|| {
+                Err(agy_switch_cli::transport::client::TransportError {
+                    message: format!(
+                        "MockTransport queue exhausted for URL {}",
+                        agy_switch_cli::transport::client::redact_url_for_debug(&req.url)
+                    ),
+                })
+            })
+        })
     }
 }

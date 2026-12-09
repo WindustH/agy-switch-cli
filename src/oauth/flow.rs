@@ -111,15 +111,13 @@ pub fn validate_callback_url_with_port(
     expected_port: Option<u16>,
 ) -> CliResult<String> {
     let trimmed = raw_url_or_target.trim();
-    if trimmed.is_empty() {
+    let is_relative_target = trimmed.starts_with('/');
+    let parsed = if trimmed.is_empty() {
         return Err(CliError::auth(
-            "empty_callback_url",
+            "invalid_callback_url",
             "Callback URL cannot be empty. Paste the full `http://127.0.0.1:<port>/oauth-callback?code=...&state=...` URL.",
         ));
-    }
-
-    let is_relative_target = trimmed.starts_with('/');
-    let parsed = if is_relative_target {
+    } else if is_relative_target {
         Url::parse(&format!("http://127.0.0.1{trimmed}"))
     } else {
         Url::parse(trimmed)
@@ -131,16 +129,15 @@ pub fn validate_callback_url_with_port(
         )
     })?;
 
-    if !matches!(parsed.scheme(), "http") {
+    if parsed.scheme() != "http"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.path() != "/oauth-callback"
+        || parsed.fragment().is_some()
+    {
         return Err(CliError::auth(
-            "invalid_callback_scheme",
-            "Callback URL must use http:// loopback redirect.",
-        ));
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(CliError::auth(
-            "invalid_callback_userinfo",
-            "Callback URL must not contain credentials (`user:pass@`).",
+            "invalid_callback_url",
+            "Callback URL must be an `http://` loopback `/oauth-callback` URL without credentials or `#fragment`.",
         ));
     }
     if !crate::transport::proxy::is_loopback_url(&parsed) {
@@ -159,18 +156,6 @@ pub fn validate_callback_url_with_port(
             }
         }
     }
-    if parsed.path() != "/oauth-callback" {
-        return Err(CliError::auth(
-            "invalid_callback_path",
-            "Callback URL path must be `/oauth-callback`.",
-        ));
-    }
-    if parsed.fragment().is_some() {
-        return Err(CliError::auth(
-            "callback_has_fragment",
-            "Callback URL must not contain a URL fragment (`#...`).",
-        ));
-    }
 
     let query_values = |name: &str| -> Vec<String> {
         parsed
@@ -187,7 +172,7 @@ pub fn validate_callback_url_with_port(
             "Callback URL must contain exactly one `state` parameter.",
         ));
     }
-    if !constant_time_eq(states[0].as_bytes(), expected_state.as_bytes()) {
+    if states[0] != expected_state {
         return Err(CliError::auth(
             "oauth_state_mismatch",
             "OAuth `state` parameter mismatch. Abort and start a fresh authorization flow.",
@@ -196,7 +181,7 @@ pub fn validate_callback_url_with_port(
 
     let errors = query_values("error");
     if !errors.is_empty() {
-        let code_tag = sanitize_oauth_token_tag(&errors[0]);
+        let code_tag = crate::oauth::refresh::canonical_oauth_error_tag(Some(&errors[0]));
         return Err(CliError::auth(
             "oauth_access_denied",
             format!("OAuth authorization was declined or failed upstream ({code_tag})."),
@@ -214,32 +199,8 @@ pub fn validate_callback_url_with_port(
     Ok(codes[0].clone())
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-fn sanitize_oauth_token_tag(s: &str) -> &'static str {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "" => "unspecified",
-        "access_denied" => "access_denied",
-        "invalid_request" => "invalid_request",
-        "unauthorized_client" => "unauthorized_client",
-        "unsupported_response_type" => "unsupported_response_type",
-        "invalid_scope" => "invalid_scope",
-        "server_error" => "server_error",
-        "temporarily_unavailable" => "temporarily_unavailable",
-        "interaction_required" => "interaction_required",
-        "login_required" => "login_required",
-        "consent_required" => "consent_required",
-        _ => "unrecognized_oauth_error",
-    }
+async fn write_http(stream: &mut TcpStream, body: &[u8]) {
+    let _ = tokio::time::timeout(Duration::from_secs(1), stream.write_all(body)).await;
 }
 
 fn oauth_success_http_response() -> &'static [u8] {
@@ -287,47 +248,26 @@ async fn read_single_loopback_connection(
     let request_line = req_text.lines().next()?;
     let mut parts = request_line.split_whitespace();
     if parts.next()? != "GET" {
-        let _ = tokio::time::timeout(
-            Duration::from_secs(1),
-            stream.write_all(oauth_failure_http_response()),
-        )
-        .await;
+        write_http(&mut stream, oauth_failure_http_response()).await;
         return None;
     }
     let target = parts.next()?;
-    let version = parts.next()?;
-    if !matches!(version, "HTTP/1.1" | "HTTP/1.0") || parts.next().is_some() {
-        let _ = tokio::time::timeout(
-            Duration::from_secs(1),
-            stream.write_all(oauth_failure_http_response()),
-        )
-        .await;
-        return None;
-    }
-
-    // Ignore unrelated browser requests (e.g. `/favicon.ico`) without consuming the flow!
     if !target.starts_with("/oauth-callback") {
-        let _ = tokio::time::timeout(
-            Duration::from_secs(1),
-            stream.write_all(
-                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            ),
+        write_http(
+            &mut stream,
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         )
         .await;
         return None;
     }
 
     let outcome = validate_callback_url(target, &expected_state);
-    // If state itself doesn't match, treat as stray/unrelated request rather than killing legitimate waiter
-    if let Err(ref e) = outcome {
-        if e.error_code == "oauth_state_mismatch" || e.error_code == "missing_or_duplicate_state" {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(1),
-                stream.write_all(oauth_failure_http_response()),
-            )
-            .await;
-            return None;
-        }
+    if matches!(
+        &outcome,
+        Err(e) if e.error_code == "oauth_state_mismatch" || e.error_code == "missing_or_duplicate_state"
+    ) {
+        write_http(&mut stream, oauth_failure_http_response()).await;
+        return None;
     }
 
     let body = if outcome.is_ok() {
@@ -335,7 +275,7 @@ async fn read_single_loopback_connection(
     } else {
         oauth_failure_http_response()
     };
-    let _ = tokio::time::timeout(Duration::from_secs(1), stream.write_all(body)).await;
+    write_http(&mut stream, body).await;
     Some(outcome)
 }
 

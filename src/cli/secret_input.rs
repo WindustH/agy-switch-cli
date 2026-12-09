@@ -5,10 +5,7 @@ use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::os::fd::RawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
-use std::sync::{
-    atomic::{AtomicI32, AtomicU8, Ordering},
-    LazyLock, Mutex,
-};
+use std::sync::atomic::{AtomicI32, AtomicU8, Ordering};
 
 pub const MAX_SECRET_BYTES: usize = 16 * 1024;
 pub const MAX_BATCH_SECRET_BYTES: usize = 64 * 1024;
@@ -21,7 +18,6 @@ const SIGNAL_LEAVE_ALT_STDOUT: u8 = 2;
 #[cfg(any(feature = "tui", feature = "stats"))]
 pub(crate) const LEAVE_ALT_AND_SHOW_CURSOR: &[u8] = b"\x1b[?25h\x1b[?1049l";
 
-static TTY_PROMPT_MUTEX: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 static ACTIVE_TERMIOS_FD: AtomicI32 = AtomicI32::new(-1);
 static ACTIVE_SIGNAL_ACTION: AtomicU8 = AtomicU8::new(SIGNAL_NONE);
 static mut SAVED_SIGNAL_TERMIOS: libc::termios = unsafe { std::mem::zeroed() };
@@ -82,10 +78,6 @@ extern "C" fn restore_terminal_signal_handler(sig: libc::c_int) {
                 }
             }
         }
-        let mut dfl: libc::sigaction = std::mem::zeroed();
-        dfl.sa_sigaction = libc::SIG_DFL;
-        libc::sigemptyset(&mut dfl.sa_mask);
-        let _ = libc::sigaction(sig, &dfl, std::ptr::null_mut());
         let _ = libc::raise(sig);
     }
 }
@@ -236,15 +228,7 @@ pub fn read_bounded_line<R: BufRead>(
 }
 
 /// Read a secret token interactively from a POSIX TTY with `ECHO` disabled.
-/// Immediately refuses to proceed if `fd` is not a TTY or if `tcgetattr`/`tcsetattr` cannot disable echo.
-pub fn read_secret_from_tty(prompt: &str) -> CliResult<String> {
-    read_secret_from_tty_with_mode(prompt, false)
-}
-
 pub fn read_secret_from_tty_with_mode(prompt: &str, json_mode: bool) -> CliResult<String> {
-    let _serial = TTY_PROMPT_MUTEX
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let stdin_fd: RawFd = libc::STDIN_FILENO;
     if !io::stdin().is_terminal() {
         return Err(CliError::usage(
@@ -365,13 +349,8 @@ pub fn read_secrets_from_stdin() -> CliResult<Vec<(String, Option<String>)>> {
     parse_token_lines_from_text(&content, "`--from-stdin`")
 }
 
-pub fn read_secret_from_stdin() -> CliResult<String> {
-    let mut entries = read_secrets_from_stdin()?;
-    Ok(entries.remove(0).0)
-}
-
-/// Read raw UTF-8 text from a private (`0600`) regular file up to `max_bytes`, rejecting symlinks,
-/// FIFOs, directories, and group/world-accessible files (`mode & 0o077 != 0`) per Blueprint §8.2 rule 1.
+/// Read raw UTF-8 text from a private (`0600`) regular file up to `max_bytes`, rejecting leaf
+/// symlinks, non-regular files, and group/world-accessible permissions (`mode & 0o077 != 0`).
 fn read_private_file_content(path: &Path, max_bytes: usize) -> CliResult<String> {
     if crate::error::path_looks_like_accidental_secret(path) {
         return Err(CliError::usage(
@@ -379,37 +358,9 @@ fn read_private_file_content(path: &Path, max_bytes: usize) -> CliResult<String>
         ));
     }
 
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    crate::store::fs_atomic::ensure_no_symlink_ancestors(parent).map_err(|e| {
-        if e.error_code == "data_error" {
-            CliError::usage(format!(
-                "Token file ancestor path must use real directories without symlinks: {}",
-                e.message
-            ))
-        } else {
-            e
-        }
-    })?;
-
-    let pre_meta = fs::symlink_metadata(path).map_err(|e| {
-        map_io_error(
-            e,
-            &format!("Cannot inspect token file '{}'", path.display()),
-        )
-    })?;
-    if !pre_meta.file_type().is_file() {
-        return Err(CliError::usage(format!(
-            "Token file '{}' must be a regular file, not a symlink, FIFO, or directory.",
-            path.display()
-        )));
-    }
-
     let file = fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)
         .map_err(|e| {
             if e.raw_os_error() == Some(libc::ELOOP) {
@@ -427,25 +378,9 @@ fn read_private_file_content(path: &Path, max_bytes: usize) -> CliResult<String>
         .map_err(|e| map_io_error(e, &format!("Cannot stat token file '{}'", path.display())))?;
     if !meta.file_type().is_file() {
         return Err(CliError::usage(format!(
-            "Token file '{}' must be a regular file, not a FIFO, special device, or directory.",
+            "Token file '{}' must be a regular file, not a directory or special file.",
             path.display()
         )));
-    }
-    crate::store::fs_atomic::verify_opened_regular_file_pinned(path, &meta, "Token file").map_err(
-        |e| {
-            if e.error_code == "data_error" {
-                CliError::usage(e.message)
-            } else {
-                e
-            }
-        },
-    )?;
-    unsafe {
-        use std::os::fd::AsRawFd;
-        let flags = libc::fcntl(file.as_raw_fd(), libc::F_GETFL);
-        if flags >= 0 && (flags & libc::O_NONBLOCK) != 0 {
-            let _ = libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK);
-        }
     }
     let mode = meta.permissions().mode() & 0o777;
     if (mode & 0o077) != 0 {
@@ -486,80 +421,49 @@ pub fn read_secrets_from_private_file(path: &Path) -> CliResult<Vec<(String, Opt
     parse_token_lines_from_text(&content, &format!("token file '{}'", path.display()))
 }
 
-/// Read a single secret token from a private (`0600`) regular file.
-pub fn read_secret_from_private_file(path: &Path) -> CliResult<String> {
-    let content = read_private_file_content(path, MAX_SECRET_BYTES)?;
-    let secret = content.trim().to_string();
-    if secret.is_empty() {
-        return Err(CliError::usage(format!(
-            "Token file '{}' is empty.",
-            path.display()
-        )));
-    }
-    Ok(secret)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn rejects_group_readable_and_symlink_token_files() {
+    fn rejects_group_readable_and_leaf_symlink_token_files_while_allowing_symlinked_dir() {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("tok.txt");
         fs::write(&file, "1//synthetic-token\n").unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
 
-        let err = read_secret_from_private_file(&file).unwrap_err();
+        let err = read_secrets_from_private_file(&file).unwrap_err();
         assert!(err.message.contains("chmod 600"));
 
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
         let link = tmp.path().join("link.txt");
         std::os::unix::fs::symlink(&file, &link).unwrap();
-        assert!(read_secret_from_private_file(&link).is_err());
+        assert!(read_secrets_from_private_file(&link).is_err());
 
         assert_eq!(
-            read_secret_from_private_file(&file).unwrap(),
-            "1//synthetic-token"
+            read_secrets_from_private_file(&file).unwrap(),
+            vec![("1//synthetic-token".to_string(), None)]
         );
 
-        // Accidental credential value passed to `--from-file` MUST NOT be echoed!
         let accidental_err =
-            read_secret_from_private_file(Path::new("1//0gAccidentalTokenPassedAsPath"))
+            read_secrets_from_private_file(Path::new("1//0gAccidentalTokenPassedAsPath"))
                 .unwrap_err();
         assert!(!accidental_err
             .message
             .contains("AccidentalTokenPassedAsPath"));
 
-        // Legitimate multi-segment relative paths >= 28 chars MUST succeed (never falsely flagged as secrets)!
-        let rel_base = tmp.path().join("backups/2026-11-19");
-        fs::create_dir_all(&rel_base).unwrap();
-        let long_rel_leaf = rel_base.join("my-private-refresh-tokens-batch.txt");
-        fs::write(&long_rel_leaf, "1//rel-path-ok\n").unwrap();
-        fs::set_permissions(&long_rel_leaf, fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(!crate::error::path_looks_like_accidental_secret(Path::new(
-            "backups/2026-11-19/my-private-refresh-tokens-batch.txt"
-        )));
-        assert!(!crate::error::path_looks_like_accidental_secret(Path::new(
-            "backups/2026-11-19/agy-accounts-export.json"
-        )));
-        assert!(crate::error::path_looks_like_accidental_secret(Path::new(
-            "http://127.0.0.1:54545/oauth-callback?code=4/0AbcSecret&state=xyz"
-        )));
-        assert!(crate::error::path_looks_like_accidental_secret(Path::new(
-            "OpaqueCustomRefreshTokenWithoutSlashes123456"
-        )));
-
-        // Grandparent directory symlink MUST also be rejected!
-        let real_gp = tmp.path().join("real_gp");
-        let real_sub = real_gp.join("sub");
-        fs::create_dir_all(&real_sub).unwrap();
-        let nested_tok = real_sub.join("tok.txt");
-        fs::write(&nested_tok, "1//nested-ok\n").unwrap();
-        fs::set_permissions(&nested_tok, fs::Permissions::from_mode(0o600)).unwrap();
-        let sym_gp = tmp.path().join("sym_gp");
-        std::os::unix::fs::symlink(&real_gp, &sym_gp).unwrap();
-        assert!(read_secret_from_private_file(&sym_gp.join("sub/tok.txt")).is_err());
+        // Legitimate symlinked ancestor directory works cleanly.
+        let real_dir = tmp.path().join("real_dir");
+        fs::create_dir_all(&real_dir).unwrap();
+        let nested = real_dir.join("tok.txt");
+        fs::write(&nested, "1//nested-ok\n").unwrap();
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o600)).unwrap();
+        let sym_dir = tmp.path().join("sym_dir");
+        std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+        assert_eq!(
+            read_secrets_from_private_file(&sym_dir.join("tok.txt")).unwrap(),
+            vec![("1//nested-ok".to_string(), None)]
+        );
     }
 
     #[test]

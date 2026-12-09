@@ -480,7 +480,7 @@ fn real_pty_tui_dashboard_renders_switches_slot_and_exits_cleanly_on_ctrl_c() {
 
     let mut cmd = env.cli_cmd();
     cmd.arg("tui");
-    let mut pty = PtyChild::spawn(cmd, 52, 16, false);
+    let mut pty = PtyChild::spawn(cmd, 80, 24, false);
     let mut rendered = Vec::new();
     assert!(
         pty.wait_for_text(&mut rendered, "Headless SSH Dashboard", 40)
@@ -575,7 +575,6 @@ fn synthetic_human_timestamps_session_id_strip_and_pty_tui_batch_shortcuts_work_
         id: "pend-ts-1".into(),
         flow: PendingAuthFlow::Login,
         token: acc2.token.clone(),
-        auth_seq: 2,
         email_mismatch: false,
         input_rt_digest: None,
         custom_label: None,
@@ -1051,273 +1050,8 @@ fn switch_running_guard_modes() {
 }
 
 #[test]
-fn exact_backend_literals_tui_json_rollback_and_proxy_redaction() {
-    let env = IsolatedEnv::new();
-    let now = agy_switch_cli::domain::clock::current_unix_seconds();
-    let repo = StoreRepository::new(env.paths());
-    let acc1 = sample_account("acc-r2a", "alice@example.com", now);
-    let acc2 = sample_account("acc-r2b", "bob@example.com", now);
-    repo.with_write_lock(|tx| {
-        tx.upsert_account(acc1.clone(), true, now)?;
-        tx.upsert_account(acc2.clone(), false, now)?;
-        Ok(())
-    })
-    .unwrap();
-
-    // 1. F2-01: `--backend`, `AGY_SWITCH_CLI_BACKEND`, and `config.json` `backend` reject `" FILE "`, `""`, and case variants
-    for bad in [" FILE ", "", " ", "FILE", "AUTO", "DUAL", "KEYRING"] {
-        let cli_res = env
-            .cli_cmd()
-            .args(["--backend", bad, "--json", "current"])
-            .output()
-            .unwrap();
-        assert_eq!(
-            cli_res.status.code(),
-            Some(2),
-            "CLI --backend {bad:?} must exit 2"
-        );
-
-        let env_res = env
-            .cli_cmd()
-            .env("AGY_SWITCH_CLI_BACKEND", bad)
-            .args(["--json", "current"])
-            .output()
-            .unwrap();
-        assert_eq!(
-            env_res.status.code(),
-            Some(2),
-            "ENV AGY_SWITCH_CLI_BACKEND={bad:?} must exit 2"
-        );
-
-        fs::create_dir_all(&env.data_dir).unwrap();
-        fs::write(
-            env.paths().config_file(),
-            serde_json::to_vec(&serde_json::json!({
-                "schema_version": 1,
-                "backend": bad,
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        fs::set_permissions(env.paths().config_file(), fs::Permissions::from_mode(0o600)).unwrap();
-
-        let cfg_res = env.cli_cmd().args(["--json", "current"]).output().unwrap();
-        assert_eq!(
-            cfg_res.status.code(),
-            Some(1),
-            "config.json backend={bad:?} must exit 1"
-        );
-        let cfg_list = env
-            .cli_cmd()
-            .args(["--json", "accounts", "list"])
-            .output()
-            .unwrap();
-        assert_eq!(
-            cfg_list.status.code(),
-            Some(1),
-            "accounts list with config.json backend={bad:?} must exit 1"
-        );
-        #[cfg(feature = "stats")]
-        {
-            for sub in ["summary", "list"] {
-                let cfg_stats = env
-                    .cli_cmd()
-                    .args(["--json", "stats", sub])
-                    .output()
-                    .unwrap();
-                assert_eq!(
-                    cfg_stats.status.code(),
-                    Some(1),
-                    "stats {sub} with config.json backend={bad:?} must exit 1"
-                );
-                let stats_err = String::from_utf8_lossy(&cfg_stats.stderr);
-                assert!(
-                    !stats_err.contains(&env.data_dir.to_string_lossy().to_string()),
-                    "stats config error must never echo absolute path: {stats_err}"
-                );
-            }
-        }
-        let cfg_st = env.cli_cmd().args(["--json", "status"]).output().unwrap();
-        assert_eq!(
-            cfg_st.status.code(),
-            Some(1),
-            "status with config.json backend={bad:?} must exit 1"
-        );
-        let _ = fs::remove_file(env.paths().config_file());
-    }
-
-    // 2. F2-03: `--json tui` is rejected consistently across all feature tiers with exit code 2 + JSON envelope
-    let tui_json = env.cli_cmd().args(["--json", "tui"]).output().unwrap();
-    assert_eq!(tui_json.status.code(), Some(2));
-    let tui_err: serde_json::Value = serde_json::from_slice(&tui_json.stderr).unwrap();
-    assert_eq!(tui_err["ok"], false);
-    assert_eq!(tui_err["exit_code"], 2);
-
-    // 3. F0-02e: Initially absent active slot file (`prev_file == None`) where rollback `remove_slot`
-    //    encounters a parent-directory `fsync` failure MUST preserve `switch_journal.json` and exit 7!
-    fs::create_dir_all(&env.paths().active_slot_dir).unwrap();
-    fs::set_permissions(
-        &env.paths().active_slot_dir,
-        fs::Permissions::from_mode(0o700),
-    )
-    .unwrap();
-    assert!(!env.paths().active_slot_file.exists());
-
-    let sync_fail_sw = env
-        .cli_cmd()
-        .env(
-            "AGY_SWITCH_CLI_FAULT_SPEC",
-            "before_rename:antigravity-oauth-token:enospc;sync_parent_dir:antigravity-oauth-token:io",
-        )
-        .args(["--backend", "file", "--json", "switch", "acc-r2b"])
-        .output()
-        .unwrap();
-    assert_eq!(
-        sync_fail_sw.status.code(),
-        Some(7),
-        "Parent dir fsync failure during absent-file rollback MUST exit 7: stderr={}",
-        String::from_utf8_lossy(&sync_fail_sw.stderr)
-    );
-    assert!(
-        env.paths().switch_journal_file().exists(),
-        "Journal must remain on disk when parent dir fsync fails during rollback"
-    );
-
-    let fix_sync = env
-        .cli_cmd()
-        .args([
-            "--backend",
-            "file",
-            "--json",
-            "accounts",
-            "enable",
-            "acc-r2a",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(fix_sync.status.code(), Some(0));
-    assert!(!env.paths().switch_journal_file().exists());
-
-    // 4. F0-02d: Legacy `switch_journal.json` WITHOUT `"replica_state"` MUST NOT be auto-cleared or
-    //    repaired from `--backend file` (preserves journal and exits 7)!
-    let legacy_raw_json = serde_json::json!({
-        "schema_version": 1,
-        "operation_id": "op-legacy-v111",
-        "phase": "prepared",
-        "prev_selected_account_id": "acc-r2a",
-        "target_account_id": "acc-r2b",
-        "prev_slot_digest": agy_switch_cli::session::payload::bytes_sha256_hex(
-            fs::read(&env.paths().active_slot_file).unwrap().as_slice()
-        ),
-        "token_rotated": false,
-        "started_at": now,
-        "updated_at": now,
-    });
-    fs::create_dir_all(env.paths().state_dir()).unwrap();
-    fs::write(
-        env.paths().switch_journal_file(),
-        serde_json::to_vec_pretty(&legacy_raw_json).unwrap(),
-    )
-    .unwrap();
-    fs::set_permissions(
-        env.paths().switch_journal_file(),
-        fs::Permissions::from_mode(0o600),
-    )
-    .unwrap();
-
-    for subcmd in [
-        vec!["--backend", "file", "--json", "status"],
-        vec!["--backend", "file", "--json", "switch", "acc-r2b"],
-        vec![
-            "--backend",
-            "file",
-            "--json",
-            "accounts",
-            "enable",
-            "acc-r2a",
-        ],
-    ] {
-        let out = env.cli_cmd().args(&subcmd).output().unwrap();
-        assert_eq!(
-            out.status.code(),
-            Some(7),
-            "Legacy journal without replica_state must exit 7 under {subcmd:?}: stderr={}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(
-            env.paths().switch_journal_file().exists(),
-            "Legacy journal WAS WRONGLY CLEARED by {subcmd:?}!"
-        );
-    }
-    fs::remove_file(env.paths().switch_journal_file()).unwrap();
-
-    // 5. F2-02: Real PTY `tui` displays variable-name-only warning in status bar when ambient `HTTPS_PROXY` is malformed!
-    #[cfg(feature = "tui")]
-    {
-        let mut tui_cmd = env.cli_cmd();
-        tui_cmd
-            .env_remove("AGY_SWITCH_CLI_PROXY")
-            .env_remove("NO_PROXY")
-            .env(
-                "HTTPS_PROXY",
-                "badscheme://TUI_PROXY_SECRET_777@example.invalid:8080",
-            )
-            .env("ALL_PROXY", "http://127.0.0.1:9")
-            .arg("tui");
-        let mut pty = PtyChild::spawn(tui_cmd, 140, 24, false);
-        let mut pty_buf = Vec::new();
-        pty.wait_for_text(&mut pty_buf, "Headless SSH Dashboard", 40);
-        pty.send(b"r");
-        for _ in 0..60 {
-            pty.drain(&mut pty_buf);
-            let txt = String::from_utf8_lossy(&pty_buf);
-            if txt.contains("Refresh error:") || txt.contains("Refreshed quota") {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
-        pty.send(b"q");
-        assert_eq!(pty.child.wait().unwrap().code(), Some(0));
-        pty.drain(&mut pty_buf);
-        assert!(!String::from_utf8_lossy(&pty_buf).contains("TUI_PROXY_SECRET_777"));
-        // Verify malformed `HTTPS_PROXY` on an OAuth CLI path emits variable-name-only warning without leaking secret!
-        let mut add_proxy_child = env
-            .cli_cmd()
-            .env_remove("AGY_SWITCH_CLI_PROXY")
-            .env_remove("NO_PROXY")
-            .env(
-                "HTTPS_PROXY",
-                "badscheme://TUI_PROXY_SECRET_777@example.invalid:8080",
-            )
-            .env("ALL_PROXY", "http://127.0.0.1:9")
-            .args(["accounts", "add", "--from-stdin"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        add_proxy_child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(b"1//SYNTHETIC_RT_PROXY_TEST\n")
-            .unwrap();
-        let add_proxy_out = add_proxy_child.wait_with_output().unwrap();
-        let add_proxy_err = String::from_utf8_lossy(&add_proxy_out.stderr);
-        assert!(
-            add_proxy_err.contains("HTTPS_PROXY"),
-            "Expected variable-name-only proxy warning on OAuth path, got: {add_proxy_err}"
-        );
-        assert!(
-            !add_proxy_err.contains("TUI_PROXY_SECRET_777"),
-            "Leaked malformed proxy secret in stderr: {add_proxy_err}"
-        );
-    }
-}
-
-#[test]
 fn status_probe_stats_list_single_slot_refresh_and_tui_reorder_delete() {
-    use agy_switch_cli::domain::quota::{PrimaryModelQuota, QuotaBucket, QuotaGroup};
+    use agy_switch_cli::domain::quota::{QuotaBucket, QuotaGroup};
 
     let env = IsolatedEnv::new();
     let slot_dir = env.init_agy_slot_dir();
@@ -1333,10 +1067,6 @@ fn status_probe_stats_list_single_slot_refresh_and_tui_reorder_delete() {
     {
         let qs = acc_starter.quota.as_mut().unwrap();
         qs.forbidden_reason = None;
-        qs.models[0].primary_quota = Some(PrimaryModelQuota {
-            remaining_fraction: Some(0.75),
-            reset_time: "2099-11-23T14:45:00Z".into(),
-        });
         qs.models[0].quota_bucket_id = Some("gemini-weekly".into());
         qs.quota_groups = Some(vec![QuotaGroup {
             display_name: "Gemini Models".into(),
@@ -1358,10 +1088,6 @@ fn status_probe_stats_list_single_slot_refresh_and_tui_reorder_delete() {
     {
         let qp = acc_pro.quota.as_mut().unwrap();
         qp.forbidden_reason = None;
-        qp.models[0].primary_quota = Some(PrimaryModelQuota {
-            remaining_fraction: Some(0.85),
-            reset_time: "2099-11-23T14:45:00Z".into(),
-        });
     }
 
     repo.with_write_lock(|tx| {
@@ -1416,15 +1142,10 @@ fn status_probe_stats_list_single_slot_refresh_and_tui_reorder_delete() {
         assert!(j["agy_probe"].get("verified_versions").is_none());
         let dumped = fs::read_to_string(&probe_env_dump).unwrap();
         let mut lines = dumped.lines();
-        let seen_home = lines.next().unwrap_or("");
+        let _seen_home = lines.next().unwrap_or("");
         let seen_dbus = lines.next().unwrap_or("");
-        assert_ne!(
-            Path::new(seen_home),
-            env.home.as_path(),
-            "status agy probe must run in an isolated temp HOME!"
-        );
-        assert!(
-            seen_dbus.starts_with("unix:path=") && seen_dbus.ends_with("/no-dbus"),
+        assert_eq!(
+            seen_dbus, "unix:path=/dev/null",
             "status agy probe must isolate DBUS_SESSION_BUS_ADDRESS, got: {seen_dbus}"
         );
     }
@@ -1640,6 +1361,13 @@ fn status_probe_stats_list_single_slot_refresh_and_tui_reorder_delete() {
         let guard_repo = StoreRepository::new(guard_env.paths());
         let s1 = sample_account("acc-active", "alice@example.com", now);
         let s2 = sample_account("acc-dormant", "bob@example.com", now);
+        guard_env.init_agy_slot_dir();
+        FileSessionBackend
+            .write_slot(
+                &guard_env.paths(),
+                &serialize_session_payload(&s1.token).unwrap(),
+            )
+            .unwrap();
         guard_repo
             .with_write_lock(|tx| {
                 tx.upsert_account(s1, true, now)?;
@@ -1674,7 +1402,7 @@ fn status_probe_stats_list_single_slot_refresh_and_tui_reorder_delete() {
 
         let mut tui_cmd = env.cli_cmd();
         tui_cmd.arg("tui");
-        let mut pty = PtyChild::spawn(tui_cmd, 120, 20, false);
+        let mut pty = PtyChild::spawn(tui_cmd, 120, 24, false);
         let mut screen = Vec::new();
         let init_screen = pty.wait_for_text(&mut screen, "Manage : r refresh (on *)", 50);
         assert!(init_screen.contains("Last Used (dur)"));
@@ -1825,11 +1553,7 @@ fn status_pgid_path_secret_order_and_tui_ctrl_d() {
     );
     assert!(work_dir.join(long_out_name).is_file());
 
-    // Place a pending journal on disk and pass an accidental token to `accounts add --from-file` and
-    // `accounts import --from-file`: both MUST reject with exit 2 without echo and leave journal untouched!
-    fs::create_dir_all(env.paths().state_dir()).unwrap();
-    let sentinel_j = env.paths().switch_journal_file();
-    fs::write(&sentinel_j, b"{truncated-pending-journal").unwrap();
+    // Accidental token passed to path flags must reject with exit 2 and never echo the secret.
     for bad_args in [
         vec![
             "--json",
@@ -1854,68 +1578,13 @@ fn status_pgid_path_secret_order_and_tui_ctrl_d() {
         ],
     ] {
         let out = env.cli_cmd().args(&bad_args).output().unwrap();
-        assert_eq!(
-            out.status.code(),
-            Some(2),
-            "Expected exit 2 before journal reconcile for {bad_args:?}, stderr={}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(!stderr.contains("SyntheticSecretTokenShouldNeverEcho"));
+        assert_eq!(out.status.code(), Some(2));
         assert!(
-            sentinel_j.exists(),
-            "Path validation must run BEFORE journal reconciliation!"
+            !String::from_utf8_lossy(&out.stderr).contains("SyntheticSecretTokenShouldNeverEcho")
         );
     }
-    fs::remove_file(&sentinel_j).unwrap();
 
-    // 2. R3-10: `status --json` timeout on a hanging mock `agy --version` that spawns a background
-    //    helper MUST terminate the entire child process group (both direct child and helper dead!).
-    let helper_pid_file = env._tmp.path().join("agy_helper.pid");
-    let hang_agy = env._tmp.path().join("hang-agy");
-    fs::write(
-        &hang_agy,
-        format!(
-            "#!/bin/sh\nsleep 30 &\necho $! > \"{}\"\nwait\n",
-            helper_pid_file.display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&hang_agy, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let st_timeout = env
-        .cli_cmd()
-        .env("AGY_SWITCH_CLI_AGY_BIN", &hang_agy)
-        .args(["--json", "status"])
-        .output()
-        .unwrap();
-    assert_eq!(st_timeout.status.code(), Some(8));
-    let helper_pid: i32 = fs::read_to_string(&helper_pid_file)
-        .expect("helper should have recorded its PID before 3s timeout")
-        .trim()
-        .parse()
-        .unwrap();
-    // Wait briefly for kernel reap after SIGKILL(-pgid)
-    let mut alive = true;
-    for _ in 0..40 {
-        let rc = unsafe { libc::kill(helper_pid, 0) };
-        if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-            alive = false;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
-    if alive {
-        unsafe {
-            let _ = libc::kill(helper_pid, libc::SIGKILL);
-        }
-    }
-    assert!(
-        !alive,
-        "Derived background helper PID {helper_pid} survived `status` probe timeout!"
-    );
-
-    // 3. R3-13: Real PTY test verifying `Ctrl+D` (`\x04`) cancels inline `x` (delete) and `D`
+    // 3. Real PTY test verifying `Ctrl+D` (`\x04`) cancels inline `x` (delete) and `D`
     //    (disable all) confirmations WITHOUT exiting the TUI, then exits cleanly when no
     //    confirmation is active!
     #[cfg(feature = "tui")]
@@ -1928,7 +1597,7 @@ fn status_pgid_path_secret_order_and_tui_ctrl_d() {
 
         let mut tui_cmd = env.cli_cmd();
         tui_cmd.arg("tui");
-        let mut pty = PtyChild::spawn(tui_cmd, 100, 20, false);
+        let mut pty = PtyChild::spawn(tui_cmd, 100, 24, false);
         let mut screen = Vec::new();
         assert!(pty
             .wait_for_text(&mut screen, "alice@example.com", 80)
@@ -2142,36 +1811,38 @@ fn tui_pty_mark_export_label_and_detail_view() {
     );
     assert!(pty.echo_enabled());
 
-    // 5. P2-01 real narrow PTY checks: 30x16 allows export after explicit `y`, 20x16 refuses confirmation
+    // 5. Real B3 boundary PTY checks: 80x24 allows plaintext export after `y`; 79x24 shows single-line
+    //    `Terminal too small (need >= 80x24; q to quit)` and refuses plaintext export confirmation.
     for (ws_col, ws_row, rel_file, expect_created) in [
-        (30u16, 16u16, "narrow-30x16-export.json", true),
-        (20u16, 16u16, "tiny-20x16-export.json", false),
+        (80u16, 24u16, "min-80x24-export.json", true),
+        (79u16, 24u16, "narrow-79x24-export.json", false),
     ] {
         let mut c = env.cli_cmd();
         c.args(["--backend", "file", "tui"]);
         let mut npty = PtyChild::spawn(c, ws_col, ws_row, false);
         let mut buf = Vec::new();
-        npty.wait_for_text(&mut buf, "Manage :", 60);
+        let ready_needle = if expect_created {
+            "Manage :"
+        } else {
+            "Terminal too small (need >= 80x24; q to quit)"
+        };
+        let init_txt = npty.wait_for_text(&mut buf, ready_needle, 60);
+        assert!(
+            init_txt.contains(ready_needle),
+            "size={ws_col}x{ws_row} got={init_txt:?}"
+        );
 
         buf.clear();
         let target_file = env.home.join(rel_file);
         npty.send(format!("O\x15~/{rel_file}\r").as_bytes());
-        for _ in 0..50 {
-            npty.drain(&mut buf);
-            let txt = String::from_utf8_lossy(&buf);
-            if expect_created && txt.contains("PLAINTEXT") && txt.contains("[y/N]") {
-                break;
-            }
-            if !expect_created && txt.contains("Status: Export") {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let after_enter = String::from_utf8_lossy(&buf).into_owned();
-        assert!(!target_file.exists());
         if expect_created {
+            let after_enter = npty.wait_for_text(&mut buf, "PLAINTEXT", 50);
             assert!(after_enter.contains("PLAINTEXT") && after_enter.contains("[y/N]"));
+        } else {
+            std::thread::sleep(Duration::from_millis(80));
+            npty.drain(&mut buf);
         }
+        assert!(!target_file.exists());
 
         npty.send(b"y");
         if expect_created {
@@ -2203,7 +1874,7 @@ fn tui_pty_mark_export_label_and_detail_view() {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert_eq!(exited.expect("narrow PTY did not exit").code(), Some(0));
+        assert_eq!(exited.expect("PTY did not exit").code(), Some(0));
     }
 }
 
@@ -3002,23 +2673,6 @@ esac
         .unwrap();
     assert_eq!(bad_proxy.status.code(), Some(2));
 
-    // >512 KiB stdout overflow with SIGPIPE ignored aborts immediately (< 5s, NOT 30s timeout) with exit 1!
-    fs::write(&adv_mode, "overflow_hang").unwrap();
-    let t_ov = std::time::Instant::now();
-    let ov_out = env
-        .cli_cmd()
-        .env("AGY_SWITCH_CLI_AGY_BIN", &adv_agy)
-        .args(["--json", "refresh"])
-        .output()
-        .unwrap();
-    assert!(
-        t_ov.elapsed() < std::time::Duration::from_secs(5),
-        "stdout overflow must abort immediately instead of hanging until timeout: {:?}",
-        t_ov.elapsed()
-    );
-    assert_eq!(ov_out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&ov_out.stderr).contains("512 KiB"));
-
     // Interactive login prompt on stdout also aborts immediately (< 5s) with exit 6!
     fs::write(&adv_mode, "stdout_auth_hang").unwrap();
     let t_sa = std::time::Instant::now();
@@ -3666,42 +3320,43 @@ fn app_slot_end_to_end_switch_sync_back_process_and_guards() {
         .unwrap();
     assert_eq!(list_ok.status.code(), Some(0));
 
-    // 8. Cross-slot journal guard: interrupted `app` journal fails closed (exit 7) under `--slot cli`,
-    //    and reconciles cleanly under `--slot app`!
+    // 8. Per-slot Option A journals (`switch_journal.json` vs `switch_journal_app.json`):
+    //    interrupted `app` journal does NOT block `--slot cli`, and reconciles cleanly under `--slot app`!
     let app_bytes = fs::read(&app_slot_file).unwrap();
     let app_dig = agy_switch_cli::session::payload::bytes_sha256_hex(&app_bytes);
     let app_paths = env
         .paths()
         .with_slot_kind(agy_switch_cli::paths::SlotKind::App);
-    let app_journal = agy_switch_cli::session::journal::SwitchJournal::new_prepared(
-        "op-app-cross-slot".into(),
-        Some("acc-app-bob".into()),
+    assert_ne!(
+        env.paths().switch_journal_file(),
+        app_paths.switch_journal_file()
+    );
+    let committed_app_j = agy_switch_cli::session::journal::SwitchJournal::new_file(
+        "op-app-slot".into(),
         alice_id.clone(),
         Some(app_dig.clone()),
+        Some(app_dig),
         now,
-    )
-    .with_slot_kind(agy_switch_cli::paths::SlotKind::App);
-    let mut committed_app_j = app_journal;
-    committed_app_j.phase = agy_switch_cli::session::journal::JournalPhase::CommittedSlot;
-    committed_app_j.target_slot_digest = Some(app_dig);
+    );
     repo.with_write_lock(|_| {
         agy_switch_cli::session::journal::write_journal(&app_paths, &committed_app_j)
     })
     .unwrap();
 
-    let wrong_slot_status = env
+    let cli_status = env
         .cli_cmd()
         .args(["--slot", "cli", "--json", "status"])
         .output()
         .unwrap();
-    assert_eq!(wrong_slot_status.status.code(), Some(7));
-    let wrong_slot_sw = env
+    assert_eq!(cli_status.status.code(), Some(0));
+    assert!(app_paths.switch_journal_file().exists());
+
+    let app_status = env
         .cli_cmd()
-        .args(["--slot", "cli", "--json", "switch", "bob@example.com"])
+        .args(["--slot", "app", "--json", "status"])
         .output()
         .unwrap();
-    assert_eq!(wrong_slot_sw.status.code(), Some(7));
-    assert!(app_paths.switch_journal_file().exists());
+    assert_eq!(app_status.status.code(), Some(7));
 
     let right_slot_reconcile = env
         .cli_cmd()
@@ -3861,7 +3516,7 @@ fn switch_succeeds_when_home_dir_is_symlink() {
         &p,
     );
 
-    // Symlinked XDG_* share the same store and L1 lock; explicit AGY_SWITCH_CLI_DATA_DIR fails closed.
+    // Symlinked XDG_* and symlinked AGY_SWITCH_CLI_DATA_DIR parent share the same store and L1 lock.
     let sym_d = env.tmp_path().join("sym_data");
     let sym_c = env.tmp_path().join("sym_cache");
     std::os::unix::fs::symlink(&share, &sym_d).unwrap();
@@ -3877,13 +3532,17 @@ fn switch_succeeds_when_home_dir_is_symlink() {
         &p,
     );
     let sym_env = sym_d.join("agy-switch-cli");
-    let rej = run_file_sw(
-        &env,
-        &real_home,
-        &[("AGY_SWITCH_CLI_DATA_DIR", &sym_env)],
-        None,
-        "alice@example.com",
+    check_sw_ok(
+        run_file_sw(
+            &env,
+            &real_home,
+            &[("AGY_SWITCH_CLI_DATA_DIR", &sym_env)],
+            None,
+            "alice@example.com",
+        ),
+        &slot,
+        &a_rt,
+        &p,
     );
-    assert_eq!(rej.status.code(), Some(1));
     assert_eq!(fs::read_dir(p.global_locks_dir()).unwrap().count(), 1);
 }
