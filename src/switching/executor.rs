@@ -347,7 +347,7 @@ pub fn preview_switch_dry_run(
 
     if replicas.uses_file && matches!(replicas.file, SlotInspectState::Uninitialized) {
         return Err(CliError::env_not_ready(
-            "agy_uninitialized",
+            crate::error::codes::AGY_UNINITIALIZED,
             format!(
                 "No initialized {} session directory found at '{}'.",
                 paths.slot_kind.display_name(),
@@ -472,7 +472,6 @@ pub fn execute_switch_with_slot_lock(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_switch_with_slot_lock_and_guard(
     slot_lock: &ActiveSlotLock,
     repo: &StoreRepository,
@@ -571,7 +570,7 @@ pub(crate) fn execute_switch_with_slot_lock_and_guard(
 
 fn missing_scopes_error(target: &AccountRecord, missing: &[String]) -> CliError {
     CliError::auth(
-        "scope_reauth_required",
+        crate::error::codes::SCOPE_REAUTH_REQUIRED,
         format!(
             "Account '{}' ({}) lacks required OAuth scope(s) ({}). Token refresh cannot upgrade scopes (RFC 6749 §6); run `agy-switch-cli auth reauthorize {}`.",
             target.id,
@@ -632,7 +631,7 @@ pub(crate) fn validate_target_usable(target: &AccountRecord) -> CliResult<()> {
     if target.disabled {
         return match target.disabled_code {
             Some(DisableReasonCode::ScopeReauthRequired) => Err(CliError::auth(
-                "scope_reauth_required",
+                crate::error::codes::SCOPE_REAUTH_REQUIRED,
                 format!(
                     "Account '{}' ({}) lacks required OAuth scopes (token refresh cannot upgrade scopes). Run `agy-switch-cli auth reauthorize {}`.",
                     target.id, target.email, target.id

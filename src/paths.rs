@@ -423,14 +423,7 @@ pub fn normalize_components(path: &Path) -> PathBuf {
     out
 }
 
-pub fn hex_encode(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write;
-        let _ = write!(&mut s, "{b:02x}");
-    }
-    s
-}
+pub use crate::domain::hex_encode;
 
 #[cfg(test)]
 mod tests {

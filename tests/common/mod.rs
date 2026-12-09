@@ -1025,32 +1025,33 @@ pub mod stats_fixture {
         conn
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn make_gen_blob(
-        in_t: u64,
-        cache_t: u64,
-        out_t: u64,
-        ts: u64,
-        ttft_s: u64,
-        stream_s: u64,
-        model_id: &[u8],
-        display_name: &[u8],
-    ) -> Vec<u8> {
+    pub struct GenBlobSpec<'a> {
+        pub in_t: u64,
+        pub cache_t: u64,
+        pub out_t: u64,
+        pub ts: u64,
+        pub ttft_s: u64,
+        pub stream_s: u64,
+        pub model_id: &'a [u8],
+        pub display_name: &'a [u8],
+    }
+
+    pub fn make_gen_blob(s: GenBlobSpec<'_>) -> Vec<u8> {
         let usage = [
-            pb_v(1, in_t),
-            pb_v(3, out_t),
-            pb_v(5, cache_t),
-            pb_v(10, out_t),
+            pb_v(1, s.in_t),
+            pb_v(3, s.out_t),
+            pb_v(5, s.cache_t),
+            pb_v(10, s.out_t),
         ]
         .concat();
-        let timing = pb_b(4, &pb_v(1, ts));
+        let timing = pb_b(4, &pb_v(1, s.ts));
         let wrapped = [
             pb_b(4, &usage),
             pb_b(9, &timing),
-            pb_b(11, &pb_v(1, ttft_s)),
-            pb_b(12, &pb_v(1, stream_s)),
-            pb_b(19, model_id),
-            pb_b(21, display_name),
+            pb_b(11, &pb_v(1, s.ttft_s)),
+            pb_b(12, &pb_v(1, s.stream_s)),
+            pb_b(19, s.model_id),
+            pb_b(21, s.display_name),
         ]
         .concat();
         pb_b(1, &wrapped)

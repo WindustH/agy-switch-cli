@@ -270,7 +270,7 @@ pub fn write_atomic_durable_create_new(target: &Path, content: &[u8]) -> CliResu
             fsync_dir(parent_dir)
         }
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(CliError::io(
-            "target_already_exists",
+            crate::error::codes::TARGET_ALREADY_EXISTS,
             format!("Target '{}' already exists.", target.display()),
         )),
         Err(e) if matches!(e.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOSYS)) => {
@@ -283,7 +283,7 @@ pub fn write_atomic_durable_create_new(target: &Path, content: &[u8]) -> CliResu
                 .map_err(|err| {
                     if err.kind() == io::ErrorKind::AlreadyExists {
                         CliError::io(
-                            "target_already_exists",
+                            crate::error::codes::TARGET_ALREADY_EXISTS,
                             format!("Target '{}' already exists.", target.display()),
                         )
                     } else {

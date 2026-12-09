@@ -160,7 +160,7 @@ impl FileSessionBackend {
                 paths.active_slot_dir.display()
             ))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(CliError::env_not_ready(
-                "agy_uninitialized",
+                crate::error::codes::AGY_UNINITIALIZED,
                 if paths.slot_kind.is_app() {
                     format!(
                         "No initialized Antigravity App session directory found at '{}'. Launch Antigravity App once to initialize its directory before switching accounts.",
@@ -208,8 +208,12 @@ impl CredentialBackend for FileSessionBackend {
                 Err(reason) => SlotInspectState::Corrupt(reason),
             },
             Ok(None) => SlotInspectState::AbsentInInitializedDir,
-            Err(e) if e.error_code == "agy_uninitialized" => SlotInspectState::Uninitialized,
-            Err(e) if e.error_code == "data_error" => SlotInspectState::Corrupt(e.message),
+            Err(e) if e.is_code(crate::error::codes::AGY_UNINITIALIZED) => {
+                SlotInspectState::Uninitialized
+            }
+            Err(e) if e.is_code(crate::error::codes::DATA_ERROR) => {
+                SlotInspectState::Corrupt(e.message)
+            }
             Err(e) => SlotInspectState::Unverified(e.message),
         }
     }
@@ -901,7 +905,9 @@ mod keyring_impl {
                 Err(reason) => (SlotInspectState::Corrupt(reason), false),
             },
             Ok((None, false, _)) => (SlotInspectState::AbsentInInitializedDir, true),
-            Err(e) if e.error_code == "data_error" => (SlotInspectState::Corrupt(e.message), false),
+            Err(e) if e.is_code(crate::error::codes::DATA_ERROR) => {
+                (SlotInspectState::Corrupt(e.message), false)
+            }
             Err(e) => (SlotInspectState::Unverified(e.message), false),
         }
     }

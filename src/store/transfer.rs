@@ -113,7 +113,7 @@ pub fn import_transfer_bundle_file(
     }
     let bytes = read_regular_file_bounded(bundle_path, MAX_STORE_FILE_BYTES, "Import file")
         .map_err(|e| {
-            if e.error_code == "data_error" {
+            if e.is_code(crate::error::codes::DATA_ERROR) {
                 CliError::usage(e.message)
             } else {
                 e
@@ -514,7 +514,7 @@ pub fn export_transfer_bundle_file(
     if overwrite {
         write_atomic_durable(output_path, &bytes)?;
     } else if let Err(e) = write_atomic_durable_create_new(output_path, &bytes) {
-        if e.error_code == "target_already_exists" {
+        if e.is_code(crate::error::codes::TARGET_ALREADY_EXISTS) {
             return Err(CliError::usage(format!(
                 "Export output '{}' already exists. Pass `--overwrite` to overwrite.",
                 output_path.display()

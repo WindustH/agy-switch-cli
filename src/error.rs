@@ -22,6 +22,17 @@ impl ExitCode {
     }
 }
 
+/// Machine-readable error codes inspected by internal control-flow branches.
+pub mod codes {
+    pub const DATA_ERROR: &str = "data_error";
+    pub const TARGET_ALREADY_EXISTS: &str = "target_already_exists";
+    pub const AGY_UNINITIALIZED: &str = "agy_uninitialized";
+    pub const STALE_ROTATED_REFRESH_TOKEN: &str = "stale_rotated_refresh_token";
+    pub const SCOPE_REAUTH_REQUIRED: &str = "scope_reauth_required";
+    pub const OAUTH_STATE_MISMATCH: &str = "oauth_state_mismatch";
+    pub const MISSING_OR_DUPLICATE_STATE: &str = "missing_or_duplicate_state";
+}
+
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("{message}")]
 pub struct CliError {
@@ -51,8 +62,12 @@ impl CliError {
         self
     }
 
+    pub fn is_code(&self, code: &str) -> bool {
+        self.error_code == code
+    }
+
     pub fn data(message: impl Into<String>) -> Self {
-        Self::new(ExitCode::GeneralOrDataError, "data_error", message)
+        Self::new(ExitCode::GeneralOrDataError, codes::DATA_ERROR, message)
     }
 
     pub fn io(error_code: impl Into<String>, message: impl Into<String>) -> Self {

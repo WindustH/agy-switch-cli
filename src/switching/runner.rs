@@ -1,4 +1,3 @@
-use crate::cli::dto::terminal_text;
 use crate::domain::account::{AccountRecord, RuntimeState};
 use crate::domain::clock::{AnchoredClock, Clock};
 use crate::error::{CliError, CliResult};
@@ -14,6 +13,7 @@ use crate::store::repository::{StoreRepository, StoreSnapshot};
 use crate::switching::executor::{
     enforce_required_scopes, execute_switch, validate_target_usable, SwitchOptions,
 };
+use crate::terminal::terminal_text;
 use crate::transport::user_agent::resolve_agy_executable;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;

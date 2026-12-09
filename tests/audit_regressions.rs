@@ -8,7 +8,7 @@ use agy_switch_cli::oauth::flow::{
 };
 use agy_switch_cli::oauth::refresh::{
     bootstrap_and_persist_refresh_token, complete_login_exchange_locked,
-    complete_reauthorize_exchange_locked,
+    complete_reauthorize_exchange_locked, OAuthRuntime,
 };
 use agy_switch_cli::oauth::registry::OAuthClientRegistry;
 use agy_switch_cli::paths::HeadlessPaths;
@@ -167,10 +167,7 @@ async fn issued_token_survives_userinfo_interruption_on_login_and_reauthorize() 
     };
     {
         let mut fut = Box::pin(bootstrap_and_persist_refresh_token(
-            &repo,
-            &tr1,
-            &oauth_ep,
-            &reg,
+            OAuthRuntime::new(&repo, &tr1, &oauth_ep, &reg),
             "1//EXISTING_BEFORE_ADD",
             None,
             None,
@@ -199,10 +196,7 @@ async fn issued_token_survives_userinfo_interruption_on_login_and_reauthorize() 
     };
     {
         let mut fut = Box::pin(bootstrap_and_persist_refresh_token(
-            &repo,
-            &tr2,
-            &oauth_ep,
-            &reg,
+            OAuthRuntime::new(&repo, &tr2, &oauth_ep, &reg),
             "1//BRAND_NEW_INPUT_RT",
             None,
             Some("My Label"),
@@ -231,10 +225,7 @@ async fn issued_token_survives_userinfo_interruption_on_login_and_reauthorize() 
         json!({"email": "newuser@example.invalid", "name": "New User"}),
     ))]);
     let (resumed_acc, created) = bootstrap_and_persist_refresh_token(
-        &repo,
-        &resume_mock,
-        &fast_oauth(),
-        &reg,
+        OAuthRuntime::new(&repo, &resume_mock, &fast_oauth(), &reg),
         "1//BRAND_NEW_INPUT_RT",
         None,
         Some("My Label"),
@@ -261,10 +252,7 @@ async fn issued_token_survives_userinfo_interruption_on_login_and_reauthorize() 
     };
     {
         let mut fut = Box::pin(complete_reauthorize_exchange_locked(
-            &repo,
-            &tr3,
-            &oauth_ep,
-            &reg,
+            OAuthRuntime::new(&repo, &tr3, &oauth_ep, &reg),
             &target_before_reauth,
             &session,
             "4/reauth-code",
@@ -290,10 +278,7 @@ async fn issued_token_survives_userinfo_interruption_on_login_and_reauthorize() 
     };
     {
         let mut fut = Box::pin(complete_login_exchange_locked(
-            &repo,
-            &tr4,
-            &oauth_ep,
-            &reg,
+            OAuthRuntime::new(&repo, &tr4, &oauth_ep, &reg),
             &session,
             "4/login-code",
             None,
@@ -358,10 +343,12 @@ async fn error_channels_non_utf8_argv_and_http_debug_redact_secrets() {
         json!({"error": "1//lowercase_oauth_secret_98765\x1b[31m"}),
     ))]);
     let oauth_err = bootstrap_and_persist_refresh_token(
-        &repo,
-        &mock_unknown_oauth,
-        &fast_oauth(),
-        &OAuthClientRegistry::parse_from_raw(None, None),
+        OAuthRuntime::new(
+            &repo,
+            &mock_unknown_oauth,
+            &fast_oauth(),
+            &OAuthClientRegistry::parse_from_raw(None, None),
+        ),
         "1//RT_ERR",
         None,
         None,
@@ -1110,10 +1097,7 @@ async fn stale_rt_client_binding_overwrite_disable_recovery_and_pending_lifecycl
     // and ZERO network requests (never sending `1//RT_V2` to `other_client`)!
     let zero_net = MockTransport::default();
     let stale_err = bootstrap_and_persist_refresh_token(
-        &repo,
-        &zero_net,
-        &fast_oauth(),
-        &reg,
+        OAuthRuntime::new(&repo, &zero_net, &fast_oauth(), &reg),
         "1//RT_V1",
         Some("other_client"),
         Some("Hijack Label"),
@@ -1127,10 +1111,7 @@ async fn stale_rt_client_binding_overwrite_disable_recovery_and_pending_lifecycl
 
     // Passing live `1//RT_V2` with conflicting `--client other_client` MUST fail with `oauth_client_mismatch`!
     let mismatch_err = bootstrap_and_persist_refresh_token(
-        &repo,
-        &zero_net,
-        &fast_oauth(),
-        &reg,
+        OAuthRuntime::new(&repo, &zero_net, &fast_oauth(), &reg),
         "1//RT_V2",
         Some("other_client"),
         None,
@@ -1210,10 +1191,7 @@ async fn stale_rt_client_binding_overwrite_disable_recovery_and_pending_lifecycl
         ))
     });
     assert!(complete_login_exchange_locked(
-        &repo,
-        &fail_userinfo,
-        &fast_oauth(),
-        &reg,
+        OAuthRuntime::new(&repo, &fail_userinfo, &fast_oauth(), &reg),
         &session,
         "4/one-time-login-code",
         Some("Recovered Login"),
@@ -1255,10 +1233,7 @@ async fn stale_rt_client_binding_overwrite_disable_recovery_and_pending_lifecycl
         ))
     });
     bootstrap_and_persist_refresh_token(
-        &repo,
-        &ok_unrelated,
-        &fast_oauth(),
-        &reg,
+        OAuthRuntime::new(&repo, &ok_unrelated, &fast_oauth(), &reg),
         "1//RT_UNRELATED_INPUT",
         None,
         None,

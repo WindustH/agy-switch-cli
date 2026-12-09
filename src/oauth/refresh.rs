@@ -61,7 +61,7 @@ impl OAuthError {
                 ),
             ),
             OAuthErrorKind::InsufficientScope => CliError::auth(
-                "scope_reauth_required",
+                crate::error::codes::SCOPE_REAUTH_REQUIRED,
                 format!(
                     "{summary} Token refresh cannot upgrade scopes (RFC 6749 §6); run `agy-switch-cli auth reauthorize <ID|EMAIL>`."
                 ),
@@ -359,7 +359,7 @@ pub async fn fetch_userinfo(
             && response_indicates_insufficient_scope(&resp)
         {
             return Err(CliError::auth(
-                "scope_reauth_required",
+                crate::error::codes::SCOPE_REAUTH_REQUIRED,
                 format!(
                     "Userinfo endpoint rejected access token due to insufficient OAuth scopes (HTTP {}). Run `agy-switch-cli auth reauthorize <ID|EMAIL>`.",
                     resp.status
@@ -503,7 +503,7 @@ fn wrap_unpersisted_token_exchange_error(
     refresh_token_rotated: bool,
 ) -> CliError {
     if persist_err.exit_code == crate::error::ExitCode::LockBusyOrConflict
-        && persist_err.error_code == "stale_rotated_refresh_token"
+        && persist_err.is_code(crate::error::codes::STALE_ROTATED_REFRESH_TOKEN)
     {
         return persist_err;
     }
@@ -535,15 +535,49 @@ fn save_pending_or_unpersisted(
         .map_err(|e| wrap_unpersisted_token_exchange_error(e, was_rotated))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Shared borrowed dependencies for OAuth token exchange, refresh, and persistence workflows.
+#[derive(Clone, Copy)]
+pub struct OAuthRuntime<'a> {
+    pub repo: &'a StoreRepository,
+    pub transport: &'a dyn HttpTransport,
+    pub endpoints: &'a OAuthEndpoints,
+    pub registry: &'a OAuthClientRegistry,
+}
+
+impl<'a> OAuthRuntime<'a> {
+    pub fn new(
+        repo: &'a StoreRepository,
+        transport: &'a dyn HttpTransport,
+        endpoints: &'a OAuthEndpoints,
+        registry: &'a OAuthClientRegistry,
+    ) -> Self {
+        Self {
+            repo,
+            transport,
+            endpoints,
+            registry,
+        }
+    }
+}
+
+struct PendingBindMeta<'a> {
+    pending_id: &'a str,
+    superseded_digests: &'a [String],
+    custom_label: Option<&'a str>,
+    missing_scopes: &'a [String],
+}
+
+struct ReauthBindMeta<'a> {
+    missing: &'a [String],
+    extra_superseded: &'a [String],
+    from_resume: bool,
+}
+
 fn bind_pending_account(
     repo: &StoreRepository,
-    pending_id: &str,
-    superseded_digests: &[String],
+    meta: PendingBindMeta<'_>,
     token: TokenRecord,
     user_info: &UserInfo,
-    custom_label: Option<&str>,
-    missing_scopes: &[String],
     now_unix: i64,
 ) -> CliResult<(AccountRecord, bool)> {
     let mut record = AccountRecord::new(
@@ -552,39 +586,41 @@ fn bind_pending_account(
         token,
         now_unix,
     );
-    for dig in superseded_digests {
+    for dig in meta.superseded_digests {
         record.record_superseded_digest(dig);
     }
     record.name = user_info.display_name();
-    record.custom_label = trim_non_empty(custom_label);
-    if !missing_scopes.is_empty() {
+    record.custom_label = trim_non_empty(meta.custom_label);
+    if !meta.missing_scopes.is_empty() {
         record.disabled = true;
         record.disabled_code = Some(DisableReasonCode::ScopeReauthRequired);
         record.disabled_detail = Some(format!(
             "Authorization missing required scope(s): {}",
-            missing_scopes.join(", ")
+            meta.missing_scopes.join(", ")
         ));
         record.disabled_at = Some(now_unix);
     }
     repo.with_write_lock(|tx| {
         let res = tx.upsert_account(record, true, now_unix)?;
-        tx.remove_pending_auth(pending_id)?;
+        tx.remove_pending_auth(meta.pending_id)?;
         Ok(res)
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn refresh_existing_account_for_add(
-    repo: &StoreRepository,
-    transport: &dyn HttpTransport,
-    endpoints: &OAuthEndpoints,
-    registry: &OAuthClientRegistry,
+    rt: OAuthRuntime<'_>,
     existing_acc: &AccountRecord,
     rt_trimmed: &str,
     explicit_client_key: Option<&str>,
     custom_label: Option<&str>,
     clock: &AnchoredClock,
 ) -> CliResult<(AccountRecord, bool)> {
+    let OAuthRuntime {
+        repo,
+        transport,
+        endpoints,
+        registry,
+    } = rt;
     let existing_id = existing_acc.id.as_str();
     if let (Some(bound_key), Some(exp_key)) = (
         existing_acc.token.oauth_client_key.as_deref(),
@@ -644,7 +680,7 @@ async fn refresh_existing_account_for_add(
     let missing = registry.missing_required_scopes(&saved_acc.token);
     if !missing.is_empty() {
         let scope_err = CliError::auth(
-            "scope_reauth_required",
+            crate::error::codes::SCOPE_REAUTH_REQUIRED,
             format!(
                 "Account '{}' ({}) lacks required OAuth scope(s) ({}). Refreshing a token cannot upgrade scopes (RFC 6749 §6); run `agy-switch-cli auth reauthorize {}`.",
                 saved_acc.id,
@@ -667,9 +703,7 @@ async fn refresh_existing_account_for_add(
     }
 
     let u = fetch_userinfo_or_disable_scope(
-        repo,
-        transport,
-        endpoints,
+        rt,
         existing_id,
         &saved_acc.token.access_token,
         "Userinfo endpoint rejected token due to insufficient scopes.",
@@ -688,21 +722,18 @@ async fn refresh_existing_account_for_add(
     Ok((saved_acc, false))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn fetch_userinfo_or_disable_scope(
-    repo: &StoreRepository,
-    transport: &dyn HttpTransport,
-    endpoints: &OAuthEndpoints,
+    rt: OAuthRuntime<'_>,
     account_id: &str,
     access_token: &str,
     reason: &str,
     clock: &AnchoredClock,
 ) -> CliResult<UserInfo> {
-    match fetch_userinfo(transport, endpoints, access_token).await {
+    match fetch_userinfo(rt.transport, rt.endpoints, access_token).await {
         Ok(u) => Ok(u),
-        Err(err) if err.error_code == "scope_reauth_required" => {
+        Err(err) if err.is_code(crate::error::codes::SCOPE_REAUTH_REQUIRED) => {
             Err(persist_disable_or_report_io_error(
-                repo,
+                rt.repo,
                 account_id,
                 DisableReasonCode::ScopeReauthRequired,
                 reason.into(),
@@ -714,12 +745,8 @@ async fn fetch_userinfo_or_disable_scope(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn finalize_new_pending_account(
-    repo: &StoreRepository,
-    transport: &dyn HttpTransport,
-    endpoints: &OAuthEndpoints,
-    registry: &OAuthClientRegistry,
+    rt: OAuthRuntime<'_>,
     pending_id: &str,
     superseded_digests: &[String],
     token: TokenRecord,
@@ -727,18 +754,20 @@ async fn finalize_new_pending_account(
     is_login: bool,
     clock: &AnchoredClock,
 ) -> CliResult<(AccountRecord, bool)> {
-    let missing = registry.missing_required_scopes(&token);
+    let missing = rt.registry.missing_required_scopes(&token);
     let joined = missing.join(", ");
-    match fetch_userinfo(transport, endpoints, &token.access_token).await {
+    match fetch_userinfo(rt.transport, rt.endpoints, &token.access_token).await {
         Ok(user_info) => {
             let (saved, created) = bind_pending_account(
-                repo,
-                pending_id,
-                superseded_digests,
+                rt.repo,
+                PendingBindMeta {
+                    pending_id,
+                    superseded_digests,
+                    custom_label,
+                    missing_scopes: &missing,
+                },
                 token,
                 &user_info,
-                custom_label,
-                &missing,
                 clock.now_unix(),
             )?;
             if !missing.is_empty() {
@@ -757,14 +786,14 @@ async fn finalize_new_pending_account(
                     "`."
                 };
                 return Err(CliError::auth(
-                    "scope_reauth_required",
+                    crate::error::codes::SCOPE_REAUTH_REQUIRED,
                     format!("{head} for '{}' ({}) {verb} required OAuth scope(s) ({joined}). {tail} {}{suffix}", saved.id, saved.email, saved.id),
                 ));
             }
             Ok((saved, created))
         }
         Err(_) if !missing.is_empty() => Err(CliError::auth(
-            "scope_reauth_required",
+            crate::error::codes::SCOPE_REAUTH_REQUIRED,
             if is_login {
                 format!("OAuth consent did not grant required scope(s) ({joined}); issued token was preserved in pending_auth. Approve all requested scopes during `agy-switch-cli auth login`.")
             } else {
@@ -775,41 +804,34 @@ async fn finalize_new_pending_account(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn finalize_reauthorize_pending(
-    repo: &StoreRepository,
-    transport: &dyn HttpTransport,
-    endpoints: &OAuthEndpoints,
+    rt: OAuthRuntime<'_>,
     pending: &mut PendingAuthRecord,
     target_id: &str,
     token: TokenRecord,
-    missing: &[String],
-    extra_superseded: &[String],
-    from_resume: bool,
+    meta: ReauthBindMeta<'_>,
     clock: &AnchoredClock,
 ) -> CliResult<AccountRecord> {
+    let repo = rt.repo;
+    let ReauthBindMeta {
+        missing,
+        extra_superseded,
+        from_resume,
+    } = meta;
     let reason = if from_resume {
         "Userinfo endpoint rejected pending reauthorized token due to insufficient scopes."
     } else {
         "Userinfo endpoint rejected reauthorized token due to insufficient scopes."
     };
-    let user_info = fetch_userinfo_or_disable_scope(
-        repo,
-        transport,
-        endpoints,
-        target_id,
-        &token.access_token,
-        reason,
-        clock,
-    )
-    .await?;
+    let user_info =
+        fetch_userinfo_or_disable_scope(rt, target_id, &token.access_token, reason, clock).await?;
     let current_acc = repo.read_account_unchecked(target_id)?;
     if !user_info.email.eq_ignore_ascii_case(&current_acc.email) {
         if !pending.email_mismatch {
             pending.email_mismatch = true;
             repo.with_write_lock(|tx| tx.save_pending_auth(pending))?;
         }
-        let safe_email = crate::cli::dto::terminal_text(&user_info.email);
+        let safe_email = crate::terminal::terminal_text(&user_info.email);
         let msg = if from_resume {
             format!(
                 "Pending reauthorization email '{safe_email}' does not match target account '{}' ({}).",
@@ -844,7 +866,7 @@ async fn finalize_reauthorize_pending(
     })?;
     if !from_resume && !missing.is_empty() {
         return Err(CliError::auth(
-            "scope_reauth_required",
+            crate::error::codes::SCOPE_REAUTH_REQUIRED,
             format!(
                 "Reauthorization for '{}' ({}) did not grant required OAuth scope(s) ({}). Approve all requested scopes during `agy-switch-cli auth reauthorize {}`.",
                 updated.id,
@@ -860,17 +882,19 @@ async fn finalize_reauthorize_pending(
 /// Exchange and durably persist a `refresh_token` during `accounts add`.
 /// Persists the newly exchanged token as a `0600` `PendingAuthRecord` (or direct account update)
 /// under `L3` before awaiting `fetch_userinfo`.
-#[allow(clippy::too_many_arguments)]
 pub async fn bootstrap_and_persist_refresh_token(
-    repo: &StoreRepository,
-    transport: &dyn HttpTransport,
-    endpoints: &OAuthEndpoints,
-    registry: &OAuthClientRegistry,
+    rt: OAuthRuntime<'_>,
     refresh_token: &str,
     explicit_client_key: Option<&str>,
     custom_label: Option<&str>,
     now_unix: i64,
 ) -> CliResult<(AccountRecord, bool)> {
+    let OAuthRuntime {
+        repo,
+        transport,
+        endpoints,
+        registry,
+    } = rt;
     let rt_trimmed = refresh_token.trim();
     if rt_trimmed.is_empty() {
         return Err(CliError::usage("Refresh token cannot be empty."));
@@ -882,7 +906,7 @@ pub async fn bootstrap_and_persist_refresh_token(
     {
         if matched_superseded && existing_acc.token.refresh_token.trim() != rt_trimmed {
             return Err(CliError::conflict(
-                "stale_rotated_refresh_token",
+                crate::error::codes::STALE_ROTATED_REFRESH_TOKEN,
                 format!(
                     "Refusing to add a previously superseded (rotated-away) refresh_token for account '{}'.",
                     existing_acc.id
@@ -890,10 +914,7 @@ pub async fn bootstrap_and_persist_refresh_token(
             ));
         }
         return refresh_existing_account_for_add(
-            repo,
-            transport,
-            endpoints,
-            registry,
+            rt,
             &existing_acc,
             rt_trimmed,
             explicit_client_key,
@@ -924,17 +945,9 @@ pub async fn bootstrap_and_persist_refresh_token(
         } else {
             prev_p.flow = PendingAuthFlow::AddToken;
             prev_p.email_mismatch = false;
-            let next_tok = refresh_pending_record_token(
-                repo,
-                transport,
-                endpoints,
-                registry,
-                &mut prev_p,
-                explicit_client_key,
-                true,
-                &clock,
-            )
-            .await?;
+            let next_tok =
+                refresh_pending_record_token(rt, &mut prev_p, explicit_client_key, true, &clock)
+                    .await?;
             (prev_p.id, next_tok)
         }
     } else {
@@ -958,10 +971,7 @@ pub async fn bootstrap_and_persist_refresh_token(
     };
 
     finalize_new_pending_account(
-        repo,
-        transport,
-        endpoints,
-        registry,
+        rt,
         &pending_id,
         &superseded_digests,
         token,
@@ -973,19 +983,16 @@ pub async fn bootstrap_and_persist_refresh_token(
 }
 
 /// Complete `auth login` code exchange: exchange -> save `0600` pending -> userinfo -> L3 upsert -> remove pending.
-#[allow(clippy::too_many_arguments)]
 pub async fn complete_login_exchange_locked(
-    repo: &StoreRepository,
-    transport: &dyn HttpTransport,
-    endpoints: &OAuthEndpoints,
-    registry: &OAuthClientRegistry,
+    rt: OAuthRuntime<'_>,
     session: &PreparedAuthSession,
     code: &str,
     custom_label: Option<&str>,
     now_unix: i64,
 ) -> CliResult<(AccountRecord, bool)> {
     let clock = AnchoredClock::new(now_unix);
-    let token = exchange_authorization_code(transport, endpoints, session, code, now_unix).await?;
+    let token =
+        exchange_authorization_code(rt.transport, rt.endpoints, session, code, now_unix).await?;
     let pending = PendingAuthRecord::new(
         PendingAuthFlow::Login,
         token.clone(),
@@ -993,31 +1000,15 @@ pub async fn complete_login_exchange_locked(
         custom_label,
         clock.now_unix(),
     );
-    save_pending_or_unpersisted(repo, &pending, true)?;
+    save_pending_or_unpersisted(rt.repo, &pending, true)?;
 
-    finalize_new_pending_account(
-        repo,
-        transport,
-        endpoints,
-        registry,
-        &pending.id,
-        &[],
-        token,
-        custom_label,
-        true,
-        &clock,
-    )
-    .await
+    finalize_new_pending_account(rt, &pending.id, &[], token, custom_label, true, &clock).await
 }
 
 /// Complete `auth reauthorize <ID|EMAIL>` code exchange:
 /// exchange -> save `0600` pending -> userinfo email match -> L3 merge -> remove pending.
-#[allow(clippy::too_many_arguments)]
 pub async fn complete_reauthorize_exchange_locked(
-    repo: &StoreRepository,
-    transport: &dyn HttpTransport,
-    endpoints: &OAuthEndpoints,
-    registry: &OAuthClientRegistry,
+    rt: OAuthRuntime<'_>,
     existing: &AccountRecord,
     session: &PreparedAuthSession,
     code: &str,
@@ -1025,9 +1016,10 @@ pub async fn complete_reauthorize_exchange_locked(
 ) -> CliResult<AccountRecord> {
     let clock = AnchoredClock::new(now_unix);
     let target_id = existing.id.as_str();
-    let current_acc = repo.read_account_unchecked(target_id)?;
+    let current_acc = rt.repo.read_account_unchecked(target_id)?;
     let mut new_token =
-        exchange_authorization_code(transport, endpoints, session, code, clock.now_unix()).await?;
+        exchange_authorization_code(rt.transport, rt.endpoints, session, code, clock.now_unix())
+            .await?;
     if new_token.project_id.is_none() {
         new_token.project_id = current_acc.token.project_id.clone();
     }
@@ -1040,18 +1032,18 @@ pub async fn complete_reauthorize_exchange_locked(
         None,
         clock.now_unix(),
     );
-    save_pending_or_unpersisted(repo, &pending, true)?;
-    let missing = registry.missing_required_scopes(&new_token);
+    save_pending_or_unpersisted(rt.repo, &pending, true)?;
+    let missing = rt.registry.missing_required_scopes(&new_token);
     finalize_reauthorize_pending(
-        repo,
-        transport,
-        endpoints,
+        rt,
         &mut pending,
         target_id,
         new_token,
-        &missing,
-        &[],
-        false,
+        ReauthBindMeta {
+            missing: &missing,
+            extra_superseded: &[],
+            from_resume: false,
+        },
         &clock,
     )
     .await
@@ -1064,17 +1056,19 @@ pub struct PendingResumeReport {
     pub unpersisted_error: Option<CliError>,
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn refresh_pending_record_token(
-    repo: &StoreRepository,
-    transport: &dyn HttpTransport,
-    endpoints: &OAuthEndpoints,
-    registry: &OAuthClientRegistry,
+    rt: OAuthRuntime<'_>,
     rec: &mut PendingAuthRecord,
     explicit_client_key: Option<&str>,
     is_gcp_tos: bool,
     clock: &AnchoredClock,
 ) -> CliResult<TokenRecord> {
+    let OAuthRuntime {
+        repo,
+        transport,
+        endpoints,
+        registry,
+    } = rt;
     let bound_client = resolve_refresh_client(
         registry,
         rec.token.oauth_client_key.as_deref(),
@@ -1113,6 +1107,7 @@ pub async fn resume_pending_auth_records(
     registry: &OAuthClientRegistry,
     now_unix: i64,
 ) -> CliResult<PendingResumeReport> {
+    let rt = OAuthRuntime::new(repo, transport, endpoints, registry);
     let clock = AnchoredClock::new(now_unix);
     let listed_records = repo.list_pending_auth_readonly()?;
     let mut report = PendingResumeReport {
@@ -1134,10 +1129,8 @@ pub async fn resume_pending_auth_records(
             {
                 extra_superseded.push(token_digest(&rec.token.refresh_token));
                 let is_gcp_tos = rec.token.is_gcp_tos;
-                let _ = refresh_pending_record_token(
-                    repo, transport, endpoints, registry, &mut rec, None, is_gcp_tos, &clock,
-                )
-                .await?;
+                let _ =
+                    refresh_pending_record_token(rt, &mut rec, None, is_gcp_tos, &clock).await?;
             }
             let active_token = rec.token.clone();
             let missing = registry.missing_required_scopes(&active_token);
@@ -1148,27 +1141,29 @@ pub async fn resume_pending_auth_records(
                         fetch_userinfo(transport, endpoints, &active_token.access_token).await?;
                     let (saved, _) = bind_pending_account(
                         repo,
-                        &pid,
-                        &extra_superseded,
+                        PendingBindMeta {
+                            pending_id: &pid,
+                            superseded_digests: &extra_superseded,
+                            custom_label: rec.custom_label.as_deref(),
+                            missing_scopes: &missing,
+                        },
                         active_token,
                         &user_info,
-                        rec.custom_label.as_deref(),
-                        &missing,
                         clock.now_unix(),
                     )?;
                     Ok(saved)
                 }
                 PendingAuthFlow::Reauthorize { target_account_id } => {
                     finalize_reauthorize_pending(
-                        repo,
-                        transport,
-                        endpoints,
+                        rt,
                         &mut rec,
                         &target_account_id,
                         active_token,
-                        &missing,
-                        &extra_superseded,
-                        true,
+                        ReauthBindMeta {
+                            missing: &missing,
+                            extra_superseded: &extra_superseded,
+                            from_resume: true,
+                        },
                         &clock,
                     )
                     .await

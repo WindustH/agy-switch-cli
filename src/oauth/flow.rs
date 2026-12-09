@@ -168,13 +168,13 @@ pub fn validate_callback_url_with_port(
     let states = query_values("state");
     if states.len() != 1 {
         return Err(CliError::auth(
-            "missing_or_duplicate_state",
+            crate::error::codes::MISSING_OR_DUPLICATE_STATE,
             "Callback URL must contain exactly one `state` parameter.",
         ));
     }
     if states[0] != expected_state {
         return Err(CliError::auth(
-            "oauth_state_mismatch",
+            crate::error::codes::OAUTH_STATE_MISMATCH,
             "OAuth `state` parameter mismatch. Abort and start a fresh authorization flow.",
         ));
     }
@@ -264,7 +264,9 @@ async fn read_single_loopback_connection(
     let outcome = validate_callback_url(target, &expected_state);
     if matches!(
         &outcome,
-        Err(e) if e.error_code == "oauth_state_mismatch" || e.error_code == "missing_or_duplicate_state"
+        Err(e)
+            if e.is_code(crate::error::codes::OAUTH_STATE_MISMATCH)
+                || e.is_code(crate::error::codes::MISSING_OR_DUPLICATE_STATE)
     ) {
         write_http(&mut stream, oauth_failure_http_response()).await;
         return None;

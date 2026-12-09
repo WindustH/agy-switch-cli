@@ -503,7 +503,7 @@ impl<'a> StoreWriteTx<'a> {
             }
             if latest.has_superseded_refresh_token(&candidate.token.refresh_token) {
                 return Err(CliError::conflict(
-                    "stale_rotated_refresh_token",
+                    crate::error::codes::STALE_ROTATED_REFRESH_TOKEN,
                     format!(
                         "Refusing to overwrite rotated refresh_token on account '{}' with a superseded token.",
                         latest.id
@@ -652,7 +652,7 @@ impl<'a> StoreWriteTx<'a> {
             |latest| {
                 if latest.has_superseded_refresh_token(&new_token.refresh_token) {
                     return Err(CliError::conflict(
-                        "stale_rotated_refresh_token",
+                        crate::error::codes::STALE_ROTATED_REFRESH_TOKEN,
                         format!(
                             "Refusing to merge superseded refresh_token into account '{account_id}'."
                         ),
@@ -867,7 +867,7 @@ impl<'a> StoreWriteTx<'a> {
                     self.save_account(&prev_acc)?;
                 }
                 Ok(_) => {}
-                Err(e) if e.error_code == "data_error" => {}
+                Err(e) if e.is_code(crate::error::codes::DATA_ERROR) => {}
                 Err(e) => return Err(e),
             }
         }

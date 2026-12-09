@@ -8,7 +8,7 @@ use agy_switch_cli::oauth::flow::{
     GOOGLE_AUTH_URL,
 };
 use agy_switch_cli::oauth::refresh::{
-    complete_reauthorize_exchange_locked, exchange_authorization_code,
+    complete_reauthorize_exchange_locked, exchange_authorization_code, OAuthRuntime,
 };
 use agy_switch_cli::oauth::registry::OAuthClientRegistry;
 use agy_switch_cli::paths::HeadlessPaths;
@@ -383,10 +383,7 @@ async fn scope_reauth_required_is_set_on_missing_known_scopes_and_upstream_insuf
     ))]);
 
     let err_known = agy_switch_cli::oauth::refresh::bootstrap_and_persist_refresh_token(
-        &repo,
-        &mock_narrow_scope,
-        &fast_oauth_endpoints(),
-        &reg,
+        OAuthRuntime::new(&repo, &mock_narrow_scope, &fast_oauth_endpoints(), &reg),
         "1//OLD_SCOPE_RT",
         Some("custom_agy_v2"),
         None,
@@ -431,10 +428,12 @@ async fn scope_reauth_required_is_set_on_missing_known_scopes_and_upstream_insuf
     ]);
 
     let reauth_err = complete_reauthorize_exchange_locked(
-        &repo,
-        &mock_reauth_incomplete,
-        &fast_oauth_endpoints(),
-        &reg,
+        OAuthRuntime::new(
+            &repo,
+            &mock_reauth_incomplete,
+            &fast_oauth_endpoints(),
+            &reg,
+        ),
         &existing_scope_acc,
         &reauth_session,
         "4/reauth-incomplete-code",
@@ -476,10 +475,7 @@ async fn scope_reauth_required_is_set_on_missing_known_scopes_and_upstream_insuf
     ]);
 
     let reauthed = complete_reauthorize_exchange_locked(
-        &repo,
-        &mock_reauth_full,
-        &fast_oauth_endpoints(),
-        &reg,
+        OAuthRuntime::new(&repo, &mock_reauth_full, &fast_oauth_endpoints(), &reg),
         &still_disabled,
         &reauth_session,
         "4/reauth-full-code",
@@ -954,10 +950,7 @@ async fn synthetic_accounts_add_from_local_reads_agy_slot_and_rejects_symlinks()
     });
     let registry = OAuthClientRegistry::parse_from_raw(None, None);
     let (saved, created) = bootstrap_and_persist_refresh_token(
-        &repo,
-        &transport,
-        &fast_oauth_endpoints(),
-        &registry,
+        OAuthRuntime::new(&repo, &transport, &fast_oauth_endpoints(), &registry),
         &rt_agy,
         None,
         Some("local-main"),
@@ -1011,10 +1004,7 @@ async fn unwritable_pending_dir_returns_exit_7_short_circuits_resume_and_warns_b
             ))
         });
         let post_err = bootstrap_and_persist_refresh_token(
-            &repo,
-            &transport,
-            &fast_oauth_endpoints(),
-            &registry,
+            OAuthRuntime::new(&repo, &transport, &fast_oauth_endpoints(), &registry),
             "1//ORIG_LOCAL_RT_SECRET_777",
             None,
             None,
@@ -1167,10 +1157,7 @@ async fn unwritable_pending_dir_returns_exit_7_short_circuits_resume_and_warns_b
             ))
         });
         let err = complete_reauthorize_exchange_locked(
-            &repo,
-            &ro_transport,
-            &fast_oauth_endpoints(),
-            &registry,
+            OAuthRuntime::new(&repo, &ro_transport, &fast_oauth_endpoints(), &registry),
             &acc,
             &session,
             "4/code-ro",

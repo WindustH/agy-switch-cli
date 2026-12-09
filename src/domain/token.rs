@@ -1,4 +1,4 @@
-use crate::paths::hex_encode;
+use crate::domain::hex_encode;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

@@ -15,6 +15,31 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+fn run_cli(env: &IsolatedEnv, args: &[&str]) -> std::process::Output {
+    env.cli_cmd().args(args).output().unwrap()
+}
+
+fn assert_exit(out: &std::process::Output, expected: i32, context: &str) {
+    assert_eq!(
+        out.status.code(),
+        Some(expected),
+        "{context}: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn run_cli_json(env: &IsolatedEnv, args: &[&str], expected_exit: i32) -> serde_json::Value {
+    let out = run_cli(env, args);
+    assert_exit(&out, expected_exit, &format!("cli {args:?}"));
+    let buf = if expected_exit == 0 {
+        &out.stdout
+    } else {
+        &out.stderr
+    };
+    serde_json::from_slice(buf).unwrap()
+}
+
 #[test]
 fn cross_process_different_data_dir_same_home_slot_lock_returns_exit_5_and_keeps_slot_clean() {
     let env = IsolatedEnv::new();
@@ -615,7 +640,7 @@ fn synthetic_human_timestamps_session_id_strip_and_pty_tui_batch_shortcuts_work_
     assert!(!slot_line.contains("acc-ts-1"));
     assert!(!cur_txt.contains("Plan"));
 
-    let cur_json_out = env.cli_cmd().args(["--json", "current"]).output().unwrap();
+    let cur_json_out = run_cli(&env, &["--json", "current"]);
     let cur_json: serde_json::Value = serde_json::from_slice(&cur_json_out.stdout).unwrap();
     assert_eq!(cur_json["session_identity"]["account_id"], "acc-ts-1");
     assert_eq!(cur_json["session_identity"]["expiry"], raw_expiry);
@@ -642,7 +667,7 @@ fn synthetic_human_timestamps_session_id_strip_and_pty_tui_batch_shortcuts_work_
     let expected_reset = format_rfc3339_local_minute("2099-11-23T14:45:00Z");
     assert!(q_txt.contains(&expected_reset));
     assert!(!q_txt.contains("Plan"));
-    let q_json_out = env.cli_cmd().args(["--json", "quota"]).output().unwrap();
+    let q_json_out = run_cli(&env, &["--json", "quota"]);
     let q_json: serde_json::Value = serde_json::from_slice(&q_json_out.stdout).unwrap();
     assert_eq!(
         q_json["quota"]["quota_groups"][0]["buckets"][1]["reset_time"],
@@ -651,7 +676,7 @@ fn synthetic_human_timestamps_session_id_strip_and_pty_tui_batch_shortcuts_work_
     assert!(q_json["quota"].get("subscription_tier").is_none());
 
     // 4. `auth pending` human list formats `created_at=YYYY-MM-DD HH:MM` while `--json` preserves integer `created_at`.
-    let pend_human = env.cli_cmd().args(["auth", "pending"]).output().unwrap();
+    let pend_human = run_cli(&env, &["auth", "pending"]);
     assert_eq!(pend_human.status.code(), Some(0));
     let pend_txt = String::from_utf8_lossy(&pend_human.stdout);
     let expected_created = format_unix_local_minute(pending_created_at);
@@ -1079,10 +1104,14 @@ fn status_probe_stats_list_single_slot_refresh_and_tui_reorder_delete() {
         )
         .unwrap();
 
+    verify_status_agy_probe_and_secret_flag_guards(&env);
+    verify_stats_summary_and_list_contract(&env);
+    verify_tui_pty_reorder_batch_and_delete(&env, &repo, &slot_dir);
+}
+
+fn verify_status_agy_probe_and_secret_flag_guards(env: &IsolatedEnv) {
     // 1. `status` & `status --json` official `agy` probe matrix (`not found`, `1.5.7`/`1.5.9`/`1.6.0` clean version output without `verified` allowlist, failure exit 8)
-    let st_missing = env.cli_cmd().args(["--json", "status"]).output().unwrap();
-    assert_eq!(st_missing.status.code(), Some(0));
-    let st_missing_j: serde_json::Value = serde_json::from_slice(&st_missing.stdout).unwrap();
+    let st_missing_j = run_cli_json(env, &["--json", "status"], 0);
     assert_eq!(st_missing_j["agy_probe"]["found"], false);
     assert!(st_missing_j["agy_probe"]
         .get("is_verified_version")
@@ -1213,12 +1242,14 @@ fn status_probe_stats_list_single_slot_refresh_and_tui_reorder_delete() {
             "Expected no Plan/subscription_tier in {cmd_args:?}, got:\n{txt}"
         );
     }
-    let eval_out = env.cli_cmd().args(["--json", "quota"]).output().unwrap();
-    assert_eq!(eval_out.status.code(), Some(0));
-    let eval_j: serde_json::Value = serde_json::from_slice(&eval_out.stdout).unwrap();
+    let eval_j = run_cli_json(env, &["--json", "quota"], 0);
     assert_eq!(eval_j["evaluation"]["status"], "known");
     assert_eq!(eval_j["evaluation"]["remaining_percentage"], 75.0);
+}
 
+fn verify_stats_summary_and_list_contract(env: &IsolatedEnv) {
+    #[cfg(not(feature = "stats"))]
+    let _ = env;
     // 3. `stats summary --recent` + `stats list` (live + archive rows, 99% Hit% cap, zero path/email leaks)
     #[cfg(feature = "stats")]
     {
@@ -1248,16 +1279,16 @@ fn status_probe_stats_list_single_slot_refresh_and_tui_reorder_delete() {
         lconn
             .execute(
                 "INSERT INTO gen_metadata VALUES (1, ?1)",
-                rusqlite::params![make_gen_blob(
-                    3_000,
-                    584_100,
-                    3_432,
-                    ts_live,
-                    15,
-                    44,
-                    b"gemini-4-carbon",
-                    b"Gemini 4 Carbon (High)",
-                )],
+                rusqlite::params![make_gen_blob(common::stats_fixture::GenBlobSpec {
+                    in_t: 3_000,
+                    cache_t: 584_100,
+                    out_t: 3_432,
+                    ts: ts_live,
+                    ttft_s: 15,
+                    stream_s: 44,
+                    model_id: b"gemini-4-carbon",
+                    display_name: b"Gemini 4 Carbon (High)",
+                })],
             )
             .unwrap();
         drop(lconn);
@@ -1331,7 +1362,15 @@ fn status_probe_stats_list_single_slot_refresh_and_tui_reorder_delete() {
         assert_eq!(sr_j["summary"]["request_count"], 1);
         assert_eq!(sr_j["summary"]["total_output_tokens"], 3_432);
     }
+}
 
+fn verify_tui_pty_reorder_batch_and_delete(
+    env: &IsolatedEnv,
+    repo: &StoreRepository,
+    slot_dir: &Path,
+) {
+    #[cfg(not(feature = "tui"))]
+    let _ = (env, repo, slot_dir);
     // 4. Option 3A single-slot refresh guards: removed batch/non-active refresh flags exit 2!
     // 5. Real PTY TUI: `Last Used (dur)`, `↑/↓` select, `[/]` reorder, `k/j/K/J` no-op,
     //    `D`/`E` batch disable/enable, `x` + `Esc` cancel, and `x` + `y` active deletion + slot clear!
@@ -1982,7 +2021,7 @@ fn official_cli_usage_delegation_offline_switch_sync_back_and_from_local() {
         serde_json::to_vec_pretty(&legacy_cfg).unwrap(),
     )
     .unwrap();
-    let st_legacy = env.cli_cmd().args(["--json", "status"]).output().unwrap();
+    let st_legacy = run_cli(&env, &["--json", "status"]);
     assert_eq!(
         st_legacy.status.code(),
         Some(0),
@@ -2109,7 +2148,7 @@ esac
     assert_eq!(synced_a.token.refresh_token, "1//AGY_ROTATED_A_2");
     assert_eq!(synced_a.token.access_token, "ya29.AGY_REFRESHED_A");
 
-    // 3b. Early stderr abort on interactive login prompt -> structured exit 6 (`auth_required`) in < 5s!
+    // 3b. Early stderr abort on interactive login prompt -> structured exit 6 (`auth_required`).
     fs::write(&mode_file, "auth_hang").unwrap();
     let auth_out = env
         .cli_cmd()
@@ -2245,6 +2284,15 @@ esac
         );
     }
 
+    verify_drifted_refresh_validation_blocked_and_proxy(&env, &paths, &acc_a_id);
+    verify_offline_reimport_sync_back_and_weekly_only(&env, &repo, &paths, &acc_a_id);
+}
+
+fn verify_drifted_refresh_validation_blocked_and_proxy(
+    env: &IsolatedEnv,
+    paths: &HeadlessPaths,
+    acc_a_id: &str,
+) {
     // 6. Adversarial v1.2.7 regressions:
     //    Build a second fake `agy` binary that does NOT overwrite `$SLOT` with an older RT.
     let proxy_dump = env._tmp.path().join("fake-agy-proxy-env");
@@ -2313,7 +2361,7 @@ esac
     let drift_ok = env
         .cli_cmd()
         .env("AGY_SWITCH_CLI_AGY_BIN", &adv_agy)
-        .args(["refresh", &acc_a_id])
+        .args(["refresh", acc_a_id])
         .output()
         .unwrap();
     assert_eq!(
@@ -2401,7 +2449,7 @@ esac
     // accurate verify-blocked guidance and exit code 4 (with backwards-compatible error_code).
     let vb_quota_cached = env
         .cli_cmd()
-        .args(["--json", "quota", &acc_a_id])
+        .args(["--json", "quota", acc_a_id])
         .output()
         .unwrap();
     assert_eq!(vb_quota_cached.status.code(), Some(4));
@@ -2419,15 +2467,7 @@ esac
     // Account that is BOTH `disabled == true` AND receives `validation_blocked` from `quota --refresh`:
     // MUST preserve `details.evaluation.reason == "account_disabled"` with consistent `error_code`,
     // while ALSO surfacing the `verify-blocked` warning in `message` (and never leaking URLs).
-    assert_eq!(
-        env.cli_cmd()
-            .args(["accounts", "disable", &acc_a_id])
-            .output()
-            .unwrap()
-            .status
-            .code(),
-        Some(0)
-    );
+    assert_exit(&run_cli(env, &["accounts", "disable", acc_a_id]), 0, "cli");
     let dis_vb_json = env
         .cli_cmd()
         .env("AGY_SWITCH_CLI_AGY_BIN", &adv_agy)
@@ -2450,15 +2490,7 @@ esac
         !dis_vb_msg.contains("https://"),
         "disabled + validation_blocked must never leak URLs: {dis_vb_msg}"
     );
-    assert_eq!(
-        env.cli_cmd()
-            .args(["accounts", "enable", &acc_a_id])
-            .output()
-            .unwrap()
-            .status
-            .code(),
-        Some(0)
-    );
+    assert_exit(&run_cli(env, &["accounts", "enable", acc_a_id]), 0, "cli");
 
     //    6c. Proxy propagation (`--proxy` & `config.json` `network.proxy_url`) into official `agy`
     //        subprocess, plus fast fail on >512 KiB stdout overflow and stdout auth prompt!
@@ -2518,7 +2550,7 @@ esac
         .unwrap();
     assert_eq!(bad_proxy.status.code(), Some(2));
 
-    // Interactive login prompt on stdout also aborts immediately (< 5s) with exit 6!
+    // Interactive login prompt on stdout also aborts with exit 6.
     fs::write(&adv_mode, "stdout_auth_hang").unwrap();
     let sa_out = env
         .cli_cmd()
@@ -2529,7 +2561,14 @@ esac
     assert_eq!(sa_out.status.code(), Some(6));
     let sa_err: serde_json::Value = serde_json::from_slice(&sa_out.stderr).unwrap();
     assert_eq!(sa_err["error_code"], "official_cli_auth_required");
+}
 
+fn verify_offline_reimport_sync_back_and_weekly_only(
+    env: &IsolatedEnv,
+    repo: &StoreRepository,
+    paths: &HeadlessPaths,
+    acc_a_id: &str,
+) {
     //    6d. Offline `--from-local` preserves fresher `access_token` when local slot has same RT
     //        with an older expired `access_token`!
     fs::write(
@@ -2557,14 +2596,14 @@ esac
         "offline --from-local preserve failed: stderr={}",
         String::from_utf8_lossy(&fl_preserve.stderr)
     );
-    let alice_preserved = repo.read_account_unchecked(&acc_a_id).unwrap();
+    let alice_preserved = repo.read_account_unchecked(acc_a_id).unwrap();
     assert_ne!(
         alice_preserved.token.access_token, "ya29.OLDER_STALE_ACCESS",
         "offline --from-local must not regress fresher stored access_token to an older slot token"
     );
 
     //    6e. Pre-Switch Sync-Back persists fresher token written by official `agy` AND updates switch timestamps!
-    let _ = env.cli_cmd().args(["switch", "acc-0002"]).output().unwrap();
+    let _ = run_cli(env, &["switch", "acc-0002"]);
     fs::write(
         &paths.active_slot_file,
         serde_json::to_vec(&serde_json::json!({
@@ -2580,7 +2619,7 @@ esac
         .unwrap(),
     )
     .unwrap();
-    let sw_back = env.cli_cmd().args(["switch", &acc_a_id]).output().unwrap();
+    let sw_back = run_cli(env, &["switch", acc_a_id]);
     assert_eq!(sw_back.status.code(), Some(0));
     let bob_synced = repo.read_account_unchecked("acc-0002").unwrap();
     assert_eq!(bob_synced.token.access_token, "ya29.BOB_FRESH_BY_AGY");
@@ -2601,16 +2640,8 @@ exit 0
     .unwrap();
     fs::set_permissions(&free_weekly_only_agy, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let slot_file = paths.active_slot_file.clone();
-    assert_eq!(
-        env.cli_cmd()
-            .args(["switch", "acc-0002"])
-            .output()
-            .unwrap()
-            .status
-            .code(),
-        Some(0)
-    );
+    let _slot_file = paths.active_slot_file.clone();
+    assert_exit(&run_cli(env, &["switch", "acc-0002"]), 0, "cli");
     let free_q = env
         .cli_cmd()
         .env("AGY_SWITCH_CLI_AGY_BIN", &free_weekly_only_agy)
@@ -2626,7 +2657,25 @@ exit 0
     let free_q_json: serde_json::Value = serde_json::from_slice(&free_q.stdout).unwrap();
     assert_eq!(free_q_json["evaluation"]["status"], "known");
     assert!(free_q_json["quota"].get("subscription_tier").is_none());
+}
 
+#[test]
+fn compact_email_payload_round_trip_fresh_token_and_empty_groups_handling() {
+    let env = IsolatedEnv::new();
+    let _slot_dir = env.init_agy_slot_dir();
+    let paths = env.paths();
+    let slot_file = paths.active_slot_file.clone();
+    let repo = StoreRepository::new(paths);
+    let now = jiff::Timestamp::now().as_second();
+    repo.with_write_lock(|tx| {
+        tx.upsert_account(
+            sample_account("acc-0002", "bob@example.com", now),
+            false,
+            now,
+        )?;
+        Ok(())
+    })
+    .unwrap();
     // 7. S4 compact 1.5+ payload round-trip (`accounts add --from-local` -> `switch` ->
     //    `accounts add --from-local` again, offline, zero network) + S3 AT/expiry pairing +
     //    S6 empty-groups SUCCESS benign stderr isolation:
@@ -2661,15 +2710,7 @@ exit 0
         .as_i64()
         .is_some());
 
-    assert_eq!(
-        env.cli_cmd()
-            .args(["switch", &s4_id])
-            .output()
-            .unwrap()
-            .status
-            .code(),
-        Some(0)
-    );
+    assert_exit(&run_cli(&env, &["switch", &s4_id]), 0, "cli");
     let rewritten_slot: serde_json::Value =
         serde_json::from_slice(&fs::read(&slot_file).unwrap()).unwrap();
     assert_eq!(rewritten_slot["id_token_email"], "compact-rt@example.com");
@@ -2729,15 +2770,7 @@ exit 0
         .unwrap(),
     )
     .unwrap();
-    assert_eq!(
-        env.cli_cmd()
-            .args(["switch", "acc-0002"])
-            .output()
-            .unwrap()
-            .status
-            .code(),
-        Some(0)
-    );
+    assert_exit(&run_cli(&env, &["switch", "acc-0002"]), 0, "cli");
     let s4_after_s3 = repo.read_account_unchecked(&s4_id).unwrap();
     assert_eq!(s4_after_s3.token.access_token, "ya29.s3_fresher_store");
     assert_eq!(s4_after_s3.token.expiry_timestamp, 2_050_000_000);
@@ -2750,15 +2783,7 @@ exit 0
     assert_eq!(s4_q.last_updated, seeded_quota_ts);
 
     // Switch back to `s4_id` before step 7d
-    assert_eq!(
-        env.cli_cmd()
-            .args(["switch", &s4_id])
-            .output()
-            .unwrap()
-            .status
-            .code(),
-        Some(0)
-    );
+    assert_exit(&run_cli(&env, &["switch", &s4_id]), 0, "cli");
 
     //    7d. S6 CLI regression: structured `SUCCESS` with `groups: []` + benign stderr containing
     //        `validation_url` MUST return `Unknown(unknown_pool)` and keep `validation_blocked=false`!
@@ -2821,15 +2846,7 @@ exit 0
         serde_json::to_vec(&r202_slot_missing_expiry).unwrap(),
     )
     .unwrap();
-    assert_eq!(
-        env.cli_cmd()
-            .args(["switch", "acc-0002"])
-            .output()
-            .unwrap()
-            .status
-            .code(),
-        Some(0)
-    );
+    assert_exit(&run_cli(&env, &["switch", "acc-0002"]), 0, "cli");
     let r202_after_sw = repo.read_account_unchecked(&s4_id).unwrap();
     assert_eq!(r202_after_sw.token.refresh_token, "1//RT_R202_ROTATED_1");
     assert_eq!(
@@ -2841,15 +2858,7 @@ exit 0
     assert!(r202_after_sw.has_superseded_refresh_token("1//RT_R202_OLD_1"));
 
     // Switching back to `s4_id` must serialize epoch-1 expiry, NOT the old 2034-12-17 future date!
-    assert_eq!(
-        env.cli_cmd()
-            .args(["switch", &s4_id])
-            .output()
-            .unwrap()
-            .status
-            .code(),
-        Some(0)
-    );
+    assert_exit(&run_cli(&env, &["switch", &s4_id]), 0, "cli");
     let r202_rewritten: serde_json::Value =
         serde_json::from_slice(&fs::read(&slot_file).unwrap()).unwrap();
     assert_eq!(
@@ -3054,6 +3063,11 @@ fn app_slot_end_to_end_switch_sync_back_process_and_guards() {
     );
     assert!(!env.home.join(".gemini/antigravity-cli").exists());
 
+    verify_app_slot_running_process_and_cli_guards(&env, &ls_bin);
+    verify_app_slot_disambiguation_journals_and_delete(&env, &repo, &app_slot_file, &alice_id, now);
+}
+
+fn verify_app_slot_running_process_and_cli_guards(env: &IsolatedEnv, ls_bin: &Path) {
     // 5. Synthetic `/proc/<pid>` with running WSL2 Antigravity App `language_server` hub backend:
     //    `current` reports `unmanaged_running`, `switch` warns, `--require-idle` exits 8 (`active_app_running`)!
     let fake_pid_dir = env.proc_dir.join("42424");
@@ -3064,7 +3078,7 @@ fn app_slot_end_to_end_switch_sync_back_process_and_guards() {
     )
     .unwrap();
     fs::write(fake_pid_dir.join("comm"), "language_server\n").unwrap();
-    std::os::unix::fs::symlink(&ls_bin, fake_pid_dir.join("exe")).unwrap();
+    std::os::unix::fs::symlink(ls_bin, fake_pid_dir.join("exe")).unwrap();
     let app_cmdline = format!(
         "{}\0--standalone\0--override_ide_name\0antigravity\0--subclient_type\0hub\0--app_data_dir\0antigravity\0--exit_on_stdin_close\0",
         ls_bin.display()
@@ -3122,18 +3136,24 @@ fn app_slot_end_to_end_switch_sync_back_process_and_guards() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+}
 
+fn verify_app_slot_disambiguation_journals_and_delete(
+    env: &IsolatedEnv,
+    repo: &StoreRepository,
+    app_slot_file: &Path,
+    alice_id: &str,
+    now: i64,
+) {
     // 7. Policy 3A ambiguity when BOTH `cli` and `app` slot files exist -> `--slot auto` exits 2!
     env.init_agy_slot_dir();
     let cli_slot_file = env
         .home
         .join(".gemini/antigravity-cli/antigravity-oauth-token");
-    fs::write(&cli_slot_file, fs::read(&app_slot_file).unwrap()).unwrap();
+    fs::write(&cli_slot_file, fs::read(app_slot_file).unwrap()).unwrap();
     fs::set_permissions(&cli_slot_file, fs::Permissions::from_mode(0o600)).unwrap();
 
-    let amb_out = env.cli_cmd().args(["--json", "status"]).output().unwrap();
-    assert_eq!(amb_out.status.code(), Some(2));
-    let amb_err: serde_json::Value = serde_json::from_slice(&amb_out.stderr).unwrap();
+    let amb_err = run_cli_json(env, &["--json", "status"], 2);
     assert_eq!(amb_err["error_code"], "ambiguous_slot");
 
     // Explicit `--slot app`, `AGY_SWITCH_CLI_SLOT=app`, and `config.json` `"slot": "app"` all disambiguate cleanly!
@@ -3161,7 +3181,7 @@ fn app_slot_end_to_end_switch_sync_back_process_and_guards() {
 
     // 8. Per-slot Option A journals (`switch_journal.json` vs `switch_journal_app.json`):
     //    interrupted `app` journal does NOT block `--slot cli`, and reconciles cleanly under `--slot app`!
-    let app_bytes = fs::read(&app_slot_file).unwrap();
+    let app_bytes = fs::read(app_slot_file).unwrap();
     let app_dig = agy_switch_cli::session::payload::bytes_sha256_hex(&app_bytes);
     let app_paths = env
         .paths()
@@ -3172,7 +3192,7 @@ fn app_slot_end_to_end_switch_sync_back_process_and_guards() {
     );
     let committed_app_j = agy_switch_cli::session::journal::SwitchJournal::new_file(
         "op-app-slot".into(),
-        alice_id.clone(),
+        alice_id.to_string(),
         Some(app_dig.clone()),
         Some(app_dig),
         now,
@@ -3227,7 +3247,7 @@ fn app_slot_end_to_end_switch_sync_back_process_and_guards() {
             "--json",
             "accounts",
             "delete",
-            &alice_id,
+            alice_id,
             "--force",
             "--clear-active-slot",
         ])

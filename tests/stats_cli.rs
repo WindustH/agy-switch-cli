@@ -434,16 +434,16 @@ fn stats_watch_cli_validation_and_live_pty_lifecycle() {
         .unwrap();
         conn.execute(
             "INSERT INTO gen_metadata VALUES (1, ?1)",
-            rusqlite::params![make_gen_blob(
-                2_000,
-                8_000,
-                400,
-                now_ts,
-                1,
-                2,
-                b"gemini-4-carbon",
-                b"Gemini 4 Carbon",
-            )],
+            rusqlite::params![make_gen_blob(common::stats_fixture::GenBlobSpec {
+                in_t: 2_000,
+                cache_t: 8_000,
+                out_t: 400,
+                ts: now_ts,
+                ttft_s: 1,
+                stream_s: 2,
+                model_id: b"gemini-4-carbon",
+                display_name: b"Gemini 4 Carbon",
+            })],
         )
         .unwrap();
         drop(conn);

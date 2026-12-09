@@ -507,7 +507,7 @@ pub fn resolve_active_official_slot_account_id(
                 "Active official `agy` slot holds an account not saved in this store. Run `agy-switch-cli accounts add --from-local` or `agy-switch-cli switch <ID|EMAIL>` first.",
             ),
             SessionIdentity::Uninitialized => CliError::env_not_ready(
-                "agy_uninitialized",
+                crate::error::codes::AGY_UNINITIALIZED,
                 format!(
                     "No active `agy` credential found at '{}'. Sign in with `agy` or switch to a saved account first.",
                     paths.active_slot_file.display()

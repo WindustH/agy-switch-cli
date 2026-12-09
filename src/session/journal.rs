@@ -275,7 +275,7 @@ pub fn write_journal(paths: &HeadlessPaths, journal: &SwitchJournal) -> CliResul
 pub fn write_journal_create_new(paths: &HeadlessPaths, journal: &SwitchJournal) -> CliResult<()> {
     let (path, bytes) = encode_journal(paths, journal)?;
     write_atomic_durable_create_new(&path, &bytes).map_err(|err| {
-        if err.error_code == "target_already_exists" {
+        if err.is_code(crate::error::codes::TARGET_ALREADY_EXISTS) {
             CliError::partial_commit(
                 "recovery_incomplete",
                 format!(

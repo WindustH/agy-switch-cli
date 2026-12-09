@@ -1,5 +1,4 @@
 use crate::cli::args::{StatsWindowArgs, MAX_STATS_WATCH_INTERVAL_SECS};
-use crate::cli::dto::{query_stdout_winsize, terminal_text, truncate_display_width};
 use crate::cli::secret_input::{
     ensure_interactive_tty, recv_opt_signal, ExitSignals, TermiosSignalGuard,
     LEAVE_ALT_AND_SHOW_CURSOR,
@@ -12,6 +11,7 @@ use crate::stats::{
     FileFingerprint, Probe, StatsListViewDto, StatsSource, StatsViewDto, CONVERSATIONS_DIR,
     GEMINI_DIR, TOKEN_ARCHIVE_FILE,
 };
+use crate::terminal::{query_stdout_winsize, terminal_text, truncate_display_width};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use std::fs;
 use std::io::{self, Write};

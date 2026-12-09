@@ -7,6 +7,7 @@ pub mod quota;
 pub mod session;
 pub mod store;
 pub mod switching;
+pub mod terminal;
 pub mod transport;
 
 #[cfg(feature = "stats")]
