@@ -40,8 +40,8 @@
 
 | 预编译压缩包（按架构区分） | 适用硬件与系统环境 | 内置能力与体积说明 |
 | :--- | :--- | :--- |
-| **`agy-switch-cli-<版本>-x86_64-unknown-linux-musl.tar.gz`** | 常见 Intel / AMD 64 位云服务器、PC、WSL2 与 Docker 容器（`uname -m` 输出 `x86_64`） | **纯静态单文件 ELF**（约 `10.5 MiB`，无外部 `.so` 动态库依赖），内置核心 CLI、`stats` 本地统计（内嵌 SQLite）、`tui` 交互看板与 D-Bus 系统钥匙串自适应后端 |
-| **`agy-switch-cli-<版本>-aarch64-unknown-linux-musl.tar.gz`** | ARM64 云服务器、树莓派与 ARM 容器（`uname -m` 输出 `aarch64`） | **纯静态单文件 ELF**（约 `9.3 MiB`，无外部 `.so` 动态库依赖），内置与 `x86_64` 一致的功能特性 |
+| **`agy-switch-cli-<版本>-x86_64-unknown-linux-musl.tar.gz`** | 常见 Intel / AMD 64 位云服务器、PC、WSL2 与 Docker 容器（`uname -m` 输出 `x86_64`） | **纯静态单文件 ELF**（约 `9.8 MiB`，无外部 `.so` 动态库依赖），内置核心 CLI、`stats` 本地统计（内嵌 SQLite）、`tui` 交互看板与 D-Bus 系统钥匙串自适应后端 |
+| **`agy-switch-cli-<版本>-aarch64-unknown-linux-musl.tar.gz`** | ARM64 云服务器、树莓派与 ARM 容器（`uname -m` 输出 `aarch64`） | **纯静态单文件 ELF**（约 `8.8 MiB`，无外部 `.so` 动态库依赖），内置与 `x86_64` 一致的功能特性 |
 
 - **同一份二进制自动适配无头服务器与图形桌面**：
   - 在远程 SSH 服务器、Docker 容器、无桌面 WSL2 中运行时，默认的 `--backend auto` 会自动使用本地文件后端（`file`），零额外配置。
@@ -53,7 +53,7 @@
 
 ```bash
 # 第 1 步：在终端直接下载对应架构的压缩包与 SHA-256 校验文件（需要代理时可先 export https_proxy=... 或给 curl 加 -x）
-VER=v1.4.0
+VER=v1.4.1
 ARCH="$(uname -m)"   # x86_64 或 aarch64
 curl -fLO "https://github.com/MatrixC7/agy-switch-cli/releases/download/${VER}/agy-switch-cli-${VER}-${ARCH}-unknown-linux-musl.tar.gz"
 curl -fLO "https://github.com/MatrixC7/agy-switch-cli/releases/download/${VER}/agy-switch-cli-${VER}-${ARCH}-unknown-linux-musl.tar.gz.sha256"
@@ -209,7 +209,7 @@ agy-switch-cli status --json   # 输出结构化 JSON 巡检报告
 
 标准输出示例：
 ```text
-agy-switch-cli status (v1.4.0)
+agy-switch-cli status (v1.4.1)
   Backend:           dual
   Slot:              cli (/home/alice/.gemini/antigravity-cli/antigravity-oauth-token)
   Store status:      OK
@@ -646,7 +646,7 @@ agy-switch-cli tui
   - 通过混合只读策略读取本地数据库（叠加 `SQLITE_OPEN_READ_ONLY`、`PRAGMA query_only = true` 与内存临时表 `PRAGMA temp_store = MEMORY`），不对官方会话目录创建或修改 `-wal` / `-shm` / `-journal` 伴生文件，也不发起联网请求：
     - 无 `-wal` / `-journal` / `-shm` 伴生文件的已关闭数据库直接以零拷贝只读不可变 URI（`file://...?mode=ro&immutable=1`）打开。
     - 存在伴生文件的活跃数据库将主库与 `-wal` / `-journal`（绝不复制源 `-shm`）以 `0600` 权限复制到私有 `0700` 临时目录中读取，并在复制前后核对源文件的 `(dev, ino, size, mtime)` 指纹；若复制期间源库发生变化则短暂退避重试（最多 4 次），仍变化则计入 `unreadable_databases` 降级，退出时自动清理临时目录。
-  - 在标准带索引的官方会话库与归档库上，扫描期采用 `steps` / `gen_metadata` 锁步流式游标、索引归档点查（同时打开的数据库句柄恒定 `<= 2`，即 `O(1)` 描述符占用）与容量上限 `500` 的有界最小堆（`O(500)` 候选内存），避免将全量历史调用全部缓存在内存中；对于缺少索引的异常表结构，不将大 BLOB 投入 SQLite 内存排序器，并施加显式行数预算（默认 `50,000` 行，超限时明确降级计入 `unreadable_databases`）。
+  - 扫描官方实时会话库时采用 `steps` / `gen_metadata` 按序号对齐的锁步流式游标与容量上限 `500` 的有界最小堆（`O(500)` 候选内存）；读取桌面端 `token_usage_archive.db` 时采用单轨内存 `HashMap` 加载并施加显式行数预算（`MAX_ARCHIVE_ROWS = 200,000` 行，超限时明确降级计入 `unreadable_databases`）。
   - 打开主库与伴生文件时安全跳过符号链接与非普通文件，过滤超过 `64 MiB` 的异常超大记录，并将损坏、无读取权限、超预算无索引表或目录读取异常准确计入 `unreadable_databases`。
 - **不做联网 API 费用折算**：
   - Antigravity 订阅按周额度与 5 小时窗口计费，不同订阅套餐并无统一按量单价，因此工具直接展示真实的输入、缓存与输出 Token 数量，不做虚构的美元费用估算。

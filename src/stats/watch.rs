@@ -1,5 +1,5 @@
 use crate::cli::args::{StatsWindowArgs, MAX_STATS_WATCH_INTERVAL_SECS};
-use crate::cli::dto::{query_stdout_winsize, terminal_text};
+use crate::cli::dto::{query_stdout_winsize, terminal_text, truncate_display_width};
 use crate::cli::secret_input::{
     ensure_interactive_tty, recv_opt_signal, ExitSignals, TermiosSignalGuard,
     LEAVE_ALT_AND_SHOW_CURSOR,
@@ -8,9 +8,9 @@ use crate::error::{CliError, CliResult};
 use crate::paths::HeadlessPaths;
 use crate::stats::{
     collect_token_stats_list_with_now, collect_token_stats_with_now, resolve_child_dir_no_symlink,
-    resolve_stats_range_spec, resolve_trusted_stats_gemini_dir, truncate_display_width,
-    StatsListViewDto, StatsSource, StatsViewDto, TrustedDir, APP_DIR_NAME, CLI_DIR_NAME,
-    CONVERSATIONS_DIR, GEMINI_DIR, TOKEN_ARCHIVE_FILE,
+    resolve_stats_range_spec, resolve_trusted_stats_gemini_dir, source_client_specs,
+    FileFingerprint, Probe, StatsListViewDto, StatsSource, StatsViewDto, CONVERSATIONS_DIR,
+    GEMINI_DIR, TOKEN_ARCHIVE_FILE,
 };
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use std::fs;
@@ -50,10 +50,7 @@ impl StatsWatchView {
     }
 
     pub fn other_label(self) -> &'static str {
-        match self {
-            Self::Summary => "list",
-            Self::List => "summary",
-        }
+        self.toggle().label()
     }
 }
 
@@ -185,22 +182,15 @@ fn spawn_stdin_key_listener(
     (rx, handle)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct WatchMeta {
-    ino: u64,
-    size: u64,
-    mtime_sec: i64,
-    mtime_nsec: i64,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StatsWatchFingerprint {
-    entries: Vec<(String, WatchMeta)>,
+    entries: Vec<(String, FileFingerprint)>,
 }
 
-fn dir_identity(path: &Path) -> Result<WatchMeta, ()> {
+fn dir_identity(path: &Path) -> Result<FileFingerprint, ()> {
     let meta = fs::metadata(path).map_err(|_| ())?;
-    Ok(WatchMeta {
+    Ok(FileFingerprint {
+        dev: meta.dev(),
         ino: meta.ino(),
         size: 0,
         mtime_sec: 0,
@@ -208,37 +198,34 @@ fn dir_identity(path: &Path) -> Result<WatchMeta, ()> {
     })
 }
 
-fn file_meta_nofollow(path: &Path) -> Result<Option<WatchMeta>, ()> {
+fn file_meta_nofollow(path: &Path) -> Result<Option<FileFingerprint>, ()> {
     match fs::symlink_metadata(path) {
-        Ok(m) => Ok(Some(WatchMeta {
-            ino: m.ino(),
-            size: m.len(),
-            mtime_sec: m.mtime(),
-            mtime_nsec: m.mtime_nsec(),
-        })),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => Ok(None),
+        Ok(m) => Ok(Some(FileFingerprint::from_metadata(&m))),
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ENOTDIR) =>
+        {
+            Ok(None)
+        }
         Err(_) => Err(()),
     }
 }
 
 fn is_watched_sqlite_filename(raw_name: &[u8]) -> bool {
-    (raw_name.ends_with(b".db") && raw_name.len() > 3)
-        || (raw_name.ends_with(b".db-wal") && raw_name.len() > 7)
-        || (raw_name.ends_with(b".db-shm") && raw_name.len() > 7)
-        || (raw_name.ends_with(b".db-journal") && raw_name.len() > 11)
+    [b".db".as_slice(), b".db-wal", b".db-shm", b".db-journal"]
+        .into_iter()
+        .any(|suf| raw_name.len() > suf.len() && raw_name.ends_with(suf))
 }
 
 fn scan_client_dir_fingerprint(
     gemini_dir: &Path,
     client_dir_name: &str,
     include_archive: bool,
-    entries: &mut Vec<(String, WatchMeta)>,
+    entries: &mut Vec<(String, FileFingerprint)>,
 ) -> Result<(), ()> {
     let client_dir = match resolve_child_dir_no_symlink(gemini_dir, client_dir_name) {
-        TrustedDir::Ready(p) => p,
-        TrustedDir::Absent | TrustedDir::Unsafe => return Ok(()),
-        TrustedDir::IoError => return Err(()),
+        Probe::Ready(p) => p,
+        Probe::Skip => return Ok(()),
+        Probe::Unreadable => return Err(()),
     };
     entries.push((format!("dir:{client_dir_name}"), dir_identity(&client_dir)?));
 
@@ -252,17 +239,16 @@ fn scan_client_dir_fingerprint(
     }
 
     let conv_dir = match resolve_child_dir_no_symlink(&client_dir, CONVERSATIONS_DIR) {
-        TrustedDir::Ready(p) => p,
-        TrustedDir::Absent | TrustedDir::Unsafe => return Ok(()),
-        TrustedDir::IoError => return Err(()),
+        Probe::Ready(p) => p,
+        Probe::Skip => return Ok(()),
+        Probe::Unreadable => return Err(()),
     };
     entries.push((
         format!("dir:{client_dir_name}/{CONVERSATIONS_DIR}"),
         dir_identity(&conv_dir)?,
     ));
 
-    let rd = fs::read_dir(&conv_dir).map_err(|_| ())?;
-    for item in rd {
+    for item in fs::read_dir(&conv_dir).map_err(|_| ())? {
         let entry = item.map_err(|_| ())?;
         let fname = entry.file_name();
         let raw_name = fname.as_bytes();
@@ -289,21 +275,18 @@ pub(crate) fn compute_stats_watch_fingerprint(
     source: StatsSource,
 ) -> Option<StatsWatchFingerprint> {
     let gemini_dir = match resolve_trusted_stats_gemini_dir(home_dir) {
-        TrustedDir::Ready(p) => p,
-        TrustedDir::Absent | TrustedDir::Unsafe => {
+        Probe::Ready(p) => p,
+        Probe::Skip => {
             return Some(StatsWatchFingerprint {
                 entries: Vec::new(),
             })
         }
-        TrustedDir::IoError => return None,
+        Probe::Unreadable => return None,
     };
 
     let mut entries = vec![(format!("dir:{GEMINI_DIR}"), dir_identity(&gemini_dir).ok()?)];
-    if matches!(source, StatsSource::Cli | StatsSource::All) {
-        scan_client_dir_fingerprint(&gemini_dir, CLI_DIR_NAME, false, &mut entries).ok()?;
-    }
-    if matches!(source, StatsSource::App | StatsSource::All) {
-        scan_client_dir_fingerprint(&gemini_dir, APP_DIR_NAME, true, &mut entries).ok()?;
+    for &(dir_name, include_archive) in source_client_specs(source) {
+        scan_client_dir_fingerprint(&gemini_dir, dir_name, include_archive, &mut entries).ok()?;
     }
     entries.sort();
     Some(StatsWatchFingerprint { entries })

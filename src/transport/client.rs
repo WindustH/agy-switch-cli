@@ -202,38 +202,24 @@ impl ReqwestTransport {
                 no_proxy,
             } => {
                 let np = no_proxy.as_deref().and_then(reqwest::NoProxy::from_string);
-                if let Some(ref hp) = https_proxy {
-                    let p = reqwest::Proxy::https(hp)
-                        .map_err(|e| {
-                            CliError::usage(format!(
-                                "Invalid HTTPS_PROXY: {}",
-                                sanitize_reqwest_error(&e)
-                            ))
-                        })?
-                        .no_proxy(np.clone());
-                    builder = builder.proxy(p);
-                }
-                if let Some(ref hp) = http_proxy {
-                    let p = reqwest::Proxy::http(hp)
-                        .map_err(|e| {
-                            CliError::usage(format!(
-                                "Invalid HTTP_PROXY: {}",
-                                sanitize_reqwest_error(&e)
-                            ))
-                        })?
-                        .no_proxy(np.clone());
-                    builder = builder.proxy(p);
-                }
-                if let Some(ref ap) = all_proxy {
-                    let p = reqwest::Proxy::all(ap)
-                        .map_err(|e| {
-                            CliError::usage(format!(
-                                "Invalid ALL_PROXY: {}",
-                                sanitize_reqwest_error(&e)
-                            ))
-                        })?
-                        .no_proxy(np);
-                    builder = builder.proxy(p);
+                type ProxyCtor = fn(&str) -> reqwest::Result<reqwest::Proxy>;
+                let specs: [(&Option<String>, ProxyCtor, &str); 3] = [
+                    (https_proxy, |u| reqwest::Proxy::https(u), "HTTPS_PROXY"),
+                    (http_proxy, |u| reqwest::Proxy::http(u), "HTTP_PROXY"),
+                    (all_proxy, |u| reqwest::Proxy::all(u), "ALL_PROXY"),
+                ];
+                for (raw, ctor, label) in specs {
+                    if let Some(url) = raw {
+                        let p = ctor(url.as_str())
+                            .map_err(|e| {
+                                CliError::usage(format!(
+                                    "Invalid {label}: {}",
+                                    sanitize_reqwest_error(&e)
+                                ))
+                            })?
+                            .no_proxy(np.clone());
+                        builder = builder.proxy(p);
+                    }
                 }
             }
         }

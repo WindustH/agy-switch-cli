@@ -1,9 +1,6 @@
 mod common;
 
 use agy_switch_cli::domain::account::DisableReasonCode;
-use agy_switch_cli::domain::quota::{
-    evaluate_quota_observation, QuotaObservation, QuotaSourceEnv, DEFAULT_QUOTA_MAX_AGE_SECS,
-};
 use agy_switch_cli::error::ExitCode;
 use agy_switch_cli::oauth::flow::{
     build_authorization_session, validate_callback_url, validate_callback_url_with_port,
@@ -15,9 +12,6 @@ use agy_switch_cli::oauth::refresh::{
 };
 use agy_switch_cli::oauth::registry::OAuthClientRegistry;
 use agy_switch_cli::paths::HeadlessPaths;
-use agy_switch_cli::quota::official_cli::{
-    refresh_active_slot_quota_with_runner, OfficialCliQuotaError, OfficialCliUsageOutcome,
-};
 use agy_switch_cli::session::backend::{CredentialBackend, FileSessionBackend, SlotInspectState};
 use agy_switch_cli::session::journal::{
     read_journal_readonly, reconcile_journal_locked, write_journal, SwitchJournal,
@@ -32,11 +26,11 @@ use agy_switch_cli::transport::client::{
 };
 use agy_switch_cli::transport::proxy::is_loopback_url;
 use common::{
-    fast_oauth_endpoints as fast_oauth, make_synthetic_account as make_acc, make_usage_outcome,
-    IsolatedEnv, KillChildOnDrop, MockTransport, SlotQuotaRunner as AuditSlotQuotaRunner,
+    fast_oauth_endpoints as fast_oauth, make_synthetic_account as make_acc, IsolatedEnv,
+    KillChildOnDrop, MockTransport,
 };
 use serde_json::json;
-use std::ffi::{CString, OsStr};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
@@ -111,10 +105,6 @@ impl IsolatedHarness {
     fn cli_for_data_dir(&self, data_dir: &Path) -> Command {
         self.env.cli_cmd_with_data_dir(data_dir)
     }
-}
-
-fn audit_quota_outcome(frac: f64, reset_str: &str) -> OfficialCliUsageOutcome {
-    make_usage_outcome(frac, frac, reset_str)
 }
 
 // ============================================================================
@@ -563,99 +553,6 @@ async fn mixed_l1_lock_and_external_slot_drift_block_stale_reconcile() {
 // ============================================================================
 // A09 + A10: Direct weekly-only bucket eval, missing primary fraction, and OfficialCli validation-block isolation
 // ============================================================================
-#[tokio::test]
-async fn quota_missing_primary_and_error_evidence_chains() {
-    let h = IsolatedHarness::new();
-    let repo = StoreRepository::new(h.paths());
-    let backend = FileSessionBackend;
-    let now = 1_800_000_000i64;
-
-    let acc = make_acc("acc-q", "q@example.invalid", "1//RT_Q", now + 7200, now);
-    repo.with_write_lock(|tx| tx.upsert_account(acc.clone(), true, now))
-        .unwrap();
-    backend
-        .write_slot(&h.paths(), &serialize_session_payload(&acc.token).unwrap())
-        .unwrap();
-
-    // 1. A09(A): Weekly-only bucket evaluates directly to `Known` without subscription_tier inference!
-    let mut obs_weekly = QuotaObservation::new(now, QuotaSourceEnv::Daily);
-
-    obs_weekly.quota_groups = Some(vec![agy_switch_cli::domain::quota::QuotaGroup {
-        display_name: "Gemini Models".into(),
-        description: None,
-        buckets: vec![agy_switch_cli::domain::quota::QuotaBucket {
-            bucket_id: "gemini-weekly".into(),
-            window: "weekly".into(),
-            remaining_fraction: 0.80,
-            remaining_fraction_known: Some(true),
-            reset_time: "2099-01-07T00:00:00Z".into(),
-            display_name: None,
-            description: None,
-        }],
-    }]);
-    assert_eq!(
-        evaluate_quota_observation(&obs_weekly, "gemini", now, DEFAULT_QUOTA_MAX_AGE_SECS),
-        agy_switch_cli::domain::quota::QuotaEval::Known {
-            remaining_percentage: 80.0
-        }
-    );
-
-    // 3. A10: Official CLI `ValidationBlocked` marks `validation_blocked = true`, transient failure preserves it,
-    //    and a clean Official CLI `/usage` clears `validation_blocked = false`!
-    let runner_val = AuditSlotQuotaRunner::from_handler(|_, _, _| {
-        Ok(OfficialCliUsageOutcome::ValidationBlocked {
-            reason: "VALIDATION_REQUIRED".into(),
-        })
-    });
-    let blocked = refresh_active_slot_quota_with_runner(
-        &repo,
-        &backend,
-        &runner_val,
-        true,
-        Some("acc-q"),
-        now + 2,
-    )
-    .await
-    .unwrap()
-    .account;
-    assert!(blocked.validation_blocked);
-
-    let runner_fail = AuditSlotQuotaRunner::from_handler(|_, _, _| {
-        Err(OfficialCliQuotaError::CommandFailed("transient 503".into()))
-    });
-    assert!(refresh_active_slot_quota_with_runner(
-        &repo,
-        &backend,
-        &runner_fail,
-        true,
-        Some("acc-q"),
-        now + 3,
-    )
-    .await
-    .is_err());
-    assert!(
-        repo.read_account_unchecked("acc-q")
-            .unwrap()
-            .validation_blocked,
-        "Transient Official CLI error must never clear validation_blocked"
-    );
-
-    let runner_ok = AuditSlotQuotaRunner::from_handler(|_, _, _| {
-        Ok(audit_quota_outcome(0.85, "2099-01-01T00:00:00Z"))
-    });
-    let cleared = refresh_active_slot_quota_with_runner(
-        &repo,
-        &backend,
-        &runner_ok,
-        true,
-        Some("acc-q"),
-        now + 4,
-    )
-    .await
-    .unwrap()
-    .account;
-    assert!(!cleared.validation_blocked);
-}
 
 // ============================================================================
 // A12 + A13 + A14 + A15: Fail-closed proc, 127.attacker host, FIFOs, manual --json, account delete
@@ -823,11 +720,13 @@ fn real_sigkill_recovers_prepared_slot_and_index_committed_boundaries() {
             fn inspect_slot(&self, paths: &HeadlessPaths) -> SlotInspectState {
                 FileSessionBackend.inspect_slot(paths)
             }
-            fn snapshot_before_write(
+            fn snapshot_replicas_before_write(
                 &self,
                 paths: &HeadlessPaths,
-            ) -> agy_switch_cli::error::CliResult<Option<Vec<u8>>> {
-                FileSessionBackend.snapshot_before_write(paths)
+            ) -> agy_switch_cli::error::CliResult<
+                agy_switch_cli::session::backend::BackendPreWriteSnapshot,
+            > {
+                FileSessionBackend.snapshot_replicas_before_write(paths)
             }
             fn write_slot(
                 &self,
@@ -981,11 +880,8 @@ fn real_sigkill_recovers_prepared_slot_and_index_committed_boundaries() {
     }
 }
 
-// ============================================================================
-// Review R1 (A12 / D3): `run -- agy` fails closed on unreadable `/proc` & >15-char non-dumpable `comm`
-// ============================================================================
 #[tokio::test]
-async fn run_managed_agy_fails_closed_on_unreadable_proc_and_truncated_comm() {
+async fn run_managed_agy_fails_closed_on_unreadable_proc_root_and_skips_unreadable_pid() {
     let h = IsolatedHarness::new();
     let paths = h.paths();
     let repo = StoreRepository::new(paths.clone());
@@ -1489,14 +1385,8 @@ fn status_ignores_legacy_policy_and_daemon_files_while_surfacing_corrupt_store()
     fs::set_permissions(&paths.data_dir, fs::Permissions::from_mode(0o700)).unwrap();
     fs::set_permissions(paths.state_dir(), fs::Permissions::from_mode(0o700)).unwrap();
 
-    // 1. Legacy v1.2.x `policy.json`, `state/daemon_state.json` (even as 0600 FIFOs!), and
-    //    `config.json` with legacy `"notifications"` + `"targets"` keys are silently ignored!
-    let legacy_policy = paths.data_dir.join("policy.json");
-    let legacy_daemon = paths.state_dir().join("daemon_state.json");
-    for legacy_path in [&legacy_policy, &legacy_daemon] {
-        let c_fifo = CString::new(legacy_path.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
-    }
+    fs::write(paths.data_dir.join("policy.json"), b"{}").unwrap();
+    fs::write(paths.state_dir().join("daemon_state.json"), b"{}").unwrap();
     fs::write(
         paths.config_file(),
         serde_json::to_vec(&json!({

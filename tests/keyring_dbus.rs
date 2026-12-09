@@ -435,7 +435,6 @@ fn dual_write_replica_divergence_dbus_timeout_and_run_isolate_dbus() {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     });
-    let t0 = std::time::Instant::now();
     let stall_st = env
         .cli_cmd()
         .env(
@@ -445,12 +444,10 @@ fn dual_write_replica_divergence_dbus_timeout_and_run_isolate_dbus() {
         .args(["--json", "status"])
         .output()
         .unwrap();
-    let elapsed = t0.elapsed();
     stall_stop.store(true, std::sync::atomic::Ordering::Relaxed);
     assert_eq!(stall_st.status.code(), Some(0));
     let stall_j: serde_json::Value = serde_json::from_slice(&stall_st.stdout).unwrap();
     assert_eq!(stall_j["backend"], "file");
-    let _ = elapsed;
 
     // 2. Live isolated Secret Service (`login` only)
     let Some(ss) = PrivateSecretServiceFixture::start(
@@ -1075,93 +1072,57 @@ fn auto_locked_keyring_fails_closed_without_unlock_on_import_and_switch() {
     assert_eq!(st_j["backend"], "dual");
     assert_eq!(ss.stats()["unlock_calls"], 0);
 
-    let imp_allow = run_auto(&[
-        "--slot",
-        "cli",
-        "--backend",
-        "auto",
-        "--json",
-        "accounts",
-        "add",
-        "--from-local",
-    ]);
-    assert_eq!(
-        imp_allow.status.code(),
-        Some(8),
-        "auto `--from-local` on locked keyring MUST fail closed with exit 8; stderr={}",
-        String::from_utf8_lossy(&imp_allow.stderr)
-    );
-    let imp_allow_j: serde_json::Value = serde_json::from_slice(&imp_allow.stderr).unwrap();
-    assert_eq!(imp_allow_j["error_code"], "keyring_locked");
-    assert_eq!(ss.stats()["unlock_calls"], 0);
-
-    let sw_allow = run_auto(&[
-        "--slot",
-        "cli",
-        "--backend",
-        "auto",
-        "--json",
-        "switch",
-        "bob@example.com",
-    ]);
-    assert_eq!(
-        sw_allow.status.code(),
-        Some(8),
-        "auto `switch` on locked keyring MUST fail closed with exit 8; stderr={}",
-        String::from_utf8_lossy(&sw_allow.stderr)
-    );
-    let sw_allow_j: serde_json::Value = serde_json::from_slice(&sw_allow.stderr).unwrap();
-    assert_eq!(sw_allow_j["error_code"], "keyring_locked");
-    assert_eq!(ss.stats()["unlock_calls"], 0);
-    assert_eq!(ss.stats()["create_calls"], 0);
-    assert_eq!(
-        fs::read_to_string(&env.paths().active_slot_file).unwrap(),
-        initial_slot
-    );
-    assert!(!env.paths().switch_journal_file().exists());
-
-    // Case 2: Mock Secret Service is running, locked, and REJECTS `Unlock`.
-    // Must STILL return `8 / keyring_locked` (NOT `secret_service_unavailable`) with ZERO `Unlock` calls!
-    ss.set_ctrl(serde_json::json!({
-        "login_locked": true,
-        "default_locked": true,
-        "item_locked": false,
-        "fail_unlock": true,
-        "fail_create_from_call": -1,
-    }));
-
-    let imp_deny = run_auto(&[
-        "--slot",
-        "cli",
-        "--backend",
-        "auto",
-        "--json",
-        "accounts",
-        "add",
-        "--from-local",
-    ]);
-    assert_eq!(imp_deny.status.code(), Some(8));
-    let imp_deny_j: serde_json::Value = serde_json::from_slice(&imp_deny.stderr).unwrap();
-    assert_eq!(imp_deny_j["error_code"], "keyring_locked");
-
-    let sw_deny = run_auto(&[
-        "--slot",
-        "cli",
-        "--backend",
-        "auto",
-        "--json",
-        "switch",
-        "bob@example.com",
-    ]);
-    assert_eq!(sw_deny.status.code(), Some(8));
-    let sw_deny_j: serde_json::Value = serde_json::from_slice(&sw_deny.stderr).unwrap();
-    assert_eq!(sw_deny_j["error_code"], "keyring_locked");
-    assert_eq!(ss.stats()["unlock_calls"], 0);
-    assert_eq!(ss.stats()["create_calls"], 0);
-    assert_eq!(
-        fs::read_to_string(&env.paths().active_slot_file).unwrap(),
-        initial_slot
-    );
+    // Cases 1 & 2: Locked Secret Service (whether Unlock would succeed or fail) returns
+    // `8 / keyring_locked` with zero `Unlock` calls on `auto` write commands.
+    for fail_unlock in [false, true] {
+        if fail_unlock {
+            ss.set_ctrl(serde_json::json!({
+                "login_locked": true,
+                "default_locked": true,
+                "item_locked": false,
+                "fail_unlock": true,
+                "fail_create_from_call": -1,
+            }));
+        }
+        for args in [
+            &[
+                "--slot",
+                "cli",
+                "--backend",
+                "auto",
+                "--json",
+                "accounts",
+                "add",
+                "--from-local",
+            ][..],
+            &[
+                "--slot",
+                "cli",
+                "--backend",
+                "auto",
+                "--json",
+                "switch",
+                "bob@example.com",
+            ][..],
+        ] {
+            let out = run_auto(args);
+            assert_eq!(
+                out.status.code(),
+                Some(8),
+                "auto {args:?} (fail_unlock={fail_unlock}) must fail closed with exit 8; stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let j: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+            assert_eq!(j["error_code"], "keyring_locked");
+        }
+        assert_eq!(ss.stats()["unlock_calls"], 0);
+        assert_eq!(ss.stats()["create_calls"], 0);
+        assert_eq!(
+            fs::read_to_string(&env.paths().active_slot_file).unwrap(),
+            initial_slot
+        );
+        assert!(!env.paths().switch_journal_file().exists());
+    }
 
     // Case 3: Explicit `--backend dual` preserves existing unlock-on-write contract!
     ss.set_ctrl(serde_json::json!({

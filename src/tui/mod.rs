@@ -1,10 +1,10 @@
 use crate::cli::dto::{
-    extract_display_quota_groups, extract_supported_models, format_bar_and_pct,
-    format_bar_and_pct_with_blocks, format_compact_reset_duration,
-    format_model_groups_bullet_lines, format_relative_age, format_reset_parts,
-    format_runtime_state_human, format_session_identity_human, format_unix_local_minute,
-    format_window_label, group_supported_models_by_family, query_stdout_winsize, terminal_text,
-    AccountViewDto, DisplayQuotaGroup,
+    extract_display_quota_groups, extract_supported_models, format_bar_and_pct_with_blocks,
+    format_bucket_reset_parts, format_compact_reset_duration, format_model_groups_bullet_lines,
+    format_relative_age, format_runtime_state_human, format_session_identity_human,
+    format_unix_local_minute, format_window_label, group_supported_models_by_family,
+    pad_right_display_width, query_stdout_winsize, terminal_display_width as display_width,
+    terminal_text, truncate_display_width, window_sort_rank, DisplayQuotaGroup,
 };
 use crate::cli::secret_input::{ensure_interactive_tty, ExitSignals, TermiosSignalGuard};
 use crate::domain::account::DisableReasonCode;
@@ -24,7 +24,6 @@ use crate::store::transfer::export_transfer_bundle_file;
 use crate::switching::executor::{
     execute_account_delete, execute_switch, slot_matches_selected_rotated_account, SwitchOptions,
 };
-use comfy_table::{presets::UTF8_FULL_CONDENSED, Cell, CellAlignment, ContentArrangement, Table};
 use crossterm::{
     cursor,
     event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
@@ -36,7 +35,6 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
 struct RawModeGuard {
     _sig_guard: Option<TermiosSignalGuard>,
@@ -515,27 +513,19 @@ pub async fn run_interactive_tui(
         }
 
         if force_redraw || last_redraw.elapsed() >= Duration::from_millis(250) {
-            let snap = repo.read_snapshot()?;
-            let slot_state = backend.inspect_slot(repo.paths());
-            let session_id = resolve_session_identity(&slot_state, &snap);
-            let rotated_active_id =
-                resolve_rotated_selected_active_id(repo, &snap, &slot_state, &session_id);
-            let runtime_st = observe_runtime_state(repo.paths());
+            let (snap, session_id, rotated_active_id, runtime_st) = load_tui_state(
+                repo,
+                backend,
+                &mut marked_ids,
+                &mut cursor_idx,
+                &mut detail_view,
+                &mut detail_scroll,
+            )?;
             let now_unix = crate::domain::clock::current_unix_seconds();
-
-            marked_ids.retain(|id| snap.accounts.iter().any(|a| &a.id == id));
-
             if snap.accounts.is_empty() {
-                cursor_idx = 0;
-                detail_view = false;
-                detail_scroll = 0;
                 pending_confirm = None;
                 pending_input = None;
             } else {
-                if cursor_idx >= snap.accounts.len() {
-                    cursor_idx = snap.accounts.len() - 1;
-                    detail_scroll = 0;
-                }
                 match &mut pending_input {
                     Some(PendingTuiInput::EditLabel { account_id, .. }) => {
                         if !snap.accounts.iter().any(|a| &a.id == account_id) {
@@ -710,99 +700,79 @@ pub async fn run_interactive_tui(
                 && !key
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+            if !confirmed {
+                let msg = match pending {
+                    PendingTuiConfirm::DeleteAccount { .. } => "Canceled account deletion.",
+                    PendingTuiConfirm::DeleteMarked { .. } => "Canceled deleting marked accounts.",
+                    PendingTuiConfirm::DisableAll { .. } => "Canceled disabling all accounts.",
+                    PendingTuiConfirm::DisableMarked { .. } => {
+                        "Canceled disabling marked accounts."
+                    }
+                    PendingTuiConfirm::ExportBundle { .. } => "Canceled export.",
+                };
+                transient_status.set_info(msg.into(), Instant::now());
+                continue;
+            }
             match pending {
                 PendingTuiConfirm::DeleteAccount {
                     account_id,
-                    email,
                     clear_active_slot,
+                    ..
                 } => {
-                    if confirmed {
-                        let deleted_ok = delete_account_in_tui(
-                            repo,
-                            backend,
-                            &account_id,
-                            &email,
-                            clear_active_slot,
-                            &mut cursor_idx,
-                            &mut transient_status,
-                        );
-                        if deleted_ok {
-                            marked_ids.remove(&account_id);
-                        }
-                    } else {
-                        transient_status
-                            .set_info("Canceled account deletion.".into(), Instant::now());
+                    if delete_account_in_tui(
+                        repo,
+                        backend,
+                        &account_id,
+                        clear_active_slot,
+                        &mut cursor_idx,
+                        &mut transient_status,
+                    ) {
+                        marked_ids.remove(&account_id);
                     }
                 }
                 PendingTuiConfirm::DeleteMarked { account_ids, .. } => {
-                    if confirmed {
-                        let deleted_ids = delete_marked_accounts_in_tui(
-                            repo,
-                            backend,
-                            &account_ids,
-                            &mut cursor_idx,
-                            &mut transient_status,
-                        );
-                        for id in deleted_ids {
-                            marked_ids.remove(&id);
-                        }
-                    } else {
-                        transient_status
-                            .set_info("Canceled deleting marked accounts.".into(), Instant::now());
+                    for id in delete_marked_accounts_in_tui(
+                        repo,
+                        backend,
+                        &account_ids,
+                        &mut cursor_idx,
+                        &mut transient_status,
+                    ) {
+                        marked_ids.remove(&id);
                     }
                 }
                 PendingTuiConfirm::DisableAll { .. } => {
-                    if confirmed {
-                        set_accounts_disabled_in_tui(
-                            repo,
-                            backend,
-                            None,
-                            true,
-                            &mut transient_status,
-                        );
-                    } else {
-                        transient_status
-                            .set_info("Canceled disabling all accounts.".into(), Instant::now());
-                    }
+                    set_accounts_disabled_in_tui(repo, backend, None, true, &mut transient_status);
                 }
                 PendingTuiConfirm::DisableMarked { account_ids } => {
-                    if confirmed {
-                        set_accounts_disabled_in_tui(
-                            repo,
-                            backend,
-                            Some(&account_ids),
-                            true,
-                            &mut transient_status,
-                        );
-                    } else {
-                        transient_status
-                            .set_info("Canceled disabling marked accounts.".into(), Instant::now());
-                    }
+                    set_accounts_disabled_in_tui(
+                        repo,
+                        backend,
+                        Some(&account_ids),
+                        true,
+                        &mut transient_status,
+                    );
                 }
                 PendingTuiConfirm::ExportBundle {
                     account_ids,
                     output_path,
                 } => {
                     let (live_cols, live_rows) = current_terminal_size();
-                    if confirmed {
-                        if !warning_was_visible
-                            || !export_confirm_warning_fits(live_cols as usize, live_rows as usize)
-                        {
-                            transient_status.set_error(
-                                "Export canceled: terminal too small to display PLAINTEXT export warning."
-                                    .into(),
-                                Instant::now(),
-                            );
-                        } else {
-                            export_accounts_in_tui(
-                                repo,
-                                &output_path,
-                                &account_ids,
-                                &mut transient_status,
-                            );
-                        }
+                    if !warning_was_visible
+                        || !export_confirm_warning_fits(live_cols as usize, live_rows as usize)
+                    {
+                        transient_status.set_error(
+                            "Export canceled: terminal too small to display PLAINTEXT export warning."
+                                .into(),
+                            Instant::now(),
+                        );
                     } else {
-                        transient_status.set_info("Canceled export.".into(), Instant::now());
+                        export_accounts_in_tui(
+                            repo,
+                            &output_path,
+                            &account_ids,
+                            &mut transient_status,
+                        );
                     }
                 }
             }
@@ -822,21 +792,26 @@ pub async fn run_interactive_tui(
             continue;
         }
 
-        let snap = repo.read_snapshot()?;
-        let slot_state = backend.inspect_slot(repo.paths());
-        let session_id = resolve_session_identity(&slot_state, &snap);
-        let rotated_active_id =
-            resolve_rotated_selected_active_id(repo, &snap, &slot_state, &session_id);
-        let runtime_st = observe_runtime_state(repo.paths());
-        marked_ids.retain(|id| snap.accounts.iter().any(|a| &a.id == id));
-        if snap.accounts.is_empty() {
-            cursor_idx = 0;
-            detail_view = false;
-            detail_scroll = 0;
-        } else if cursor_idx >= snap.accounts.len() {
-            cursor_idx = snap.accounts.len() - 1;
-        }
+        let (snap, session_id, rotated_active_id, runtime_st) = load_tui_state(
+            repo,
+            backend,
+            &mut marked_ids,
+            &mut cursor_idx,
+            &mut detail_view,
+            &mut detail_scroll,
+        )?;
         force_redraw = true;
+        let make_frame = || TuiLiveFrame {
+            repo,
+            backend,
+            accounts: &snap.accounts,
+            session_id: &session_id,
+            rotated_active_id: rotated_active_id.as_deref(),
+            runtime_st: &runtime_st,
+            marked_ids: &marked_ids,
+            detail_view,
+            cursor_idx,
+        };
 
         match key.code {
             KeyCode::Char('q') => break,
@@ -867,19 +842,8 @@ pub async fn run_interactive_tui(
             }
             KeyCode::Enter | KeyCode::Char('s') => {
                 if let Some(target) = snap.accounts.get(cursor_idx) {
-                    let frame = TuiLiveFrame {
-                        repo,
-                        backend,
-                        accounts: &snap.accounts,
-                        session_id: &session_id,
-                        rotated_active_id: rotated_active_id.as_deref(),
-                        runtime_st: &runtime_st,
-                        marked_ids: &marked_ids,
-                        detail_view,
-                        cursor_idx,
-                    };
                     run_single_switch_in_tui(
-                        &frame,
+                        &make_frame(),
                         &mut detail_scroll,
                         &mut scroll_offset,
                         target,
@@ -896,19 +860,8 @@ pub async fn run_interactive_tui(
                     cursor_idx,
                 ) {
                     Ok(target) => {
-                        let frame = TuiLiveFrame {
-                            repo,
-                            backend,
-                            accounts: &snap.accounts,
-                            session_id: &session_id,
-                            rotated_active_id: rotated_active_id.as_deref(),
-                            runtime_st: &runtime_st,
-                            marked_ids: &marked_ids,
-                            detail_view,
-                            cursor_idx,
-                        };
                         run_single_refresh_in_tui(
-                            &frame,
+                            &make_frame(),
                             explicit_file_backend,
                             proxy_override.as_deref(),
                             &mut detail_scroll,
@@ -1439,12 +1392,7 @@ fn delete_marked_accounts_in_tui(
         }
     }
 
-    let remaining = repo.read_snapshot().map(|s| s.accounts.len()).unwrap_or(0);
-    *cursor_idx = if remaining == 0 {
-        0
-    } else {
-        (*cursor_idx).min(remaining - 1)
-    };
+    clamp_cursor_to_repo(repo, cursor_idx);
     let done_at = Instant::now();
     if let Some(err_msg) = first_error {
         transient_status.set_error(
@@ -1461,11 +1409,7 @@ fn delete_marked_accounts_in_tui(
             format!(
                 "Deleted {} marked account(s){}.",
                 deleted_ids.len(),
-                if cleared_any_slot {
-                    " and cleared active slot"
-                } else {
-                    ""
-                }
+                slot_cleared_suffix(cleared_any_slot)
             ),
             done_at,
         );
@@ -1473,11 +1417,25 @@ fn delete_marked_accounts_in_tui(
     deleted_ids
 }
 
+fn clamp_cursor_to_repo(repo: &StoreRepository, cursor_idx: &mut usize) {
+    let remaining = repo.read_snapshot().map(|s| s.accounts.len()).unwrap_or(0);
+    *cursor_idx = remaining
+        .checked_sub(1)
+        .map_or(0, |last| (*cursor_idx).min(last));
+}
+
+fn slot_cleared_suffix(cleared: bool) -> &'static str {
+    if cleared {
+        " and cleared active slot"
+    } else {
+        ""
+    }
+}
+
 fn delete_account_in_tui(
     repo: &StoreRepository,
     backend: &dyn CredentialBackend,
     account_id: &str,
-    _email: &str,
     clear_active_slot: bool,
     cursor_idx: &mut usize,
     transient_status: &mut TransientStatus,
@@ -1494,21 +1452,12 @@ fn delete_account_in_tui(
     let done_at = Instant::now();
     match res {
         Ok((deleted, cleared_slot)) => {
-            let remaining = repo.read_snapshot().map(|s| s.accounts.len()).unwrap_or(0);
-            *cursor_idx = if remaining == 0 {
-                0
-            } else {
-                (*cursor_idx).min(remaining - 1)
-            };
+            clamp_cursor_to_repo(repo, cursor_idx);
             transient_status.set_info(
                 format!(
                     "Deleted {}{}.",
                     terminal_text(&deleted.email),
-                    if cleared_slot {
-                        " and cleared active slot"
-                    } else {
-                        ""
-                    }
+                    slot_cleared_suffix(cleared_slot)
                 ),
                 done_at,
             );
@@ -1788,8 +1737,39 @@ impl ActiveQuotaHeader {
     }
 }
 
-fn resolve_rotated_selected_active_id(
+type LoadedTuiState = (
+    crate::store::repository::StoreSnapshot,
+    crate::domain::account::SessionIdentity,
+    Option<String>,
+    crate::domain::account::RuntimeState,
+);
+
+fn load_tui_state(
     repo: &StoreRepository,
+    backend: &dyn CredentialBackend,
+    marked_ids: &mut HashSet<String>,
+    cursor_idx: &mut usize,
+    detail_view: &mut bool,
+    detail_scroll: &mut usize,
+) -> CliResult<LoadedTuiState> {
+    let snap = repo.read_snapshot()?;
+    let slot_state = backend.inspect_slot(repo.paths());
+    let session_id = resolve_session_identity(&slot_state, &snap);
+    let rotated_active_id = resolve_rotated_selected_active_id(&snap, &slot_state, &session_id);
+    let runtime_st = observe_runtime_state(repo.paths());
+    marked_ids.retain(|id| snap.accounts.iter().any(|a| &a.id == id));
+    if snap.accounts.is_empty() {
+        *cursor_idx = 0;
+        *detail_view = false;
+        *detail_scroll = 0;
+    } else if *cursor_idx >= snap.accounts.len() {
+        *cursor_idx = snap.accounts.len() - 1;
+        *detail_scroll = 0;
+    }
+    Ok((snap, session_id, rotated_active_id, runtime_st))
+}
+
+fn resolve_rotated_selected_active_id(
     snap: &crate::store::repository::StoreSnapshot,
     slot_state: &SlotInspectState,
     session_id: &crate::domain::account::SessionIdentity,
@@ -1803,7 +1783,7 @@ fn resolve_rotated_selected_active_id(
     if let (SlotInspectState::Present(parsed), Some(sel_acc)) =
         (slot_state, snap.selected_account())
     {
-        if slot_matches_selected_rotated_account(repo, snap, parsed, sel_acc) {
+        if slot_matches_selected_rotated_account(snap, parsed, sel_acc) {
             return Some(sel_acc.id.clone());
         }
     }
@@ -2346,26 +2326,17 @@ fn build_account_detail_lines(
                             continue;
                         }
                         let win = format_window_label(&b.window, &b.bucket_id);
-                        let sort_key = if win == "Weekly" {
-                            0
-                        } else if win == "5h" {
-                            1
-                        } else {
-                            2
-                        };
+                        let sort_key = window_sort_rank(&b.window, &b.bucket_id);
                         let pct = observed_quota_percentage(
                             b.remaining_fraction,
                             b.remaining_fraction_known,
                         );
-                        let (reset_dt, reset_paren) = if is_unused_full_bucket_reset_time(
+                        let (reset_dt, reset_paren) = format_bucket_reset_parts(
                             &b.reset_time,
                             b.remaining_fraction,
                             b.remaining_fraction_known,
-                        ) {
-                            ("—".into(), None)
-                        } else {
-                            format_reset_parts(&b.reset_time, now_unix)
-                        };
+                            now_unix,
+                        );
                         rows_for_pool.push(PoolBucketRow {
                             sort_key,
                             win,
@@ -2397,59 +2368,23 @@ fn build_account_detail_lines(
             .map(display_width)
             .max()
             .unwrap_or(0);
-        let format_reset_aligned = |dt: &str, paren: Option<&str>, gap: &str| -> String {
-            match paren {
-                Some(p) => {
-                    let pad = max_paren_w.saturating_sub(display_width(p));
-                    format!("{dt}{gap}{}{p}", " ".repeat(pad))
-                }
-                None => dt.to_string(),
-            }
-        };
-        fn dt_no_year(dt: &str) -> &str {
-            if dt.len() >= 16 && dt.as_bytes()[4] == b'-' && dt.is_char_boundary(5) {
-                &dt[5..]
+        for row in &detail_quota_rows {
+            let prefix = if row.first_in_pool {
+                format!("  {:<10}", row.pool_label)
             } else {
-                dt
-            }
+                "            ".to_string()
+            };
+            let meter = format_bar_and_pct_with_blocks(row.pct, 10);
+            let reset_col = match row.reset_paren.as_deref() {
+                Some(p) => format!(
+                    "{}  {}{p}",
+                    row.reset_dt,
+                    " ".repeat(max_paren_w.saturating_sub(display_width(p)))
+                ),
+                None => row.reset_dt.clone(),
+            };
+            lines.push(format!("{prefix}  {:<6} {meter}  {reset_col}", row.win));
         }
-        let render_tier = |blocks: usize, gap: &str, drop_year: bool| -> Vec<String> {
-            detail_quota_rows
-                .iter()
-                .map(|row| {
-                    let prefix = if row.first_in_pool {
-                        format!("  {:<10}", row.pool_label)
-                    } else {
-                        "            ".to_string()
-                    };
-                    let meter = if blocks == 10 && !drop_year {
-                        format_bar_and_pct(row.pct)
-                    } else {
-                        format_bar_and_pct_with_blocks(row.pct, blocks)
-                    };
-                    let dt = if drop_year {
-                        dt_no_year(&row.reset_dt)
-                    } else {
-                        row.reset_dt.as_str()
-                    };
-                    let reset_col = format_reset_aligned(dt, row.reset_paren.as_deref(), gap);
-                    format!("{prefix}  {:<6} {meter}{gap}{reset_col}", row.win)
-                })
-                .collect()
-        };
-        let final_rows = [
-            (10, "  ", false),
-            (10, " ", false),
-            (10, " ", true),
-            (8, " ", true),
-        ]
-        .into_iter()
-        .find_map(|(blocks, gap, drop_year)| {
-            let cand = render_tier(blocks, gap, drop_year);
-            fits_width(&cand, inner_width).then_some(cand)
-        })
-        .unwrap_or_else(|| render_tier(8, " ", true));
-        lines.extend(final_rows);
     }
     if !rendered_any_bucket {
         if is_selected {
@@ -2564,9 +2499,6 @@ fn render_detail_card_lines(
     cols: usize,
     avail_rows: usize,
 ) -> Vec<String> {
-    if avail_rows < 3 || cols < 6 {
-        return Vec::new();
-    }
     let inner_w = cols - 4;
     let inner_rows = avail_rows - 2;
     let logical = build_account_detail_lines(acc, is_selected, is_marked, now_unix, inner_w);
@@ -2641,10 +2573,10 @@ fn build_dashboard_frame_full(
         return truncate_to_cols(TUI_TOO_SMALL_LINE, cols);
     }
 
-    let clean_backend_tag = match backend_tag.trim().to_ascii_lowercase().as_str() {
-        "dual" | "secret_service_dual" => "dual",
-        "keyring" | "secret_service_keyring" => "keyring",
-        "app" | "app/file" => "app",
+    let clean_backend_tag = match backend_tag.trim() {
+        "dual" => "dual",
+        "keyring" => "keyring",
+        "app" => "app",
         _ => "file",
     };
 
@@ -2779,9 +2711,10 @@ fn build_dashboard_frame_full(
     let state_col_w = accounts
         .iter()
         .map(|a| {
-            let dto =
-                AccountViewDto::from_record_at(a, active_slot_id == Some(a.id.as_str()), now_unix);
-            display_width(account_state_label(dto.disabled, dto.validation_blocked))
+            display_width(account_state_label(
+                a.disabled,
+                a.is_validation_blocked_at(now_unix),
+            ))
         })
         .max()
         .unwrap_or(5)
@@ -2789,119 +2722,130 @@ fn build_dashboard_frame_full(
 
     let non_email_total =
         table_border_overhead + idx_col_w + sel_col_w + id_col_w + last_used_col_w + state_col_w;
-    let email_col_budget = cols.saturating_sub(non_email_total);
+    let email_col_budget = cols.saturating_sub(non_email_total).max(5);
 
     let render_slice =
-        |start: usize, end: usize, show_top_dots: bool, show_bottom_dots: bool| -> String {
-            let mut headers = vec![
-                Cell::new("#").set_alignment(CellAlignment::Right),
-                Cell::new("Sel"),
-            ];
+        |start: usize, end: usize, show_top_dots: bool, show_bottom_dots: bool| -> Vec<String> {
+            let mut widths = vec![idx_col_w, sel_col_w];
+            let mut headers = vec!["#".to_string(), "Sel".to_string()];
             if show_id_col {
-                headers.push(Cell::new("ID"));
+                widths.push(id_col_w);
+                headers.push("ID".to_string());
             }
-            headers.push(Cell::new("Email"));
-            headers.push(Cell::new(last_used_hdr));
-            headers.push(Cell::new("State"));
+            widths.extend([email_col_budget, last_used_col_w, state_col_w]);
+            headers.extend(["Email".into(), last_used_hdr.into(), "State".into()]);
 
-            let mut table = Table::new();
-            table
-                .load_preset(UTF8_FULL_CONDENSED)
-                .set_content_arrangement(ContentArrangement::Disabled)
-                .set_header(headers);
-
-            let effective_email_cap = email_col_budget.max(5);
-            let make_dots_row = |label: String| -> Vec<Cell> {
-                let mut cells = vec![
-                    Cell::new("...").set_alignment(CellAlignment::Right),
-                    Cell::new(""),
-                ];
+            let mut data_rows: Vec<Vec<String>> = Vec::new();
+            let make_dots = |label: String| -> Vec<String> {
+                let mut r = vec!["...".into(), String::new()];
                 if show_id_col {
-                    cells.push(Cell::new(""));
+                    r.push(String::new());
                 }
-                cells.push(Cell::new(truncate_to_cols(&label, effective_email_cap)));
-                cells.push(Cell::new(""));
-                cells.push(Cell::new(""));
-                cells
+                r.extend([
+                    truncate_to_cols(&label, email_col_budget),
+                    String::new(),
+                    String::new(),
+                ]);
+                r
             };
-
             if show_top_dots && start > 0 {
-                table.add_row(make_dots_row(format!("... ({start} more above)")));
+                data_rows.push(make_dots(format!("... ({start} more above)")));
             }
-
-            for idx in start..end {
-                let acc = &accounts[idx];
-                let dto = AccountViewDto::from_record_at(
-                    acc,
-                    active_slot_id == Some(acc.id.as_str()),
-                    now_unix,
-                );
-                let is_marked = marked_ids.contains(&acc.id);
-                let row_no = format!("{}", idx + 1);
-                let pointer = format_row_marker(idx == cur, dto.is_selected, is_marked);
-                let last_used_str = truncate_to_cols(&last_used_cells[idx], last_used_col_w);
-                let state_str = truncate_to_cols(
-                    account_state_label(dto.disabled, dto.validation_blocked),
-                    state_col_w,
-                );
-                let mut cells = vec![
-                    Cell::new(row_no).set_alignment(CellAlignment::Right),
-                    Cell::new(pointer),
-                ];
+            for (idx, acc) in accounts.iter().enumerate().take(end).skip(start) {
+                let is_active = active_slot_id == Some(acc.id.as_str());
+                let pointer =
+                    format_row_marker(idx == cur, is_active, marked_ids.contains(&acc.id));
+                let state =
+                    account_state_label(acc.disabled, acc.is_validation_blocked_at(now_unix));
+                let mut r = vec![(idx + 1).to_string(), pointer.to_string()];
                 if show_id_col {
-                    cells.push(Cell::new(truncate_to_cols(
-                        &terminal_text(&dto.id),
-                        id_col_w,
-                    )));
+                    r.push(truncate_to_cols(&terminal_text(&acc.id), id_col_w));
                 }
-                cells.push(Cell::new(truncate_to_cols(
-                    &format_account_email_with_label(acc),
-                    effective_email_cap,
-                )));
-                cells.push(Cell::new(last_used_str));
-                cells.push(Cell::new(state_str));
-                table.add_row(cells);
+                r.extend([
+                    truncate_to_cols(&format_account_email_with_label(acc), email_col_budget),
+                    truncate_to_cols(&last_used_cells[idx], last_used_col_w),
+                    truncate_to_cols(state, state_col_w),
+                ]);
+                data_rows.push(r);
             }
-
             if show_bottom_dots && end < accounts.len() {
-                let below = accounts.len() - end;
-                table.add_row(make_dots_row(format!("... ({below} more below)")));
+                data_rows.push(make_dots(format!(
+                    "... ({} more below)",
+                    accounts.len() - end
+                )));
             }
-
-            table.to_string()
+            for (c_idx, w) in widths.iter_mut().enumerate() {
+                let content_w = std::iter::once(&headers[c_idx])
+                    .chain(data_rows.iter().map(|r| &r[c_idx]))
+                    .map(|s| display_width(s))
+                    .max()
+                    .unwrap_or(0);
+                *w = content_w;
+            }
+            let rule = |l: char, m: char, r: char, ch: &str| {
+                let segs: Vec<String> = widths.iter().map(|w| ch.repeat(w + 2)).collect();
+                format!("{l}{}{r}", segs.join(&m.to_string()))
+            };
+            let fmt_row = |cells: &[String]| {
+                let body: Vec<String> = cells
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| {
+                        let pad = widths[i].saturating_sub(display_width(s));
+                        if i == 0 {
+                            format!(" {}{s} ", " ".repeat(pad))
+                        } else {
+                            format!(" {} ", pad_right_display_width(s, widths[i]))
+                        }
+                    })
+                    .collect();
+                format!("│{}│", body.join("│"))
+            };
+            let mut out = Vec::with_capacity(data_rows.len() + 4);
+            out.push(rule('┌', '┬', '┐', "─"));
+            out.push(fmt_row(&headers));
+            out.push(rule('╞', '╪', '╡', "═"));
+            for row in &data_rows {
+                out.push(fmt_row(row));
+            }
+            out.push(rule('└', '┴', '┘', "─"));
+            out
         };
 
     let fixed_chrome_lines = 1 + status_header_lines.len() + 1 + footer_help_lines.len() + 1;
     let max_table_lines = rows.saturating_sub(fixed_chrome_lines);
-    let mut frame_lines: Vec<String> = Vec::with_capacity(rows);
-
-    if accounts.is_empty() {
+    let (title, start, end, show_top, show_bottom) = if accounts.is_empty() {
         *view.scroll_offset = 0;
-        frame_lines.push(truncate_to_cols(
-            "agy-switch-cli Headless SSH Dashboard  [0 accounts]",
-            cols,
-        ));
-        frame_lines.extend(status_header_lines);
-        frame_lines.push(String::new());
-        for line in render_slice(0, 0, false, false).lines() {
-            frame_lines.push(truncate_to_cols(line, cols));
-        }
+        (
+            "agy-switch-cli Headless SSH Dashboard  [0 accounts]".to_string(),
+            0,
+            0,
+            false,
+            false,
+        )
     } else {
         let max_rows_upper = max_table_lines.saturating_sub(4).max(1);
-        let (start, end, show_top, show_bottom) = compute_viewport_with_indicators(
+        let (s, e, st, sb) = compute_viewport_with_indicators(
             accounts.len(),
             cur,
             *view.scroll_offset,
             max_rows_upper,
         );
-        *view.scroll_offset = start;
-        let title = format_dashboard_title(start, end, accounts.len(), &marked_title_part);
-        frame_lines.push(truncate_to_cols(&title, cols));
-        frame_lines.extend(status_header_lines);
-        frame_lines.push(String::new());
-        for line in render_slice(start, end, show_top, show_bottom).lines() {
-            frame_lines.push(truncate_to_cols(line, cols));
-        }
+        *view.scroll_offset = s;
+        (
+            format_dashboard_title(s, e, accounts.len(), &marked_title_part),
+            s,
+            e,
+            st,
+            sb,
+        )
+    };
+    let mut frame_lines: Vec<String> = Vec::with_capacity(rows);
+    frame_lines.push(truncate_to_cols(&title, cols));
+    frame_lines.extend(status_header_lines);
+    frame_lines.push(String::new());
+    for line in render_slice(start, end, show_top, show_bottom) {
+        frame_lines.push(truncate_to_cols(&line, cols));
     }
     frame_lines.extend(footer_help_lines);
     if !status_line.is_empty() {
@@ -2979,41 +2923,8 @@ fn keys_help_two_lines_for_width(cols: usize) -> [String; 2] {
     ]
 }
 
-fn display_width(s: &str) -> usize {
-    UnicodeWidthStr::width(s)
-}
-
 fn truncate_to_cols(s: &str, max_cols: usize) -> String {
-    if max_cols == 0 {
-        return String::new();
-    }
-    if display_width(s) <= max_cols {
-        return s.to_string();
-    }
-    if max_cols == 1 {
-        return "…".into();
-    }
-    let max_cluster_chars = max_cols.saturating_mul(16).max(64);
-    let mut buf = String::new();
-    let mut best_len = 0usize;
-    for g in UnicodeSegmentation::graphemes(s, true) {
-        if g.chars().take(max_cluster_chars + 1).count() > max_cluster_chars {
-            break;
-        }
-        buf.push_str(g);
-        if display_width(&buf) > max_cols {
-            break;
-        }
-        buf.push('…');
-        let with_ellipsis_w = display_width(&buf);
-        buf.pop();
-        if with_ellipsis_w <= max_cols {
-            best_len = buf.len();
-        }
-    }
-    buf.truncate(best_len);
-    buf.push('…');
-    buf
+    truncate_display_width(s, max_cols).0
 }
 
 #[cfg(test)]
@@ -3233,7 +3144,6 @@ mod tests {
             source_env: QuotaSourceEnv::OfficialCli,
             summary_source_env: None,
             is_forbidden: false,
-            forbidden_reason: None,
             models: Vec::new(),
             quota_groups: Some(vec![
                 QuotaGroup {
@@ -3359,14 +3269,11 @@ mod tests {
                     file: f,
                 }
             }
-            fn snapshot_before_write(&self, paths: &HeadlessPaths) -> CliResult<Option<Vec<u8>>> {
-                FileSessionBackend.snapshot_before_write(paths)
-            }
             fn snapshot_replicas_before_write(
                 &self,
                 paths: &HeadlessPaths,
             ) -> CliResult<BackendPreWriteSnapshot> {
-                let fb = self.snapshot_before_write(paths)?;
+                let fb = FileSessionBackend::read_initialized_slot_bytes(paths)?;
                 Ok(BackendPreWriteSnapshot {
                     backend_name: "dual",
                     uses_keyring: true,
@@ -3408,7 +3315,6 @@ mod tests {
             &repo,
             &DualClearFailBackend,
             &a1.id,
-            &a1.email,
             true,
             &mut cursor,
             &mut status,

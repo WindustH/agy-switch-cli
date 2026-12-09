@@ -80,16 +80,11 @@ pub fn inspect_proc_pid(proc_dir: &Path, pid: u32) -> Option<ProcIdentity> {
         return None;
     }
     let exe_path = fs::read_link(entry_dir.join("exe")).ok();
-    let comm_file = fs::read_to_string(entry_dir.join("comm"))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
     let exe_basename = exe_path
         .as_ref()
         .and_then(|p| p.file_name())
         .and_then(|n| n.to_str())
         .map(|s| s.strip_suffix(" (deleted)").unwrap_or(s).to_string())
-        .or(comm_file)
         .or_else(|| (!stat_comm.is_empty()).then_some(stat_comm));
 
     Some(ProcIdentity {
@@ -141,18 +136,21 @@ pub fn remove_process_lease(paths: &HeadlessPaths, pid: u32) {
     let _ = fs::remove_file(paths.leases_dir().join(format!("{pid}.json")));
 }
 
-/// Sweep stale or corrupt leases when caller holds `StoreWriteLock`. Never called by read-only commands.
-pub fn cleanup_stale_leases_under_write_lock(paths: &HeadlessPaths) {
-    let proc_dir = proc_root();
-    if fs::read_dir(&proc_dir).is_err() {
-        return;
-    }
+fn for_each_lease_file(
+    paths: &HeadlessPaths,
+    proc_dir: &Path,
+    skip_tmp: bool,
+    mut on_entry: impl FnMut(PathBuf, Option<ProcessLease>),
+) {
     let Ok(entries) = fs::read_dir(paths.leases_dir()) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !fname.ends_with(".json") || (skip_tmp && fname.contains(".tmp.")) {
             continue;
         }
         let Ok(Some(bytes)) =
@@ -160,14 +158,24 @@ pub fn cleanup_stale_leases_under_write_lock(paths: &HeadlessPaths) {
         else {
             continue;
         };
-        let keep = serde_json::from_slice::<ProcessLease>(&bytes)
+        let live = serde_json::from_slice::<ProcessLease>(&bytes)
             .ok()
-            .filter(|l| l.schema_version == STORE_SCHEMA_VERSION)
-            .is_some_and(|l| is_lease_alive(&proc_dir, &l));
-        if !keep {
+            .filter(|l| l.schema_version == STORE_SCHEMA_VERSION && is_lease_alive(proc_dir, l));
+        on_entry(path, live);
+    }
+}
+
+/// Sweep stale or corrupt leases when caller holds `StoreWriteLock`. Never called by read-only commands.
+pub fn cleanup_stale_leases_under_write_lock(paths: &HeadlessPaths) {
+    let proc_dir = proc_root();
+    if fs::read_dir(&proc_dir).is_err() {
+        return;
+    }
+    for_each_lease_file(paths, &proc_dir, false, |path, live| {
+        if live.is_none() {
             let _ = fs::remove_file(path);
         }
-    }
+    });
 }
 
 pub fn is_lease_alive(proc_dir: &Path, lease: &ProcessLease) -> bool {
@@ -177,21 +185,6 @@ pub fn is_lease_alive(proc_dir: &Path, lease: &ProcessLease) -> bool {
 
 fn open_proc_table() -> Result<(PathBuf, fs::ReadDir, u32), String> {
     let proc_dir = proc_root();
-    match fs::metadata(&proc_dir) {
-        Ok(m) if m.is_dir() => {}
-        Ok(_) => {
-            return Err(format!(
-                "Process table '{}' is not a directory.",
-                proc_dir.display()
-            ));
-        }
-        Err(e) => {
-            return Err(format!(
-                "Process table '{}' is unavailable: {e}",
-                proc_dir.display()
-            ));
-        }
-    }
     let entries = fs::read_dir(&proc_dir).map_err(|e| {
         format!(
             "Cannot enumerate process table '{}' ({e}).",
@@ -260,28 +253,11 @@ pub fn observe_runtime_state(paths: &HeadlessPaths) -> RuntimeState {
     }
 
     let mut managed_by_pid: HashMap<u32, String> = HashMap::new();
-    if let Ok(entries) = fs::read_dir(paths.leases_dir()) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if !fname.ends_with(".json") || fname.contains(".tmp.") {
-                continue;
-            }
-            let Ok(Some(bytes)) =
-                read_regular_file_opt_bounded(&path, MAX_LEASE_BYTES, "Process lease")
-            else {
-                continue;
-            };
-            let Ok(lease) = serde_json::from_slice::<ProcessLease>(&bytes) else {
-                continue;
-            };
-            if lease.schema_version == STORE_SCHEMA_VERSION && is_lease_alive(&proc_dir, &lease) {
-                managed_by_pid.insert(lease.pid, lease.account_id);
-            }
+    for_each_lease_file(paths, &proc_dir, true, |_, live| {
+        if let Some(lease) = live {
+            managed_by_pid.insert(lease.pid, lease.account_id);
         }
-    }
+    });
 
     let canonical_bin = std::env::var_os("AGY_SWITCH_CLI_AGY_BIN")
         .filter(|v| !v.is_empty())

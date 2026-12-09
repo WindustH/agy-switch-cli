@@ -70,13 +70,6 @@ pub(crate) fn format_validation_blocked_warning(target_id: &str) -> String {
     )
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct SlotSyncBackOutcome {
-    pub synced_account_id: Option<String>,
-    pub token_updated: bool,
-    pub refresh_token_rotated: bool,
-}
-
 fn slot_access_token_is_fresher(extracted: &ExtractedSessionToken, existing: &TokenRecord) -> bool {
     extracted.access_token.as_deref().is_some_and(|at| {
         let trimmed = at.trim();
@@ -98,18 +91,15 @@ fn slot_access_token_is_fresher(extracted: &ExtractedSessionToken, existing: &To
     })
 }
 
-fn slot_token_updates_account(
-    extracted: &ExtractedSessionToken,
-    account: &AccountRecord,
-) -> (bool, bool) {
+fn slot_token_updates_account(extracted: &ExtractedSessionToken, account: &AccountRecord) -> bool {
     let new_rt = extracted.refresh_token.trim();
     let rt_rotated = !new_rt.is_empty() && new_rt != account.token.refresh_token.trim();
-    let at_fresher = slot_access_token_is_fresher(extracted, &account.token);
-    let id_added = extracted.id_token.is_some() && account.token.id_token.is_none();
-    (rt_rotated || at_fresher || id_added, rt_rotated)
+    rt_rotated
+        || slot_access_token_is_fresher(extracted, &account.token)
+        || (extracted.id_token.is_some() && account.token.id_token.is_none())
 }
 
-fn build_synced_token_record(
+pub(crate) fn build_synced_token_record(
     extracted: &ExtractedSessionToken,
     existing: &TokenRecord,
     now_unix: i64,
@@ -167,6 +157,20 @@ fn build_synced_token_record(
     }
 }
 
+fn is_rotated_match_for(
+    snapshot: &StoreSnapshot,
+    email_hint: Option<&str>,
+    rt_digest: &str,
+    candidate: &AccountRecord,
+) -> bool {
+    email_hint.is_some_and(|e| e.eq_ignore_ascii_case(&candidate.email))
+        && !snapshot
+            .accounts
+            .iter()
+            .any(|other| other.token.refresh_token_fingerprint() == rt_digest)
+        && !candidate.has_superseded_refresh_token_digest(rt_digest)
+}
+
 fn resolve_owner_for_extracted<'a>(
     extracted: &ExtractedSessionToken,
     snapshot: &'a StoreSnapshot,
@@ -175,47 +179,38 @@ fn resolve_owner_for_extracted<'a>(
     let owned_by = |acc: &AccountRecord| {
         acc.token.refresh_token_fingerprint() == extracted.refresh_token_digest
     };
-    let rotated_match = |acc: &AccountRecord| {
-        !snapshot
-            .accounts
-            .iter()
-            .any(|other| other.id != acc.id && owned_by(other))
-            && extracted
-                .email_hint
-                .as_deref()
-                .is_some_and(|e| e.eq_ignore_ascii_case(&acc.email))
-            && !acc.has_superseded_refresh_token_digest(&extracted.refresh_token_digest)
+    let rotated = |acc: &AccountRecord| {
+        is_rotated_match_for(
+            snapshot,
+            extracted.email_hint.as_deref(),
+            &extracted.refresh_token_digest,
+            acc,
+        )
     };
 
     if let Some(target_id) = pinned_owner_id {
         let acc = snapshot.accounts.iter().find(|a| a.id == target_id)?;
-        return (owned_by(acc) || rotated_match(acc)).then_some(acc);
+        return (owned_by(acc) || rotated(acc)).then_some(acc);
     }
-    if let Some(sel) = snapshot.selected_account().filter(|a| owned_by(a)) {
-        return Some(sel);
-    }
-    if let Some(other) = snapshot.accounts.iter().find(|a| owned_by(a)) {
-        return Some(other);
-    }
-    snapshot.selected_account().filter(|a| rotated_match(a))
+    snapshot
+        .selected_account()
+        .filter(|a| owned_by(a))
+        .or_else(|| snapshot.accounts.iter().find(|a| owned_by(a)))
+        .or_else(|| snapshot.selected_account().filter(|a| rotated(a)))
 }
 
 /// Returns `true` when an active slot payload reflects a non-superseded rotated RT for `selected`.
 pub(crate) fn slot_matches_selected_rotated_account(
-    _repo: &StoreRepository,
     snapshot: &StoreSnapshot,
     parsed: &ParsedSessionPayload,
     selected: &AccountRecord,
 ) -> bool {
-    parsed
-        .email_hint
-        .as_deref()
-        .is_some_and(|hint| hint.eq_ignore_ascii_case(&selected.email))
-        && !snapshot
-            .accounts
-            .iter()
-            .any(|a| a.token.refresh_token_fingerprint() == parsed.refresh_token_digest)
-        && !selected.has_superseded_refresh_token_digest(&parsed.refresh_token_digest)
+    is_rotated_match_for(
+        snapshot,
+        parsed.email_hint.as_deref(),
+        &parsed.refresh_token_digest,
+        selected,
+    )
 }
 
 fn sync_back_extracted(
@@ -223,59 +218,44 @@ fn sync_back_extracted(
     owner: &AccountRecord,
     extracted: &ExtractedSessionToken,
     now_unix: i64,
-) -> CliResult<SlotSyncBackOutcome> {
-    let (needs_update, _) = slot_token_updates_account(extracted, owner);
-    if !needs_update {
-        return Ok(SlotSyncBackOutcome {
-            synced_account_id: Some(owner.id.clone()),
-            token_updated: false,
-            refresh_token_rotated: false,
-        });
+) -> CliResult<bool> {
+    if !slot_token_updates_account(extracted, owner) {
+        return Ok(false);
     }
     let owner_id = owner.id.as_str();
-    let (accepted, token_updated, refresh_token_rotated) = repo.with_write_lock(|tx| {
+    repo.with_write_lock(|tx| {
         let Some(latest) = tx.load_account_opt(owner_id)? else {
-            return Ok((false, false, false));
+            return Ok(false);
         };
-        if latest.has_superseded_refresh_token(&extracted.refresh_token) {
-            return Ok((false, false, false));
-        }
-        let (still_needs, rt_rotated) = slot_token_updates_account(extracted, &latest);
-        if !still_needs {
-            return Ok((true, false, false));
+        if latest.has_superseded_refresh_token(&extracted.refresh_token)
+            || !slot_token_updates_account(extracted, &latest)
+        {
+            return Ok(false);
         }
         let merged = build_synced_token_record(extracted, &latest.token, now_unix);
         let _ = tx.merge_refreshed_token(owner_id, merged, None, now_unix)?;
-        Ok((true, true, rt_rotated))
-    })?;
-    Ok(if accepted {
-        SlotSyncBackOutcome {
-            synced_account_id: Some(owner.id.clone()),
-            token_updated,
-            refresh_token_rotated,
-        }
-    } else {
-        SlotSyncBackOutcome::default()
+        Ok(true)
     })
 }
 
-/// Single-path effective-slot pre-switch sync-back under `L1`.
+/// Single-path effective-slot pre-switch sync-back under `L1`, returning the outgoing owner ID if recognized.
 pub(crate) fn sync_back_pre_switch_snapshot(
     repo: &StoreRepository,
     pre_snap: &BackendPreWriteSnapshot,
     snapshot: &StoreSnapshot,
     now_unix: i64,
-) -> CliResult<SlotSyncBackOutcome> {
-    let Some(bytes) = pre_snap.effective_slot_bytes() else {
-        return Ok(SlotSyncBackOutcome::default());
-    };
-    let Ok(extracted) = extract_session_token_from_bytes(bytes, "Active session slot") else {
-        return Ok(SlotSyncBackOutcome::default());
+) -> CliResult<Option<String>> {
+    let Some(extracted) = pre_snap
+        .effective_slot_bytes()
+        .and_then(|b| extract_session_token_from_bytes(b, "Active session slot").ok())
+    else {
+        return Ok(None);
     };
     let Some(owner) = resolve_owner_for_extracted(&extracted, snapshot, None) else {
-        return Ok(SlotSyncBackOutcome::default());
+        return Ok(None);
     };
-    sync_back_extracted(repo, owner, &extracted, now_unix)
+    let _ = sync_back_extracted(repo, owner, &extracted, now_unix)?;
+    Ok(Some(owner.id.clone()))
 }
 
 /// Single-path effective-slot post-`/usage` sync-back for a known active account.
@@ -284,37 +264,38 @@ pub(crate) fn sync_back_active_slot_for_account(
     backend: &dyn CredentialBackend,
     account_id: &str,
     now_unix: i64,
-) -> CliResult<SlotSyncBackOutcome> {
-    let raw_bytes = if backend.uses_keyring() {
+) -> CliResult<bool> {
+    let keyring_bytes = if backend.uses_keyring() {
         match backend.read_raw_keyring_secret() {
-            Ok(Some(b)) => Some(b),
-            Ok(None) if backend.uses_file() => read_regular_file_opt_bounded(
-                &repo.paths().active_slot_file,
-                MAX_STORE_FILE_BYTES,
-                "Active session file",
-            )
-            .ok()
-            .flatten(),
-            _ => None,
+            Ok(opt) => opt,
+            Err(_) => return Ok(false),
         }
     } else {
-        read_regular_file_opt_bounded(
-            &repo.paths().active_slot_file,
-            MAX_STORE_FILE_BYTES,
-            "Active session file",
-        )
-        .ok()
-        .flatten()
+        None
     };
-    let Some(bytes) = raw_bytes else {
-        return Ok(SlotSyncBackOutcome::default());
-    };
-    let Ok(extracted) = extract_session_token_from_bytes(&bytes, "Active session slot") else {
-        return Ok(SlotSyncBackOutcome::default());
+    let raw_bytes = keyring_bytes.or_else(|| {
+        backend
+            .uses_file()
+            .then(|| {
+                read_regular_file_opt_bounded(
+                    &repo.paths().active_slot_file,
+                    MAX_STORE_FILE_BYTES,
+                    "Active session file",
+                )
+                .ok()
+                .flatten()
+            })
+            .flatten()
+    });
+    let Some(extracted) = raw_bytes
+        .as_deref()
+        .and_then(|b| extract_session_token_from_bytes(b, "Active session slot").ok())
+    else {
+        return Ok(false);
     };
     let snapshot = repo.read_snapshot()?;
     let Some(owner) = resolve_owner_for_extracted(&extracted, &snapshot, Some(account_id)) else {
-        return Ok(SlotSyncBackOutcome::default());
+        return Ok(false);
     };
     sync_back_extracted(repo, owner, &extracted, now_unix)
 }
@@ -358,7 +339,7 @@ pub fn preview_switch_dry_run(
 
     let snapshot = repo.read_snapshot()?;
     let target = snapshot.select(selector)?;
-    validate_target_usable(target, now_unix, true)?;
+    validate_target_usable(target)?;
     let missing_scopes = registry.missing_required_scopes(&target.token);
     if !missing_scopes.is_empty() {
         return Err(missing_scopes_error(target, &missing_scopes));
@@ -467,7 +448,6 @@ pub fn execute_switch_with_idle_policy(
         registry,
         selector,
         RunningGuardMode::from_flags(options.allow_running, require_idle),
-        true,
         now_unix,
     )
 }
@@ -488,7 +468,6 @@ pub fn execute_switch_with_slot_lock(
         registry,
         selector,
         RunningGuardMode::from_flags(allow_running, false),
-        false,
         now_unix,
     )
 }
@@ -501,7 +480,6 @@ pub(crate) fn execute_switch_with_slot_lock_and_guard(
     registry: &OAuthClientRegistry,
     selector: &str,
     guard_mode: RunningGuardMode,
-    allow_validation_blocked: bool,
     now_unix: i64,
 ) -> CliResult<SwitchOutcome> {
     let paths = repo.paths();
@@ -515,21 +493,17 @@ pub(crate) fn execute_switch_with_slot_lock_and_guard(
 
     let snapshot = repo.read_snapshot()?;
     let target_initial = snapshot.select(selector)?.clone();
-    validate_target_usable(&target_initial, clock.now_unix(), allow_validation_blocked)?;
+    validate_target_usable(&target_initial)?;
 
     enforce_required_scopes(repo, &target_initial, registry, clock.now_unix())?;
 
     let pre_snap = backend.snapshot_replicas_before_write(paths)?;
-    let outgoing_owner = pre_snap
-        .effective_slot_bytes()
-        .and_then(|b| extract_session_token_from_bytes(b, "Active session slot").ok())
-        .and_then(|ex| resolve_owner_for_extracted(&ex, &snapshot, None))
-        .map(|acc| acc.id.clone());
-    let _ = sync_back_pre_switch_snapshot(repo, &pre_snap, &snapshot, clock.now_unix())?;
+    let outgoing_owner =
+        sync_back_pre_switch_snapshot(repo, &pre_snap, &snapshot, clock.now_unix())?;
 
     let commit_now = clock.now_unix();
     let latest_target = repo.read_account_unchecked(&target_initial.id)?;
-    validate_target_usable(&latest_target, commit_now, allow_validation_blocked)?;
+    validate_target_usable(&latest_target)?;
 
     let payload = serialize_session_payload_for_slot(&latest_target, paths.slot_kind, commit_now)?;
     let target_digest = bytes_sha256_hex(payload.as_bytes());
@@ -654,11 +628,7 @@ fn handle_slot_mutation_err(
     )
 }
 
-pub(crate) fn validate_target_usable(
-    target: &AccountRecord,
-    now_unix: i64,
-    allow_validation_blocked: bool,
-) -> CliResult<()> {
+pub(crate) fn validate_target_usable(target: &AccountRecord) -> CliResult<()> {
     if target.disabled {
         return match target.disabled_code {
             Some(DisableReasonCode::ScopeReauthRequired) => Err(CliError::auth(
@@ -680,15 +650,6 @@ pub(crate) fn validate_target_usable(
                 target.id, target.email, target.id
             ))),
         };
-    }
-    if !allow_validation_blocked && target.is_validation_blocked_at(now_unix) {
-        return Err(CliError::auth(
-            "account_validation_blocked",
-            format!(
-                "Account '{}' ({}) is blocked pending Google account verification.",
-                target.id, target.email
-            ),
-        ));
     }
     Ok(())
 }

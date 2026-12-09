@@ -175,7 +175,7 @@ fn prepare_account_before_spawn(
     };
     let target_id = target.id.clone();
     let ts = clock.now_unix();
-    validate_target_usable(target, ts, true)?;
+    validate_target_usable(target)?;
     enforce_required_scopes(repo, target, registry, ts)?;
     if let RuntimeState::ManagedRunning {
         account_ids, pids, ..

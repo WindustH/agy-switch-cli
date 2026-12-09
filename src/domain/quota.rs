@@ -94,8 +94,6 @@ pub struct QuotaObservation {
     #[serde(default)]
     pub is_forbidden: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub forbidden_reason: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_groups: Option<Vec<QuotaGroup>>,
     #[serde(default)]
     pub source_env: QuotaSourceEnv,
@@ -109,7 +107,6 @@ impl QuotaObservation {
             models: Vec::new(),
             last_updated: now_unix,
             is_forbidden: false,
-            forbidden_reason: None,
             quota_groups: None,
             source_env,
             summary_source_env: None,
@@ -143,16 +140,13 @@ pub fn is_unused_full_bucket_reset_time(
 /// to `""` so downstream evaluators and renderers never treat untouched pools as expired.
 pub fn normalize_bucket_reset_time(raw: &str, remaining_fraction: Option<f64>) -> String {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
+    if remaining_fraction.is_some_and(|f| {
+        fraction_is_known(Some(f)) && is_unused_full_bucket_reset_time(trimmed, f, Some(true))
+    }) {
+        String::new()
+    } else {
+        trimmed.to_string()
     }
-    if fraction_is_known(remaining_fraction)
-        && remaining_fraction.is_some_and(|f| f >= 1.0)
-        && crate::domain::clock::parse_rfc3339_unix_seconds(trimmed).is_some_and(|ts| ts <= 0)
-    {
-        return String::new();
-    }
-    trimmed.to_string()
 }
 
 fn canonical_bucket_window(raw_window: &str, bucket_id_lower: &str) -> String {

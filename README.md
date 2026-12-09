@@ -23,7 +23,7 @@
 从本仓库 Releases 下载对应架构（`x86_64` / `aarch64`）的预编译压缩包并校验 SHA256：
 
 ```bash
-VER=v1.4.0
+VER=v1.4.1
 ARCH="$(uname -m)"   # x86_64 或 aarch64
 curl -fLO "https://github.com/MatrixC7/agy-switch-cli/releases/download/${VER}/agy-switch-cli-${VER}-${ARCH}-unknown-linux-musl.tar.gz"
 curl -fLO "https://github.com/MatrixC7/agy-switch-cli/releases/download/${VER}/agy-switch-cli-${VER}-${ARCH}-unknown-linux-musl.tar.gz.sha256"

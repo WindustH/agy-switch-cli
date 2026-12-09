@@ -1,5 +1,5 @@
 use crate::domain::account::{
-    AccountRecord, DisableReasonCode, PendingAuthFlow, PendingAuthRecord, STORE_SCHEMA_VERSION,
+    AccountRecord, DisableReasonCode, PendingAuthFlow, PendingAuthRecord,
 };
 use crate::domain::clock::{AnchoredClock, Clock};
 use crate::domain::token::{parse_scope_string, token_digest, TokenRecord};
@@ -12,7 +12,6 @@ use crate::transport::client::{
     HttpRequest, HttpResponse, HttpTransport, TimeoutClass, TransportError,
 };
 use serde::Deserialize;
-use std::time::Duration;
 use uuid::Uuid;
 
 pub const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
@@ -23,8 +22,6 @@ pub const TOKEN_REFRESH_SKEW_SECONDS: i64 = 900; // 15 minutes
 pub struct OAuthEndpoints {
     pub token_url: String,
     pub userinfo_url: String,
-    /// Base backoff unit (default `500ms` in production; tests can shrink to `5ms`).
-    pub base_backoff: Duration,
 }
 
 impl Default for OAuthEndpoints {
@@ -32,64 +29,86 @@ impl Default for OAuthEndpoints {
         Self {
             token_url: GOOGLE_TOKEN_URL.to_string(),
             userinfo_url: GOOGLE_USERINFO_URL.to_string(),
-            base_backoff: Duration::from_millis(500),
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OAuthErrorKind {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OAuthErrorKind {
     InvalidGrant,
     InsufficientScope,
     ClientAuthMismatch,
-    RateLimited { retry_after_secs: Option<u64> },
+    RateLimited,
     ServerOrTransport,
     ProtocolError,
 }
 
 #[derive(Debug, Clone)]
-pub struct StructuredOAuthError {
-    pub kind: OAuthErrorKind,
-    pub http_status: Option<u16>,
-    pub oauth_error_code: Option<String>,
-    pub safe_summary: String,
-}
+struct OAuthError(OAuthErrorKind, String);
 
-impl StructuredOAuthError {
-    pub fn into_cli_error(self) -> CliError {
-        match self.kind {
+impl OAuthError {
+    fn new(kind: OAuthErrorKind, summary: impl Into<String>) -> Self {
+        Self(kind, summary.into())
+    }
+
+    fn into_cli_error(self) -> CliError {
+        let Self(kind, summary) = self;
+        match kind {
             OAuthErrorKind::InvalidGrant => CliError::auth(
                 "oauth_invalid_grant",
                 format!(
-                    "{} Run `agy-switch-cli auth reauthorize <ID|EMAIL>` to re-authenticate.",
-                    self.safe_summary
+                    "{summary} Run `agy-switch-cli auth reauthorize <ID|EMAIL>` to re-authenticate."
                 ),
             ),
             OAuthErrorKind::InsufficientScope => CliError::auth(
                 "scope_reauth_required",
                 format!(
-                    "{} Token refresh cannot upgrade scopes (RFC 6749 §6); run `agy-switch-cli auth reauthorize <ID|EMAIL>`.",
-                    self.safe_summary
+                    "{summary} Token refresh cannot upgrade scopes (RFC 6749 §6); run `agy-switch-cli auth reauthorize <ID|EMAIL>`."
                 ),
             ),
             OAuthErrorKind::ClientAuthMismatch => CliError::auth(
                 "oauth_client_mismatch",
-                format!(
-                    "{} Check `ANTIGRAVITY_OAUTH_CLIENTS` configuration.",
-                    self.safe_summary
-                ),
+                format!("{summary} Check `ANTIGRAVITY_OAUTH_CLIENTS` configuration."),
             ),
-            OAuthErrorKind::RateLimited { .. } => CliError::io(
-                "oauth_rate_limited",
-                format!("{} Retry later.", self.safe_summary),
-            ),
-            OAuthErrorKind::ServerOrTransport => {
-                CliError::io("oauth_network_error", self.safe_summary)
+            OAuthErrorKind::RateLimited => {
+                CliError::io("oauth_rate_limited", format!("{summary} Retry later."))
             }
-            OAuthErrorKind::ProtocolError => {
-                CliError::auth("oauth_protocol_error", self.safe_summary)
-            }
+            OAuthErrorKind::ServerOrTransport => CliError::io("oauth_network_error", summary),
+            OAuthErrorKind::ProtocolError => CliError::auth("oauth_protocol_error", summary),
         }
+    }
+}
+
+fn trim_non_empty(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn build_token_record(
+    raw: RawTokenResponse,
+    refresh_token: String,
+    client_key: String,
+    inherit: Option<&TokenRecord>,
+    is_gcp_tos: bool,
+    post_now: i64,
+) -> TokenRecord {
+    let expires_in = raw.expires_in.max(60);
+    TokenRecord {
+        access_token: raw.access_token.trim().to_string(),
+        refresh_token,
+        expires_in,
+        expiry_timestamp: post_now.saturating_add(expires_in).max(1),
+        token_type: trim_non_empty(Some(&raw.token_type)).unwrap_or_else(|| "Bearer".into()),
+        id_token: raw
+            .id_token
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| inherit.and_then(|t| t.id_token.clone())),
+        oauth_client_key: Some(client_key),
+        granted_scopes: parse_scope_string(raw.scope.as_deref())
+            .or_else(|| inherit.and_then(|t| t.granted_scopes.clone())),
+        project_id: inherit.and_then(|t| t.project_id.clone()),
+        is_gcp_tos,
     }
 }
 
@@ -172,103 +191,63 @@ fn response_indicates_insufficient_scope(resp: &HttpResponse) -> bool {
     })
 }
 
-fn classify_oauth_http_failure(resp: &HttpResponse, client_key: &str) -> StructuredOAuthError {
+fn classify_oauth_http_failure(resp: &HttpResponse, client_key: &str) -> OAuthError {
     let status = resp.status;
     let raw_err = serde_json::from_slice::<RawOAuthErrorBody>(&resp.body)
         .ok()
         .and_then(|b| b.error);
     let safe_tag = canonical_oauth_error_tag(raw_err.as_deref());
-    let opt_tag = (safe_tag != "unspecified").then(|| safe_tag.to_string());
-
-    if status == 429 {
-        let retry_after_secs = resp
-            .header("retry-after")
-            .and_then(|v| v.trim().parse::<u64>().ok());
-        return StructuredOAuthError {
-            kind: OAuthErrorKind::RateLimited { retry_after_secs },
-            http_status: Some(status),
-            oauth_error_code: opt_tag,
-            safe_summary: format!(
-                "OAuth endpoint rate-limited (HTTP 429) for client '{client_key}'."
-            ),
-        };
-    }
-
-    if status >= 500 {
-        return StructuredOAuthError {
-            kind: OAuthErrorKind::ServerOrTransport,
-            http_status: Some(status),
-            oauth_error_code: opt_tag,
-            safe_summary: format!(
-                "OAuth server returned transient HTTP {status} for client '{client_key}'."
-            ),
-        };
-    }
-
-    match safe_tag {
-        "invalid_grant" if status == 400 => StructuredOAuthError {
-            kind: OAuthErrorKind::InvalidGrant,
-            http_status: Some(status),
-            oauth_error_code: Some("invalid_grant".into()),
-            safe_summary: format!(
-                "OAuth grant is expired or revoked (`invalid_grant`) for client '{client_key}'."
-            ),
-        },
-        "invalid_scope" | "insufficient_scope" => StructuredOAuthError {
-            kind: OAuthErrorKind::InsufficientScope,
-            http_status: Some(status),
-            oauth_error_code: Some(safe_tag.into()),
-            safe_summary: format!(
-                "OAuth token lacks required authorization scopes for client '{client_key}'."
-            ),
-        },
-        "invalid_client" | "unauthorized_client" => StructuredOAuthError {
-            kind: OAuthErrorKind::ClientAuthMismatch,
-            http_status: Some(status),
-            oauth_error_code: Some(safe_tag.into()),
-            safe_summary: format!(
+    let (kind, msg) = match safe_tag {
+        _ if status == 429 => (
+            OAuthErrorKind::RateLimited,
+            format!("OAuth endpoint rate-limited (HTTP 429) for client '{client_key}'."),
+        ),
+        _ if status >= 500 => (
+            OAuthErrorKind::ServerOrTransport,
+            format!("OAuth server returned transient HTTP {status} for client '{client_key}'."),
+        ),
+        "invalid_grant" if status == 400 => (
+            OAuthErrorKind::InvalidGrant,
+            format!("OAuth grant is expired or revoked (`invalid_grant`) for client '{client_key}'."),
+        ),
+        "invalid_scope" | "insufficient_scope" => (
+            OAuthErrorKind::InsufficientScope,
+            format!("OAuth token lacks required authorization scopes for client '{client_key}'."),
+        ),
+        "invalid_client" | "unauthorized_client" => (
+            OAuthErrorKind::ClientAuthMismatch,
+            format!(
                 "OAuth client authentication or binding rejected (`{safe_tag}`) for client '{client_key}'."
             ),
-        },
-        _ if (status == 401 || status == 403) && response_indicates_insufficient_scope(resp) => {
-            StructuredOAuthError {
-                kind: OAuthErrorKind::InsufficientScope,
-                http_status: Some(status),
-                oauth_error_code: Some("insufficient_scope".into()),
-                safe_summary: format!(
-                    "OAuth endpoint rejected token due to insufficient scopes (HTTP {status}) for client '{client_key}'."
-                ),
-            }
-        }
-        _ if status == 401 => StructuredOAuthError {
-            kind: OAuthErrorKind::ClientAuthMismatch,
-            http_status: Some(status),
-            oauth_error_code: opt_tag,
-            safe_summary: format!(
-                "OAuth client credentials rejected (HTTP 401) for client '{client_key}'."
+        ),
+        _ if (status == 401 || status == 403) && response_indicates_insufficient_scope(resp) => (
+            OAuthErrorKind::InsufficientScope,
+            format!(
+                "OAuth endpoint rejected token due to insufficient scopes (HTTP {status}) for client '{client_key}'."
             ),
-        },
-        _ => StructuredOAuthError {
-            kind: OAuthErrorKind::ProtocolError,
-            http_status: Some(status),
-            oauth_error_code: opt_tag,
-            safe_summary: format!(
+        ),
+        _ if status == 401 => (
+            OAuthErrorKind::ClientAuthMismatch,
+            format!("OAuth client credentials rejected (HTTP 401) for client '{client_key}'."),
+        ),
+        _ => (
+            OAuthErrorKind::ProtocolError,
+            format!(
                 "OAuth token request rejected (HTTP {status}, error={safe_tag}) for client '{client_key}'."
             ),
-        },
-    }
+        ),
+    };
+    OAuthError::new(kind, msg)
 }
 
-fn classify_transport_failure(err: TransportError, client_key: &str) -> StructuredOAuthError {
-    StructuredOAuthError {
-        kind: OAuthErrorKind::ServerOrTransport,
-        http_status: None,
-        oauth_error_code: None,
-        safe_summary: format!(
+fn classify_transport_failure(err: TransportError, client_key: &str) -> OAuthError {
+    OAuthError::new(
+        OAuthErrorKind::ServerOrTransport,
+        format!(
             "OAuth network transport error for client '{client_key}': {}",
             err.message
         ),
-    }
+    )
 }
 
 /// Persist an account's disabled state under `L3`, propagating any storage I/O error.
@@ -300,20 +279,18 @@ async fn execute_token_form(
     endpoints: &OAuthEndpoints,
     client: &OAuthClientConfig,
     form: Vec<(String, String)>,
-) -> Result<RawTokenResponse, StructuredOAuthError> {
+) -> Result<RawTokenResponse, OAuthError> {
     let req = HttpRequest::post_form(endpoints.token_url.clone(), form, TimeoutClass::OAuthToken);
     match transport.execute(req).await {
         Ok(resp) if (200..300).contains(&resp.status) => {
             serde_json::from_slice::<RawTokenResponse>(&resp.body).map_err(|_| {
-                StructuredOAuthError {
-                    kind: OAuthErrorKind::ProtocolError,
-                    http_status: Some(resp.status),
-                    oauth_error_code: None,
-                    safe_summary: format!(
+                OAuthError::new(
+                    OAuthErrorKind::ProtocolError,
+                    format!(
                         "OAuth token endpoint returned malformed JSON for client '{}'.",
                         client.key
                     ),
-                }
+                )
             })
         }
         Ok(resp) => Err(classify_oauth_http_failure(&resp, &client.key)),
@@ -341,41 +318,24 @@ pub async fn exchange_authorization_code(
 
     let raw = execute_token_form(transport, endpoints, &session.client, form)
         .await
-        .map_err(StructuredOAuthError::into_cli_error)?;
+        .map_err(OAuthError::into_cli_error)?;
 
     let post_now = clock.now_unix();
-    let refresh_token = raw
-        .refresh_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            CliError::auth(
-                "missing_refresh_token",
-                "Google OAuth response did not include a `refresh_token`. Revoke prior app consent in your Google Account and run `auth login` again.",
-            )
-        })?
-        .to_string();
+    let refresh_token = trim_non_empty(raw.refresh_token.as_deref()).ok_or_else(|| {
+        CliError::auth(
+            "missing_refresh_token",
+            "Google OAuth response did not include a `refresh_token`. Revoke prior app consent in your Google Account and run `auth login` again.",
+        )
+    })?;
 
-    let expires_in = raw.expires_in.max(60);
-    let expiry_timestamp = post_now.saturating_add(expires_in).max(1);
-
-    Ok(TokenRecord {
-        access_token: raw.access_token.trim().to_string(),
+    Ok(build_token_record(
+        raw,
         refresh_token,
-        expires_in,
-        expiry_timestamp,
-        token_type: if raw.token_type.trim().is_empty() {
-            "Bearer".into()
-        } else {
-            raw.token_type
-        },
-        id_token: raw.id_token.filter(|s| !s.trim().is_empty()),
-        oauth_client_key: Some(session.client.key.clone()),
-        granted_scopes: parse_scope_string(raw.scope.as_deref()),
-        project_id: None,
-        is_gcp_tos: true,
-    })
+        session.client.key.clone(),
+        None,
+        true,
+        post_now,
+    ))
 }
 
 pub async fn fetch_userinfo(
@@ -444,7 +404,7 @@ async fn refresh_raw_with_client(
     endpoints: &OAuthEndpoints,
     client: &OAuthClientConfig,
     refresh_token: &str,
-) -> Result<RawTokenResponse, StructuredOAuthError> {
+) -> Result<RawTokenResponse, OAuthError> {
     // RFC 6749 §6: omit `scope` on refresh to inherit original granted scopes.
     let form = vec![
         ("client_id".into(), client.client_id.clone()),
@@ -461,29 +421,29 @@ async fn execute_raw_refresh(
     registry: &OAuthClientRegistry,
     preselected: Option<OAuthClientConfig>,
     refresh_token: &str,
-) -> Result<(RawTokenResponse, String), StructuredOAuthError> {
+) -> Result<(RawTokenResponse, String), OAuthError> {
     if let Some(client) = preselected {
         return refresh_raw_with_client(transport, endpoints, &client, refresh_token)
             .await
             .map(|raw| (raw, client.key));
     }
     let candidates = registry.legacy_probe_candidates();
-    let mut last_err: Option<StructuredOAuthError> = None;
+    let mut last_err: Option<OAuthError> = None;
     for (idx, client) in candidates.iter().enumerate() {
         let has_more = idx + 1 < candidates.len();
         match refresh_raw_with_client(transport, endpoints, client, refresh_token).await {
             Ok(raw) => return Ok((raw, client.key.clone())),
-            Err(err) if has_more && err.kind == OAuthErrorKind::ClientAuthMismatch => {
+            Err(err) if has_more && err.0 == OAuthErrorKind::ClientAuthMismatch => {
                 last_err = Some(err);
             }
             Err(err) => return Err(err),
         }
     }
-    Err(last_err.unwrap_or(StructuredOAuthError {
-        kind: OAuthErrorKind::ClientAuthMismatch,
-        http_status: None,
-        oauth_error_code: None,
-        safe_summary: "No OAuth clients configured.".into(),
+    Err(last_err.unwrap_or_else(|| {
+        OAuthError::new(
+            OAuthErrorKind::ClientAuthMismatch,
+            "No OAuth clients configured.",
+        )
     }))
 }
 
@@ -495,46 +455,29 @@ fn normalize_refreshed_token(
     is_gcp_tos: bool,
     post_now: i64,
 ) -> (TokenRecord, bool) {
-    let rotated_rt = raw
-        .refresh_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| prev_rt.to_string());
+    let rotated_rt =
+        trim_non_empty(raw.refresh_token.as_deref()).unwrap_or_else(|| prev_rt.to_string());
     let was_rotated = rotated_rt != prev_rt;
-    let expires_in = raw.expires_in.max(60);
-    let token = TokenRecord {
-        access_token: raw.access_token.trim().to_string(),
-        refresh_token: rotated_rt,
-        expires_in,
-        expiry_timestamp: post_now.saturating_add(expires_in).max(1),
-        token_type: if raw.token_type.trim().is_empty() {
-            "Bearer".into()
-        } else {
-            raw.token_type
-        },
-        id_token: raw
-            .id_token
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| inherit.and_then(|t| t.id_token.clone())),
-        oauth_client_key: Some(used_client_key),
-        granted_scopes: parse_scope_string(raw.scope.as_deref())
-            .or_else(|| inherit.and_then(|t| t.granted_scopes.clone())),
-        project_id: inherit.and_then(|t| t.project_id.clone()),
+    let token = build_token_record(
+        raw,
+        rotated_rt,
+        used_client_key,
+        inherit,
         is_gcp_tos,
-    };
+        post_now,
+    );
     (token, was_rotated)
 }
 
 fn handle_account_refresh_oauth_error(
     repo: &StoreRepository,
     account_id: &str,
-    err: StructuredOAuthError,
+    err: OAuthError,
     post_now: i64,
 ) -> CliError {
-    let cli_err = err.clone().into_cli_error();
-    match err.kind {
+    let kind = err.0;
+    let cli_err = err.into_cli_error();
+    match kind {
         OAuthErrorKind::InvalidGrant => persist_disable_or_report_io_error(
             repo,
             account_id,
@@ -613,10 +556,7 @@ fn bind_pending_account(
         record.record_superseded_digest(dig);
     }
     record.name = user_info.display_name();
-    record.custom_label = custom_label
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    record.custom_label = trim_non_empty(custom_label);
     if !missing_scopes.is_empty() {
         record.disabled = true;
         record.disabled_code = Some(DisableReasonCode::ScopeReauthRequired);
@@ -726,31 +666,195 @@ async fn refresh_existing_account_for_add(
         ));
     }
 
-    match fetch_userinfo(transport, endpoints, &saved_acc.token.access_token).await {
-        Ok(u) => {
-            saved_acc = repo.with_write_lock(|tx| {
-                tx.update_account_identity_metadata(
-                    existing_id,
-                    Some(&u.email),
-                    u.display_name().as_deref(),
-                    custom_label,
-                )
-            })?;
-        }
-        Err(err) if err.error_code == "scope_reauth_required" => {
-            return Err(persist_disable_or_report_io_error(
-                repo,
-                existing_id,
-                DisableReasonCode::ScopeReauthRequired,
-                "Userinfo endpoint rejected token due to insufficient scopes.".into(),
-                clock.now_unix(),
-                err,
-            ));
-        }
-        Err(err) => return Err(err),
-    }
+    let u = fetch_userinfo_or_disable_scope(
+        repo,
+        transport,
+        endpoints,
+        existing_id,
+        &saved_acc.token.access_token,
+        "Userinfo endpoint rejected token due to insufficient scopes.",
+        clock,
+    )
+    .await?;
+    saved_acc = repo.with_write_lock(|tx| {
+        tx.update_account_identity_metadata(
+            existing_id,
+            Some(&u.email),
+            u.display_name().as_deref(),
+            custom_label,
+        )
+    })?;
 
     Ok((saved_acc, false))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_userinfo_or_disable_scope(
+    repo: &StoreRepository,
+    transport: &dyn HttpTransport,
+    endpoints: &OAuthEndpoints,
+    account_id: &str,
+    access_token: &str,
+    reason: &str,
+    clock: &AnchoredClock,
+) -> CliResult<UserInfo> {
+    match fetch_userinfo(transport, endpoints, access_token).await {
+        Ok(u) => Ok(u),
+        Err(err) if err.error_code == "scope_reauth_required" => {
+            Err(persist_disable_or_report_io_error(
+                repo,
+                account_id,
+                DisableReasonCode::ScopeReauthRequired,
+                reason.into(),
+                clock.now_unix(),
+                err,
+            ))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_new_pending_account(
+    repo: &StoreRepository,
+    transport: &dyn HttpTransport,
+    endpoints: &OAuthEndpoints,
+    registry: &OAuthClientRegistry,
+    pending_id: &str,
+    superseded_digests: &[String],
+    token: TokenRecord,
+    custom_label: Option<&str>,
+    is_login: bool,
+    clock: &AnchoredClock,
+) -> CliResult<(AccountRecord, bool)> {
+    let missing = registry.missing_required_scopes(&token);
+    let joined = missing.join(", ");
+    match fetch_userinfo(transport, endpoints, &token.access_token).await {
+        Ok(user_info) => {
+            let (saved, created) = bind_pending_account(
+                repo,
+                pending_id,
+                superseded_digests,
+                token,
+                &user_info,
+                custom_label,
+                &missing,
+                clock.now_unix(),
+            )?;
+            if !missing.is_empty() {
+                let (head, tail) = if is_login {
+                    (
+                        "OAuth consent",
+                        "Account was saved in disabled state; run `agy-switch-cli auth reauthorize",
+                    )
+                } else {
+                    ("Refresh token", "Token was safely saved in disabled state; run `agy-switch-cli auth reauthorize")
+                };
+                let verb = if is_login { "did not grant" } else { "lacks" };
+                let suffix = if is_login {
+                    "` and approve all scopes."
+                } else {
+                    "`."
+                };
+                return Err(CliError::auth(
+                    "scope_reauth_required",
+                    format!("{head} for '{}' ({}) {verb} required OAuth scope(s) ({joined}). {tail} {}{suffix}", saved.id, saved.email, saved.id),
+                ));
+            }
+            Ok((saved, created))
+        }
+        Err(_) if !missing.is_empty() => Err(CliError::auth(
+            "scope_reauth_required",
+            if is_login {
+                format!("OAuth consent did not grant required scope(s) ({joined}); issued token was preserved in pending_auth. Approve all requested scopes during `agy-switch-cli auth login`.")
+            } else {
+                format!("Refresh token lacks required OAuth scope(s) ({joined}); rotated token was preserved in pending_auth. Run `agy-switch-cli auth login` instead.")
+            },
+        )),
+        Err(u_err) => Err(u_err),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_reauthorize_pending(
+    repo: &StoreRepository,
+    transport: &dyn HttpTransport,
+    endpoints: &OAuthEndpoints,
+    pending: &mut PendingAuthRecord,
+    target_id: &str,
+    token: TokenRecord,
+    missing: &[String],
+    extra_superseded: &[String],
+    from_resume: bool,
+    clock: &AnchoredClock,
+) -> CliResult<AccountRecord> {
+    let reason = if from_resume {
+        "Userinfo endpoint rejected pending reauthorized token due to insufficient scopes."
+    } else {
+        "Userinfo endpoint rejected reauthorized token due to insufficient scopes."
+    };
+    let user_info = fetch_userinfo_or_disable_scope(
+        repo,
+        transport,
+        endpoints,
+        target_id,
+        &token.access_token,
+        reason,
+        clock,
+    )
+    .await?;
+    let current_acc = repo.read_account_unchecked(target_id)?;
+    if !user_info.email.eq_ignore_ascii_case(&current_acc.email) {
+        if !pending.email_mismatch {
+            pending.email_mismatch = true;
+            repo.with_write_lock(|tx| tx.save_pending_auth(pending))?;
+        }
+        let safe_email = crate::cli::dto::terminal_text(&user_info.email);
+        let msg = if from_resume {
+            format!(
+                "Pending reauthorization email '{safe_email}' does not match target account '{}' ({}).",
+                current_acc.id, current_acc.email
+            )
+        } else {
+            format!(
+                "Reauthorization completed for '{safe_email}', which does not match target account '{}' ({}). Issued token was preserved in pending_auth; use `auth login` to add a new account.",
+                current_acc.id, current_acc.email
+            )
+        };
+        return Err(CliError::auth("reauthorize_email_mismatch", msg));
+    }
+    let commit_now = clock.now_unix();
+    let pid = pending.id.as_str();
+    let updated = repo.with_write_lock(|tx| {
+        let mut merged = tx.merge_reauthorized_token(
+            target_id,
+            token,
+            user_info.display_name(),
+            missing,
+            commit_now,
+        )?;
+        if !extra_superseded.is_empty() {
+            for d in extra_superseded {
+                merged.record_superseded_digest(d);
+            }
+            tx.save_account(&merged)?;
+        }
+        tx.remove_pending_auth(pid)?;
+        Ok(merged)
+    })?;
+    if !from_resume && !missing.is_empty() {
+        return Err(CliError::auth(
+            "scope_reauth_required",
+            format!(
+                "Reauthorization for '{}' ({}) did not grant required OAuth scope(s) ({}). Approve all requested scopes during `agy-switch-cli auth reauthorize {}`.",
+                updated.id,
+                updated.email,
+                missing.join(", "),
+                updated.id
+            ),
+        ));
+    }
+    Ok(updated)
 }
 
 /// Exchange and durably persist a `refresh_token` during `accounts add`.
@@ -807,7 +911,7 @@ pub async fn bootstrap_and_persist_refresh_token(
     });
 
     let mut superseded_digests = vec![input_digest.clone()];
-    let (pending_id, token) = if let Some(prev_p) = existing_pending {
+    let (pending_id, token) = if let Some(mut prev_p) = existing_pending {
         if let Some(ref orig_inp) = prev_p.input_rt_digest {
             superseded_digests.push(orig_inp.clone());
         }
@@ -818,101 +922,54 @@ pub async fn bootstrap_and_persist_refresh_token(
         {
             (prev_p.id, prev_p.token)
         } else {
-            let preselected = resolve_refresh_client(
+            prev_p.flow = PendingAuthFlow::AddToken;
+            prev_p.email_mismatch = false;
+            let next_tok = refresh_pending_record_token(
+                repo,
+                transport,
+                endpoints,
                 registry,
-                prev_p.token.oauth_client_key.as_deref(),
+                &mut prev_p,
                 explicit_client_key,
-            )?;
-            let effective_rt = prev_p.token.refresh_token.clone();
-            let (raw, used_client_key) =
-                execute_raw_refresh(transport, endpoints, registry, preselected, &effective_rt)
-                    .await
-                    .map_err(StructuredOAuthError::into_cli_error)?;
-            let post_now = clock.now_unix();
-            let (next_tok, was_rotated) = normalize_refreshed_token(
-                raw,
-                &effective_rt,
-                used_client_key,
-                Some(&prev_p.token),
                 true,
-                post_now,
-            );
-            let updated = PendingAuthRecord {
-                flow: PendingAuthFlow::AddToken,
-                email_mismatch: false,
-                token: next_tok.clone(),
-                created_at: post_now,
-                ..prev_p
-            };
-            save_pending_or_unpersisted(repo, &updated, was_rotated)?;
-            (updated.id, next_tok)
+                &clock,
+            )
+            .await?;
+            (prev_p.id, next_tok)
         }
     } else {
         let preselected = resolve_refresh_client(registry, None, explicit_client_key)?;
         let (raw, used_client_key) =
             execute_raw_refresh(transport, endpoints, registry, preselected, rt_trimmed)
                 .await
-                .map_err(StructuredOAuthError::into_cli_error)?;
+                .map_err(OAuthError::into_cli_error)?;
         let post_now = clock.now_unix();
         let (tok, was_rotated) =
             normalize_refreshed_token(raw, rt_trimmed, used_client_key, None, true, post_now);
-        let pending = PendingAuthRecord {
-            schema_version: STORE_SCHEMA_VERSION,
-            id: format!("pend-{}", Uuid::new_v4().simple()),
-            flow: PendingAuthFlow::AddToken,
-            token: tok.clone(),
-            email_mismatch: false,
-            input_rt_digest: Some(input_digest),
-            custom_label: custom_label
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-            created_at: post_now,
-        };
+        let pending = PendingAuthRecord::new(
+            PendingAuthFlow::AddToken,
+            tok.clone(),
+            Some(input_digest),
+            custom_label,
+            post_now,
+        );
         save_pending_or_unpersisted(repo, &pending, was_rotated)?;
         (pending.id, tok)
     };
 
-    let missing = registry.missing_required_scopes(&token);
-    match fetch_userinfo(transport, endpoints, &token.access_token).await {
-        Ok(user_info) => {
-            let (saved, created) = bind_pending_account(
-                repo,
-                &pending_id,
-                &superseded_digests,
-                token,
-                &user_info,
-                custom_label,
-                &missing,
-                clock.now_unix(),
-            )?;
-            if !missing.is_empty() {
-                return Err(CliError::auth(
-                    "scope_reauth_required",
-                    format!(
-                        "Refresh token for '{}' ({}) lacks required OAuth scope(s) ({}). Token was safely saved in disabled state; run `agy-switch-cli auth reauthorize {}`.",
-                        saved.id,
-                        saved.email,
-                        missing.join(", "),
-                        saved.id
-                    ),
-                ));
-            }
-            Ok((saved, created))
-        }
-        Err(u_err) => {
-            if !missing.is_empty() {
-                return Err(CliError::auth(
-                    "scope_reauth_required",
-                    format!(
-                        "Refresh token lacks required OAuth scope(s) ({}); rotated token was preserved in pending_auth. Run `agy-switch-cli auth login` instead.",
-                        missing.join(", ")
-                    ),
-                ));
-            }
-            Err(u_err)
-        }
-    }
+    finalize_new_pending_account(
+        repo,
+        transport,
+        endpoints,
+        registry,
+        &pending_id,
+        &superseded_digests,
+        token,
+        custom_label,
+        false,
+        &clock,
+    )
+    .await
 }
 
 /// Complete `auth login` code exchange: exchange -> save `0600` pending -> userinfo -> L3 upsert -> remove pending.
@@ -929,62 +986,28 @@ pub async fn complete_login_exchange_locked(
 ) -> CliResult<(AccountRecord, bool)> {
     let clock = AnchoredClock::new(now_unix);
     let token = exchange_authorization_code(transport, endpoints, session, code, now_unix).await?;
-    let post_now = clock.now_unix();
-    let pending = PendingAuthRecord {
-        schema_version: STORE_SCHEMA_VERSION,
-        id: format!("pend-{}", Uuid::new_v4().simple()),
-        flow: PendingAuthFlow::Login,
-        token: token.clone(),
-        email_mismatch: false,
-        input_rt_digest: None,
-        custom_label: custom_label
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
-        created_at: post_now,
-    };
+    let pending = PendingAuthRecord::new(
+        PendingAuthFlow::Login,
+        token.clone(),
+        None,
+        custom_label,
+        clock.now_unix(),
+    );
     save_pending_or_unpersisted(repo, &pending, true)?;
 
-    let missing = registry.missing_required_scopes(&token);
-    match fetch_userinfo(transport, endpoints, &token.access_token).await {
-        Ok(user_info) => {
-            let (saved, created) = bind_pending_account(
-                repo,
-                &pending.id,
-                &[],
-                token,
-                &user_info,
-                custom_label,
-                &missing,
-                clock.now_unix(),
-            )?;
-            if !missing.is_empty() {
-                return Err(CliError::auth(
-                    "scope_reauth_required",
-                    format!(
-                        "OAuth consent for '{}' ({}) did not grant required scope(s) ({}). Account was saved in disabled state; run `agy-switch-cli auth reauthorize {}` and approve all scopes.",
-                        saved.id,
-                        saved.email,
-                        missing.join(", "),
-                        saved.id
-                    ),
-                ));
-            }
-            Ok((saved, created))
-        }
-        Err(u_err) => {
-            if !missing.is_empty() {
-                return Err(CliError::auth(
-                    "scope_reauth_required",
-                    format!(
-                        "OAuth consent did not grant required scope(s) ({}); issued token was preserved in pending_auth. Approve all requested scopes during `agy-switch-cli auth login`.",
-                        missing.join(", ")
-                    ),
-                ));
-            }
-            Err(u_err)
-        }
-    }
+    finalize_new_pending_account(
+        repo,
+        transport,
+        endpoints,
+        registry,
+        &pending.id,
+        &[],
+        token,
+        custom_label,
+        true,
+        &clock,
+    )
+    .await
 }
 
 /// Complete `auth reauthorize <ID|EMAIL>` code exchange:
@@ -1008,79 +1031,30 @@ pub async fn complete_reauthorize_exchange_locked(
     if new_token.project_id.is_none() {
         new_token.project_id = current_acc.token.project_id.clone();
     }
-
-    let post_now = clock.now_unix();
-    let mut pending = PendingAuthRecord {
-        schema_version: STORE_SCHEMA_VERSION,
-        id: format!("pend-{}", Uuid::new_v4().simple()),
-        flow: PendingAuthFlow::Reauthorize {
+    let mut pending = PendingAuthRecord::new(
+        PendingAuthFlow::Reauthorize {
             target_account_id: target_id.to_string(),
         },
-        token: new_token.clone(),
-        email_mismatch: false,
-        input_rt_digest: None,
-        custom_label: None,
-        created_at: post_now,
-    };
+        new_token.clone(),
+        None,
+        None,
+        clock.now_unix(),
+    );
     save_pending_or_unpersisted(repo, &pending, true)?;
-
     let missing = registry.missing_required_scopes(&new_token);
-    let user_info = match fetch_userinfo(transport, endpoints, &new_token.access_token).await {
-        Ok(u) => u,
-        Err(err) if err.error_code == "scope_reauth_required" => {
-            return Err(persist_disable_or_report_io_error(
-                repo,
-                target_id,
-                DisableReasonCode::ScopeReauthRequired,
-                "Userinfo endpoint rejected reauthorized token due to insufficient scopes.".into(),
-                clock.now_unix(),
-                err,
-            ));
-        }
-        Err(err) => return Err(err),
-    };
-
-    if !user_info.email.eq_ignore_ascii_case(&current_acc.email) {
-        pending.email_mismatch = true;
-        repo.with_write_lock(|tx| tx.save_pending_auth(&pending))?;
-        return Err(CliError::auth(
-            "reauthorize_email_mismatch",
-            format!(
-                "Reauthorization completed for '{}', which does not match target account '{}' ({}). Issued token was preserved in pending_auth; use `auth login` to add a new account.",
-                crate::cli::dto::terminal_text(&user_info.email),
-                current_acc.id,
-                current_acc.email
-            ),
-        ));
-    }
-
-    let commit_now = clock.now_unix();
-    let updated = repo.with_write_lock(|tx| {
-        let merged = tx.merge_reauthorized_token(
-            target_id,
-            new_token,
-            user_info.display_name(),
-            &missing,
-            commit_now,
-        )?;
-        tx.remove_pending_auth(&pending.id)?;
-        Ok(merged)
-    })?;
-
-    if !missing.is_empty() {
-        return Err(CliError::auth(
-            "scope_reauth_required",
-            format!(
-                "Reauthorization for '{}' ({}) did not grant required OAuth scope(s) ({}). Approve all requested scopes during `agy-switch-cli auth reauthorize {}`.",
-                updated.id,
-                updated.email,
-                missing.join(", "),
-                updated.id
-            ),
-        ));
-    }
-
-    Ok(updated)
+    finalize_reauthorize_pending(
+        repo,
+        transport,
+        endpoints,
+        &mut pending,
+        target_id,
+        new_token,
+        &missing,
+        &[],
+        false,
+        &clock,
+    )
+    .await
 }
 
 #[derive(Debug, Clone)]
@@ -1090,16 +1064,22 @@ pub struct PendingResumeReport {
     pub unpersisted_error: Option<CliError>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn refresh_pending_record_token(
     repo: &StoreRepository,
     transport: &dyn HttpTransport,
     endpoints: &OAuthEndpoints,
     registry: &OAuthClientRegistry,
     rec: &mut PendingAuthRecord,
+    explicit_client_key: Option<&str>,
+    is_gcp_tos: bool,
     clock: &AnchoredClock,
 ) -> CliResult<TokenRecord> {
-    let bound_client =
-        resolve_refresh_client(registry, rec.token.oauth_client_key.as_deref(), None)?;
+    let bound_client = resolve_refresh_client(
+        registry,
+        rec.token.oauth_client_key.as_deref(),
+        explicit_client_key,
+    )?;
     let (raw, used_key) = execute_raw_refresh(
         transport,
         endpoints,
@@ -1108,14 +1088,14 @@ async fn refresh_pending_record_token(
         &rec.token.refresh_token,
     )
     .await
-    .map_err(StructuredOAuthError::into_cli_error)?;
+    .map_err(OAuthError::into_cli_error)?;
     let post_now = clock.now_unix();
     let (next_token, was_rotated) = normalize_refreshed_token(
         raw,
         &rec.token.refresh_token,
         used_key,
         Some(&rec.token),
-        rec.token.is_gcp_tos,
+        is_gcp_tos,
         post_now,
     );
     rec.token = next_token.clone();
@@ -1153,15 +1133,16 @@ pub async fn resume_pending_auth_records(
                 .is_expiring_within(clock.now_unix(), TOKEN_REFRESH_SKEW_SECONDS)
             {
                 extra_superseded.push(token_digest(&rec.token.refresh_token));
+                let is_gcp_tos = rec.token.is_gcp_tos;
                 let _ = refresh_pending_record_token(
-                    repo, transport, endpoints, registry, &mut rec, &clock,
+                    repo, transport, endpoints, registry, &mut rec, None, is_gcp_tos, &clock,
                 )
                 .await?;
             }
             let active_token = rec.token.clone();
             let missing = registry.missing_required_scopes(&active_token);
 
-            match &rec.flow {
+            match rec.flow.clone() {
                 PendingAuthFlow::AddToken | PendingAuthFlow::Login => {
                     let user_info =
                         fetch_userinfo(transport, endpoints, &active_token.access_token).await?;
@@ -1178,58 +1159,19 @@ pub async fn resume_pending_auth_records(
                     Ok(saved)
                 }
                 PendingAuthFlow::Reauthorize { target_account_id } => {
-                    let tid = target_account_id.clone();
-                    let user_info =
-                        match fetch_userinfo(transport, endpoints, &active_token.access_token).await
-                        {
-                            Ok(u) => u,
-                            Err(err) if err.error_code == "scope_reauth_required" => {
-                                return Err(persist_disable_or_report_io_error(
-                                    repo,
-                                    &tid,
-                                    DisableReasonCode::ScopeReauthRequired,
-                                    "Userinfo endpoint rejected pending reauthorized token due to insufficient scopes."
-                                        .into(),
-                                    clock.now_unix(),
-                                    err,
-                                ));
-                            }
-                            Err(err) => return Err(err),
-                        };
-                    let current_acc = repo.read_account_unchecked(&tid)?;
-                    if !user_info.email.eq_ignore_ascii_case(&current_acc.email) {
-                        if !rec.email_mismatch {
-                            rec.email_mismatch = true;
-                            repo.with_write_lock(|tx| tx.save_pending_auth(&rec))?;
-                        }
-                        return Err(CliError::auth(
-                            "reauthorize_email_mismatch",
-                            format!(
-                                "Pending reauthorization email '{}' does not match target account '{}' ({}).",
-                                crate::cli::dto::terminal_text(&user_info.email),
-                                current_acc.id,
-                                current_acc.email
-                            ),
-                        ));
-                    }
-                    let bind_now = clock.now_unix();
-                    repo.with_write_lock(|tx| {
-                        let mut updated = tx.merge_reauthorized_token(
-                            &tid,
-                            active_token,
-                            user_info.display_name(),
-                            &missing,
-                            bind_now,
-                        )?;
-                        if !extra_superseded.is_empty() {
-                            for d in &extra_superseded {
-                                updated.record_superseded_digest(d);
-                            }
-                            tx.save_account(&updated)?;
-                        }
-                        tx.remove_pending_auth(&pid)?;
-                        Ok(updated)
-                    })
+                    finalize_reauthorize_pending(
+                        repo,
+                        transport,
+                        endpoints,
+                        &mut rec,
+                        &target_account_id,
+                        active_token,
+                        &missing,
+                        &extra_superseded,
+                        true,
+                        &clock,
+                    )
+                    .await
                 }
             }
         }
@@ -1330,7 +1272,6 @@ mod tests {
             recorded: Mutex::new(Vec::new()),
         };
         let endpoints = OAuthEndpoints {
-            base_backoff: Duration::from_millis(1),
             ..OAuthEndpoints::default()
         };
         let client = OAuthClientConfig {

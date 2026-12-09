@@ -25,55 +25,8 @@ pub const MAX_USAGE_OUTPUT_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone)]
 pub enum OfficialCliUsageOutcome {
-    Quota {
-        groups: Vec<QuotaGroup>,
-        description: Option<String>,
-    },
-    ValidationBlocked {
-        reason: String,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OfficialCliQuotaError {
-    ExecutableNotFound,
-    InvalidProxy(String),
-    AuthRequired(String),
-    RateLimited,
-    Timeout(Duration),
-    OutputTooLarge,
-    CommandFailed(String),
-    Protocol(String),
-}
-
-impl OfficialCliQuotaError {
-    pub fn into_cli_error(self) -> CliError {
-        match self {
-            Self::ExecutableNotFound => CliError::env_not_ready(
-                "agy_not_found",
-                "Official `agy` executable not found in PATH. Install `agy` before refreshing quota.",
-            ),
-            Self::InvalidProxy(msg) => CliError::usage(msg),
-            Self::AuthRequired(msg) => CliError::auth("official_cli_auth_required", msg),
-            Self::RateLimited => CliError::io(
-                "quota_rate_limited",
-                "Official `agy` usage query was rate-limited. Retry later.",
-            ),
-            Self::Timeout(dur) => CliError::io(
-                "official_cli_timeout",
-                format!(
-                    "Official `agy -p \"/usage\"` timed out after {}s and was terminated.",
-                    dur.as_secs().max(1)
-                ),
-            ),
-            Self::OutputTooLarge => CliError::data(format!(
-                "Official `agy -p \"/usage\"` output exceeded the {} KiB safety limit.",
-                MAX_USAGE_OUTPUT_BYTES / 1024
-            )),
-            Self::CommandFailed(msg) => CliError::io("official_cli_usage_failed", msg),
-            Self::Protocol(msg) => CliError::data(msg),
-        }
-    }
+    Quota { groups: Vec<QuotaGroup> },
+    ValidationBlocked { reason: String },
 }
 
 pub trait OfficialCliQuotaRunner: Send + Sync {
@@ -81,7 +34,7 @@ pub trait OfficialCliQuotaRunner: Send + Sync {
         &'a self,
         paths: &'a HeadlessPaths,
         explicit_file_backend: bool,
-    ) -> BoxFuture<'a, Result<OfficialCliUsageOutcome, OfficialCliQuotaError>>;
+    ) -> BoxFuture<'a, CliResult<OfficialCliUsageOutcome>>;
 }
 
 /// Production official `agy -p "/usage" --output-format json < /dev/null` adapter.
@@ -89,15 +42,6 @@ pub trait OfficialCliQuotaRunner: Send + Sync {
 pub struct SystemOfficialCliRunner {
     pub timeout: Duration,
     pub proxy_override: Option<String>,
-}
-
-impl Default for SystemOfficialCliRunner {
-    fn default() -> Self {
-        Self {
-            timeout: OFFICIAL_CLI_USAGE_TIMEOUT,
-            proxy_override: None,
-        }
-    }
 }
 
 impl SystemOfficialCliRunner {
@@ -114,7 +58,7 @@ impl OfficialCliQuotaRunner for SystemOfficialCliRunner {
         &'a self,
         paths: &'a HeadlessPaths,
         explicit_file_backend: bool,
-    ) -> BoxFuture<'a, Result<OfficialCliUsageOutcome, OfficialCliQuotaError>> {
+    ) -> BoxFuture<'a, CliResult<OfficialCliUsageOutcome>> {
         Box::pin(async move {
             run_official_cli_usage_subprocess(
                 paths,
@@ -149,8 +93,6 @@ struct RawAgyCommand {
 
 #[derive(Debug, Deserialize)]
 struct RawAgyUsageData {
-    #[serde(default)]
-    description: Option<String>,
     #[serde(default)]
     groups: Vec<RawAgyUsageGroup>,
 }
@@ -262,7 +204,7 @@ pub fn parse_official_cli_usage_output(
     exit_code: Option<i32>,
     stdout_bytes: &[u8],
     stderr_bytes: &[u8],
-) -> Result<OfficialCliUsageOutcome, OfficialCliQuotaError> {
+) -> CliResult<OfficialCliUsageOutcome> {
     let parsed_json = extract_raw_agy_usage_json(stdout_bytes);
     if let Some(ref parsed) = parsed_json {
         let status_upper = parsed
@@ -289,23 +231,19 @@ pub fn parse_official_cli_usage_output(
 
         if status_upper == "SUCCESS" && exit_success {
             let cmd = parsed.command.as_ref().ok_or_else(|| {
-                OfficialCliQuotaError::Protocol(
-                    "Official `agy -p \"/usage\"` response is missing the `command` object."
-                        .to_string(),
+                CliError::data(
+                    "Official `agy -p \"/usage\"` response is missing the `command` object.",
                 )
             })?;
             if let Some(ref cmd_name) = cmd.name {
                 if !cmd_name.trim().is_empty() && !cmd_name.eq_ignore_ascii_case("usage") {
-                    return Err(OfficialCliQuotaError::Protocol(
-                        "Official `agy` returned unexpected command payload (expected `usage`)."
-                            .to_string(),
+                    return Err(CliError::data(
+                        "Official `agy` returned unexpected command payload (expected `usage`).",
                     ));
                 }
             }
             let data = cmd.data.as_ref().ok_or_else(|| {
-                OfficialCliQuotaError::Protocol(
-                    "Official `agy -p \"/usage\"` response is missing `command.data`.".to_string(),
-                )
+                CliError::data("Official `agy -p \"/usage\"` response is missing `command.data`.")
             })?;
 
             let groups = data
@@ -346,10 +284,7 @@ pub fn parse_official_cli_usage_output(
                 })
                 .collect();
 
-            return Ok(OfficialCliUsageOutcome::Quota {
-                groups,
-                description: data.description.clone(),
-            });
+            return Ok(OfficialCliUsageOutcome::Quota { groups });
         }
     }
 
@@ -367,21 +302,25 @@ pub fn parse_official_cli_usage_output(
         });
     }
     if text_indicates_auth_required(&combined_lower) {
-        return Err(OfficialCliQuotaError::AuthRequired(
-            "Official `agy` reported the active account is not authenticated or its credentials expired. Re-authenticate with `agy` or `agy-switch-cli auth reauthorize <ID|EMAIL>`."
-                .to_string(),
+        return Err(CliError::auth(
+            "official_cli_auth_required",
+            "Official `agy` reported the active account is not authenticated or its credentials expired. Re-authenticate with `agy` or `agy-switch-cli auth reauthorize <ID|EMAIL>`.",
         ));
     }
     if text_indicates_rate_limit(&combined_lower) {
-        return Err(OfficialCliQuotaError::RateLimited);
+        return Err(CliError::io(
+            "quota_rate_limited",
+            "Official `agy` usage query was rate-limited. Retry later.",
+        ));
     }
     if parsed_json.is_some() || !exit_success {
-        return Err(OfficialCliQuotaError::CommandFailed(format!(
-            "Official `agy -p \"/usage\"` failed (exit={exit_code:?})."
-        )));
+        return Err(CliError::io(
+            "official_cli_usage_failed",
+            format!("Official `agy -p \"/usage\"` failed (exit={exit_code:?})."),
+        ));
     }
-    Err(OfficialCliQuotaError::Protocol(
-        "Official `agy -p \"/usage\" --output-format json` did not return valid JSON.".to_string(),
+    Err(CliError::data(
+        "Official `agy -p \"/usage\" --output-format json` did not return valid JSON.",
     ))
 }
 
@@ -421,14 +360,19 @@ async fn run_official_cli_usage_subprocess(
     explicit_file_backend: bool,
     timeout: Duration,
     proxy_override: Option<&str>,
-) -> Result<OfficialCliUsageOutcome, OfficialCliQuotaError> {
+) -> CliResult<OfficialCliUsageOutcome> {
     let cfg_network = read_headless_config_readonly(paths)
         .ok()
         .map(|(cfg, _)| cfg.network);
     let proxy_directive = SubprocessProxyOverride::resolve(proxy_override, cfg_network.as_ref())
-        .map_err(|e| OfficialCliQuotaError::InvalidProxy(e.message))?;
+        .map_err(|e| CliError::usage(e.message))?;
 
-    let bin = resolve_agy_executable().ok_or(OfficialCliQuotaError::ExecutableNotFound)?;
+    let bin = resolve_agy_executable().ok_or_else(|| {
+        CliError::env_not_ready(
+            "agy_not_found",
+            "Official `agy` executable not found in PATH. Install `agy` before refreshing quota.",
+        )
+    })?;
 
     let mut cmd = tokio::process::Command::new(&bin);
     cmd.args(["-p", "/usage", "--output-format", "json"])
@@ -444,10 +388,13 @@ async fn run_official_cli_usage_subprocess(
     }
 
     let mut child = cmd.spawn().map_err(|e| {
-        OfficialCliQuotaError::CommandFailed(format!(
-            "Failed to spawn official `agy` binary '{}': {e}",
-            bin.display()
-        ))
+        CliError::io(
+            "official_cli_usage_failed",
+            format!(
+                "Failed to spawn official `agy` binary '{}': {e}",
+                bin.display()
+            ),
+        )
     })?;
 
     let stdout_pipe = child.stdout.take();
@@ -469,9 +416,9 @@ async fn run_official_cli_usage_subprocess(
                         std::future::pending::<()>().await;
                     }
                 }
-            } => Err(OfficialCliQuotaError::AuthRequired(
-                "Official `agy` prompted for interactive login (active account is unauthenticated or its grant expired). Re-authenticate with `agy` or `agy-switch-cli auth reauthorize <ID|EMAIL>`."
-                    .to_string(),
+            } => Err(CliError::auth(
+                "official_cli_auth_required",
+                "Official `agy` prompted for interactive login (active account is unauthenticated or its grant expired). Re-authenticate with `agy` or `agy-switch-cli auth reauthorize <ID|EMAIL>`.",
             )),
         }
     };
@@ -479,7 +426,10 @@ async fn run_official_cli_usage_subprocess(
     let outcome = match tokio::time::timeout(timeout, run_fut).await {
         Ok(Ok((Ok(status), (stdout_bytes, overflowed), (stderr_bytes, _)))) => {
             if overflowed {
-                Err(OfficialCliQuotaError::OutputTooLarge)
+                Err(CliError::data(format!(
+                    "Official `agy -p \"/usage\"` output exceeded the {} KiB safety limit.",
+                    MAX_USAGE_OUTPUT_BYTES / 1024
+                )))
             } else {
                 parse_official_cli_usage_output(
                     status.success(),
@@ -489,11 +439,18 @@ async fn run_official_cli_usage_subprocess(
                 )
             }
         }
-        Ok(Ok((Err(e), _, _))) => Err(OfficialCliQuotaError::CommandFailed(format!(
-            "Failed waiting for official `agy -p \"/usage\"`: {e}"
-        ))),
+        Ok(Ok((Err(e), _, _))) => Err(CliError::io(
+            "official_cli_usage_failed",
+            format!("Failed waiting for official `agy -p \"/usage\"`: {e}"),
+        )),
         Ok(Err(auth_err)) => Err(auth_err),
-        Err(_) => Err(OfficialCliQuotaError::Timeout(timeout)),
+        Err(_) => Err(CliError::io(
+            "official_cli_timeout",
+            format!(
+                "Official `agy -p \"/usage\"` timed out after {}s and was terminated.",
+                timeout.as_secs().max(1)
+            ),
+        )),
     };
 
     if outcome.is_err() {
@@ -509,6 +466,26 @@ pub struct ActiveSlotQuotaRefreshOutcome {
     pub token_synced_back: bool,
 }
 
+fn matched_slot_account_id(
+    identity: &SessionIdentity,
+    slot_state: &SlotInspectState,
+    snap: &crate::store::repository::StoreSnapshot,
+    rotated_candidate: Option<&AccountRecord>,
+) -> Option<String> {
+    match identity {
+        SessionIdentity::Matched { account_id, .. }
+        | SessionIdentity::DriftedKnown { account_id, .. } => Some(account_id.clone()),
+        SessionIdentity::DriftedExternal { .. } => {
+            let (SlotInspectState::Present(parsed), Some(cand)) = (slot_state, rotated_candidate)
+            else {
+                return None;
+            };
+            slot_matches_selected_rotated_account(snap, parsed, cand).then(|| cand.id.clone())
+        }
+        _ => None,
+    }
+}
+
 /// Resolve the currently active official slot account ID from `backend` + `StoreRepository`.
 pub fn resolve_active_official_slot_account_id(
     repo: &StoreRepository,
@@ -520,46 +497,31 @@ pub fn resolve_active_official_slot_account_id(
     let slot_state = backend.inspect_slot(paths);
     let session_id = resolve_session_identity(&slot_state, &snap);
 
-    let active_id = match session_id {
-        SessionIdentity::Matched { account_id, .. }
-        | SessionIdentity::DriftedKnown { account_id, .. } => account_id,
-        SessionIdentity::DriftedExternal { .. } => {
-            if let (SlotInspectState::Present(ref parsed), Some(sel_acc)) =
-                (&slot_state, snap.selected_account())
-            {
-                if slot_matches_selected_rotated_account(repo, &snap, parsed, sel_acc) {
-                    sel_acc.id.clone()
-                } else {
-                    return Err(CliError::not_found(
-                        "Active official `agy` slot holds an account not saved in this store. Run `agy-switch-cli accounts add --from-local` or `agy-switch-cli switch <ID|EMAIL>` first.",
-                    ));
-                }
-            } else {
-                return Err(CliError::not_found(
-                    "Active official `agy` slot holds an account not saved in this store. Run `agy-switch-cli accounts add --from-local` or `agy-switch-cli switch <ID|EMAIL>` first.",
-                ));
-            }
-        }
-        SessionIdentity::Uninitialized => {
-            return Err(CliError::env_not_ready(
+    let active_id = if let Some(id) =
+        matched_slot_account_id(&session_id, &slot_state, &snap, snap.selected_account())
+    {
+        id
+    } else {
+        return Err(match session_id {
+            SessionIdentity::DriftedExternal { .. } => CliError::not_found(
+                "Active official `agy` slot holds an account not saved in this store. Run `agy-switch-cli accounts add --from-local` or `agy-switch-cli switch <ID|EMAIL>` first.",
+            ),
+            SessionIdentity::Uninitialized => CliError::env_not_ready(
                 "agy_uninitialized",
                 format!(
                     "No active `agy` credential found at '{}'. Sign in with `agy` or switch to a saved account first.",
                     paths.active_slot_file.display()
                 ),
-            ));
-        }
-        SessionIdentity::Corrupt { detail } => {
-            return Err(CliError::data(format!(
+            ),
+            SessionIdentity::Corrupt { detail } => CliError::data(format!(
                 "Active official `agy` credential slot is corrupt: {detail}"
-            )));
-        }
-        SessionIdentity::Unverified { detail } => {
-            return Err(CliError::env_not_ready(
+            )),
+            SessionIdentity::Unverified { detail } => CliError::env_not_ready(
                 "slot_unverified",
                 format!("Cannot verify active official `agy` credential slot: {detail}"),
-            ));
-        }
+            ),
+            _ => unreachable!(),
+        });
     };
 
     if let Some(exp) = expected_account_id {
@@ -625,26 +587,10 @@ pub async fn refresh_active_slot_quota_with_runner(
     let post_slot = backend.inspect_slot(paths);
     let post_identity = resolve_session_identity(&post_slot, &post_snap);
     let post_active_acc = post_snap.accounts.iter().find(|a| a.id == active_id);
-    let post_identity_matches_active = match (&post_identity, &post_slot, post_active_acc) {
-        (
-            SessionIdentity::Matched { account_id, .. }
-            | SessionIdentity::DriftedKnown { account_id, .. },
-            _,
-            Some(_),
-        ) => account_id == &active_id,
-        (
-            SessionIdentity::DriftedExternal { .. },
-            SlotInspectState::Present(parsed),
-            Some(active_acc),
-        ) => {
-            parsed
-                .email_hint
-                .as_deref()
-                .is_some_and(|hint| hint.eq_ignore_ascii_case(&pre_active_email))
-                && slot_matches_selected_rotated_account(repo, &post_snap, parsed, active_acc)
-        }
-        _ => false,
-    };
+    let rotated_cand = post_active_acc.filter(|a| a.email.eq_ignore_ascii_case(&pre_active_email));
+    let post_identity_matches_active =
+        matched_slot_account_id(&post_identity, &post_slot, &post_snap, rotated_cand).as_deref()
+            == Some(active_id.as_str());
     if post_active_acc.is_none()
         || post_snap.index.revision != pre_index_rev
         || post_snap.index.selected_account_id != pre_selected_id
@@ -656,14 +602,14 @@ pub async fn refresh_active_slot_quota_with_runner(
         ));
     }
 
-    let sync_outcome =
+    let token_synced_back =
         sync_back_active_slot_for_account(repo, backend, &active_id, clock.now_unix())?;
-    let usage_outcome = probe_res.map_err(OfficialCliQuotaError::into_cli_error)?;
+    let usage_outcome = probe_res?;
 
     let mut obs = QuotaObservation::new(clock.now_unix(), QuotaSourceEnv::OfficialCli);
     obs.summary_source_env = Some(QuotaSourceEnv::OfficialCli);
     let (validation_block, allow_clear, is_validation_blocked) = match usage_outcome {
-        OfficialCliUsageOutcome::Quota { groups, .. } => {
+        OfficialCliUsageOutcome::Quota { groups } => {
             obs.quota_groups = (!groups.is_empty()).then_some(groups);
             (None, true, false)
         }
@@ -680,7 +626,7 @@ pub async fn refresh_active_slot_quota_with_runner(
     Ok(ActiveSlotQuotaRefreshOutcome {
         account: updated,
         validation_blocked: is_validation_blocked,
-        token_synced_back: sync_outcome.token_updated,
+        token_synced_back,
     })
 }
 
@@ -736,8 +682,7 @@ mod tests {
             br#"{"status":"ERROR","error":"authentication failed"}"#,
             b"https://accounts.google.com/o/oauth2/auth?secret=TOP_SECRET_999",
         )
-        .unwrap_err()
-        .into_cli_error();
+        .unwrap_err();
         assert_eq!(auth_err.exit_code.as_i32(), 6);
         assert_eq!(auth_err.error_code, "official_cli_auth_required");
         assert!(!auth_err.message.contains("TOP_SECRET_999"));
@@ -774,11 +719,10 @@ mod tests {
                 &'a self,
                 _: &'a HeadlessPaths,
                 _: bool,
-            ) -> BoxFuture<'a, Result<OfficialCliUsageOutcome, OfficialCliQuotaError>> {
+            ) -> BoxFuture<'a, CliResult<OfficialCliUsageOutcome>> {
                 Box::pin(async move {
                     (self.0)();
                     Ok(OfficialCliUsageOutcome::Quota {
-                        description: None,
                         groups: vec![QuotaGroup {
                             display_name: "Gemini Models".into(),
                             description: None,

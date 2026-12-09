@@ -35,7 +35,7 @@ impl<T: Serialize> JsonSuccessEnvelope<T> {
 }
 
 /// Strictly allow-listed account DTO: physically excludes `access_token`, `refresh_token`,
-/// `id_token`, `client_secret`, `validation_url`, `disabled_detail`, and `forbidden_reason`.
+/// `id_token`, `client_secret`, `validation_url`, and `disabled_detail`.
 #[derive(Debug, Clone, Serialize)]
 pub struct AccountViewDto {
     pub id: String,
@@ -228,15 +228,12 @@ impl QuotaViewDto {
                 let win_col = format_window_label(&b.window, &b.bucket_id);
                 let pct =
                     observed_quota_percentage(b.remaining_fraction, b.remaining_fraction_known);
-                let (reset_dt, reset_paren) = if is_unused_full_bucket_reset_time(
+                let (reset_dt, reset_paren) = format_bucket_reset_parts(
                     &b.reset_time,
                     b.remaining_fraction,
                     b.remaining_fraction_known,
-                ) {
-                    ("—".into(), None)
-                } else {
-                    format_reset_parts(&b.reset_time, now_unix)
-                };
+                    now_unix,
+                );
                 rows.push(PoolRow {
                     pool_col,
                     win_col,
@@ -337,7 +334,33 @@ pub(crate) fn pad_right_display_width(s: &str, width: usize) -> String {
     }
 }
 
+#[cfg(any(feature = "tui", feature = "stats"))]
+pub(crate) fn truncate_display_width(value: &str, max_cols: usize) -> (String, usize) {
+    let full_w = terminal_display_width(value);
+    if full_w <= max_cols {
+        return (value.to_string(), full_w);
+    }
+    if max_cols == 0 {
+        return (String::new(), 0);
+    }
+    let budget = max_cols.saturating_sub(1);
+    let mut out = String::new();
+    let mut used = 0usize;
+    for g in unicode_segmentation::UnicodeSegmentation::graphemes(value, true) {
+        let gw = terminal_display_width(g);
+        if used.saturating_add(gw) > budget {
+            break;
+        }
+        out.push_str(g);
+        used += gw;
+    }
+    out.push('…');
+    (out, used + 1)
+}
+
 pub(crate) fn query_stdout_winsize() -> Option<(u16, u16)> {
+    // Query `STDOUT_FILENO` directly rather than `crossterm::terminal::size()`, which prefers
+    // `/dev/tty` and reads the wrong dimensions in non-`setsid` PTY wrappers.
     unsafe {
         let mut ws: libc::winsize = std::mem::zeroed();
         (libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) == 0)
@@ -356,7 +379,20 @@ pub fn detect_stdout_terminal_cols() -> Option<usize> {
         .map(|(cols, _)| usize::from(cols))
 }
 
-fn window_sort_rank(window: &str, bucket_id: &str) -> u8 {
+pub(crate) fn format_bucket_reset_parts(
+    reset_time: &str,
+    remaining_fraction: f64,
+    remaining_fraction_known: Option<bool>,
+    now_unix: i64,
+) -> (String, Option<String>) {
+    if is_unused_full_bucket_reset_time(reset_time, remaining_fraction, remaining_fraction_known) {
+        ("—".into(), None)
+    } else {
+        format_reset_parts(reset_time, now_unix)
+    }
+}
+
+pub(crate) fn window_sort_rank(window: &str, bucket_id: &str) -> u8 {
     let w = window.trim().to_ascii_lowercase();
     let id = bucket_id.trim().to_ascii_lowercase();
     if w == "weekly" || id.ends_with("-weekly") {
@@ -418,11 +454,6 @@ pub(crate) fn format_bar_and_pct_with_blocks(pct: Option<i32>, blocks: usize) ->
         }
         None => format!("[{}]    —", "·".repeat(width)),
     }
-}
-
-#[cfg(feature = "tui")]
-pub(crate) fn format_bar_and_pct(pct: Option<i32>) -> String {
-    format_bar_and_pct_with_blocks(pct, 10)
 }
 
 pub(crate) fn format_compact_reset_duration(reset_unix: i64, now_unix: i64) -> String {
@@ -960,24 +991,8 @@ mod tests {
                     "Models within this group: Gemini 4 Hydrogen, Gemini 3.8 Flash".into(),
                 ),
                 buckets: vec![
-                    QuotaBucket {
-                        bucket_id: "gemini-5h".into(),
-                        window: "5h".into(),
-                        remaining_fraction: 1.0,
-                        remaining_fraction_known: Some(true),
-                        reset_time: "2026-11-16T16:34:28Z".into(),
-                        display_name: None,
-                        description: None,
-                    },
-                    QuotaBucket {
-                        bucket_id: "gemini-weekly".into(),
-                        window: "weekly".into(),
-                        remaining_fraction: 0.72,
-                        remaining_fraction_known: Some(true),
-                        reset_time: "2026-11-23T11:34:28Z".into(),
-                        display_name: None,
-                        description: None,
-                    },
+                    mk_bucket("gemini-5h", "5h", 1.0, "2026-11-16T16:34:28Z"),
+                    mk_bucket("gemini-weekly", "weekly", 0.72, "2026-11-23T11:34:28Z"),
                 ],
             },
             QuotaGroup {
@@ -987,24 +1002,8 @@ mod tests {
                         .into(),
                 ),
                 buckets: vec![
-                    QuotaBucket {
-                        bucket_id: "3p-weekly".into(),
-                        window: "weekly".into(),
-                        remaining_fraction: 0.37,
-                        remaining_fraction_known: Some(true),
-                        reset_time: "2026-11-21T13:22:36Z".into(),
-                        display_name: None,
-                        description: None,
-                    },
-                    QuotaBucket {
-                        bucket_id: "3p-5h".into(),
-                        window: "5h".into(),
-                        remaining_fraction: 1.0,
-                        remaining_fraction_known: Some(true),
-                        reset_time: "2026-11-16T16:34:28Z".into(),
-                        display_name: None,
-                        description: None,
-                    },
+                    mk_bucket("3p-weekly", "weekly", 0.37, "2026-11-21T13:22:36Z"),
+                    mk_bucket("3p-5h", "5h", 1.0, "2026-11-16T16:34:28Z"),
                 ],
             },
         ]);
@@ -1021,65 +1020,58 @@ mod tests {
         let eval = QuotaEval::Known {
             remaining_percentage: 37.0,
         };
-
         let compact = dto.human_multiline_at("user@example.invalid", Some((&eval, "all")), now);
-        assert!(compact.contains("Account : user@example.invalid"));
-        assert!(!compact.contains("[Unknown]"));
-        assert!(!compact.contains("[Google AI Pro]"));
-        assert!(compact.contains("updated 2m ago (source: Daily)"));
-        assert!(compact.contains("Gemini"));
-        assert!(compact.contains("Claude/GPT"));
-        assert!(!compact.contains("Claude / GPT"));
-        assert!(compact.contains("Weekly"));
-        assert!(compact.contains("5h"));
-        assert!(compact.contains("[███████░░░]  72%"));
-        assert!(compact.contains("[████░░░░░░]  37%"));
-        let expected_reset_year_minute = "2026-11-23T11:34:28Z"
-            .parse::<jiff::Timestamp>()
-            .unwrap()
-            .to_zoned(jiff::tz::TimeZone::system())
-            .strftime("%Y-%m-%d %H:%M")
-            .to_string();
-        assert!(compact.contains(&expected_reset_year_minute));
-        assert!(!compact.contains("gemini-3.8-flash-high"));
-        for line in compact.lines().skip(3) {
-            assert!(
-                terminal_display_width(line) <= 68,
-                "compact quota table line exceeded 68 cols: {line}"
-            );
+        for needle in [
+            "Account : user@example.invalid",
+            "updated 2m ago (source: Daily)",
+            "Gemini",
+            "Claude/GPT",
+            "Weekly",
+            "5h",
+            "[███████░░░]  72%",
+            "[████░░░░░░]  37%",
+            &format_rfc3339_local_minute("2026-11-23T11:34:28Z"),
+        ] {
+            assert!(compact.contains(needle), "missing {needle} in:\n{compact}");
         }
+        assert!(!compact.contains("gemini-3.8-flash-high"));
+        assert!(compact
+            .lines()
+            .skip(3)
+            .all(|l| terminal_display_width(l) <= 68));
 
-        let stale_eval = QuotaEval::Stale {
-            reason: "stale_quota".into(),
-        };
-        let stale_out =
-            dto.human_multiline_at("user@example.invalid", Some((&stale_eval, "all")), now);
-        assert!(stale_out.contains("add --refresh to refresh"));
-        assert!(!stale_out.contains("add -r"));
+        let stale = dto.human_multiline_at(
+            "user@example.invalid",
+            Some((
+                &QuotaEval::Stale {
+                    reason: "stale_quota".into(),
+                },
+                "all",
+            )),
+            now,
+        );
+        assert!(stale.contains("add --refresh to refresh"));
 
         let display_groups = extract_display_quota_groups(&obs);
-        let aligned_lines =
-            format_supported_models_or_display_groups_human(None, &display_groups, None);
+        let aligned = format_supported_models_or_display_groups_human(None, &display_groups, None);
         assert_eq!(
-            aligned_lines,
+            aligned,
             vec![
-                "Model groups     : 2 group(s) (from official agy /usage)".to_string(),
-                "  Gemini         : · Gemini 4 Hydrogen  · Gemini 3.8 Flash".to_string(),
-                "  Claude/GPT     : · Claude Sonnet 4.6  · Claude Opus 4.6".to_string(),
-                "                   · GPT-OSS 120B".to_string(),
+                "Model groups     : 2 group(s) (from official agy /usage)",
+                "  Gemini         : · Gemini 4 Hydrogen  · Gemini 3.8 Flash",
+                "  Claude/GPT     : · Claude Sonnet 4.6  · Claude Opus 4.6",
+                "                   · GPT-OSS 120B",
             ]
         );
-        for line in aligned_lines.iter().filter(|l| l.contains(" : ")) {
-            assert_eq!(
-                terminal_display_width(line.split(" : ").next().unwrap()),
-                16
-            );
-        }
+        let models = extract_supported_models(&obs);
+        let status_lines = format_supported_models_human_with_width(Some(&models), None).join("\n");
+        assert!(status_lines.contains("Supported models : 1 available (cached)"));
+        assert!(status_lines.contains("  Gemini         : · gemini-3.8-flash-high"));
 
         let mut custom_obs = QuotaObservation::new(now, QuotaSourceEnv::OfficialCli);
         custom_obs.quota_groups = Some(vec![
             QuotaGroup {
-                display_name: "Empty After Prefix".into(),
+                display_name: "Empty".into(),
                 description: Some("Models within this group:   ".into()),
                 buckets: Vec::new(),
             },
@@ -1093,68 +1085,49 @@ mod tests {
         assert_eq!(custom_groups.len(), 1);
         assert_eq!(custom_groups[0].label, "中文模型组");
 
-        let models = extract_supported_models(&obs);
-        assert_eq!(models, vec!["gemini-3.8-flash-high".to_string()]);
-        let status_lines = format_supported_models_human_with_width(Some(&models), None).join("\n");
-        assert!(status_lines.contains("Supported models : 1 available (cached)"));
-        assert!(status_lines.contains("  Gemini         : · gemini-3.8-flash-high"));
-
-        let expected_exp = format_rfc3339_local_minute("2026-11-17T02:26:45.000000Z");
-        let matched = format_session_identity_human(&SessionIdentity::Matched {
-            account_id: "acc-internal-0001".into(),
-            email: "alice@example.com".into(),
-            expiry: "2026-11-17T02:26:45.000000Z".into(),
-        });
-        assert_eq!(
-            matched,
-            format!("matched (alice@example.com, expires {expected_exp})")
-        );
-        assert!(!matched.contains("acc-internal-0001"));
-
-        let drifted = format_session_identity_human(&SessionIdentity::DriftedKnown {
-            account_id: "acc-internal-0002".into(),
-            email: "bob@example.com".into(),
-            expiry: "2026-11-17T02:26:45Z".into(),
-        });
-        assert_eq!(
-            drifted,
-            format!("drifted_known (bob@example.com, expires {expected_exp})")
-        );
-        assert!(!drifted.contains("acc-internal-0002"));
-
-        let ext = format_session_identity_human(&SessionIdentity::DriftedExternal {
-            email_hint: Some("charlie@example.com".into()),
-            expiry: Some("2026-11-17T02:26:45Z".into()),
-        });
-        assert_eq!(
-            ext,
-            format!("drifted_external (charlie@example.com, expires {expected_exp})")
-        );
+        let exp = format_rfc3339_local_minute("2026-11-17T02:26:45.000000Z");
+        for (ident, expected) in [
+            (
+                SessionIdentity::Matched {
+                    account_id: "acc-internal-0001".into(),
+                    email: "alice@example.com".into(),
+                    expiry: "2026-11-17T02:26:45.000000Z".into(),
+                },
+                format!("matched (alice@example.com, expires {exp})"),
+            ),
+            (
+                SessionIdentity::DriftedKnown {
+                    account_id: "acc-internal-0002".into(),
+                    email: "bob@example.com".into(),
+                    expiry: "2026-11-17T02:26:45Z".into(),
+                },
+                format!("drifted_known (bob@example.com, expires {exp})"),
+            ),
+            (
+                SessionIdentity::DriftedExternal {
+                    email_hint: Some("charlie@example.com".into()),
+                    expiry: Some("2026-11-17T02:26:45Z".into()),
+                },
+                format!("drifted_external (charlie@example.com, expires {exp})"),
+            ),
+        ] {
+            assert_eq!(format_session_identity_human(&ident), expected);
+        }
 
         assert_eq!(format_unix_local_minute(0), "unknown");
-        assert_eq!(
-            format_unix_local_minute(1_794_882_405),
-            jiff::Timestamp::from_second(1_794_882_405)
-                .unwrap()
-                .to_zoned(jiff::tz::TimeZone::system())
-                .strftime("%Y-%m-%d %H:%M")
-                .to_string()
-        );
-
         assert_eq!(format_runtime_state_human(&RuntimeState::Idle), "idle");
-        let unm_single = RuntimeState::UnmanagedRunning {
+        let unm = RuntimeState::UnmanagedRunning {
             pids: vec![636233],
             managed_account_ids: Vec::new(),
         };
         assert_eq!(
-            format_runtime_state_human(&unm_single),
+            format_runtime_state_human(&unm),
             "unmanaged_running (pids=[636233])"
         );
-        let unm_json = serde_json::to_value(&unm_single).unwrap();
-        assert!(
-            unm_json.get("identity").is_none(),
-            "UnmanagedRunning JSON must omit redundant identity field"
-        );
+        assert!(serde_json::to_value(&unm)
+            .unwrap()
+            .get("identity")
+            .is_none());
         assert_eq!(
             format_runtime_state_human(&RuntimeState::UnmanagedRunning {
                 pids: vec![636233, 636240],

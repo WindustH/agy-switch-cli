@@ -32,18 +32,33 @@ pub enum ProxyMode {
     },
 }
 
+fn resolve_no_proxy_pair(network_cfg: Option<&NetworkConfig>) -> (Option<&str>, Option<String>) {
+    (
+        trimmed_cfg_no_proxy(network_cfg),
+        first_non_empty_env(&["NO_PROXY", "no_proxy"]).map(|(_, v)| v),
+    )
+}
+
+fn fmt_explicit_proxy(
+    f: &mut fmt::Formatter<'_>,
+    proxy_url: &str,
+    no_proxy: &Option<String>,
+) -> fmt::Result {
+    f.debug_struct("Explicit")
+        .field("proxy_url", &redact_proxy_url_for_debug(proxy_url))
+        .field("no_proxy", no_proxy)
+        .finish()
+}
+
 impl fmt::Debug for ProxyMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let opt = |v: &Option<String>| v.as_deref().map(redact_proxy_url_for_debug);
         match self {
             Self::Direct => write!(f, "Direct"),
             Self::Explicit {
                 proxy_url,
                 no_proxy,
-            } => f
-                .debug_struct("Explicit")
-                .field("proxy_url", &redact_proxy_url_for_debug(proxy_url))
-                .field("no_proxy", no_proxy)
-                .finish(),
+            } => fmt_explicit_proxy(f, proxy_url, no_proxy),
             Self::FromEnv {
                 https_proxy,
                 http_proxy,
@@ -51,18 +66,9 @@ impl fmt::Debug for ProxyMode {
                 no_proxy,
             } => f
                 .debug_struct("FromEnv")
-                .field(
-                    "https_proxy",
-                    &https_proxy.as_deref().map(redact_proxy_url_for_debug),
-                )
-                .field(
-                    "http_proxy",
-                    &http_proxy.as_deref().map(redact_proxy_url_for_debug),
-                )
-                .field(
-                    "all_proxy",
-                    &all_proxy.as_deref().map(redact_proxy_url_for_debug),
-                )
+                .field("https_proxy", &opt(https_proxy))
+                .field("http_proxy", &opt(http_proxy))
+                .field("all_proxy", &opt(all_proxy))
                 .field("no_proxy", no_proxy)
                 .finish(),
         }
@@ -122,8 +128,7 @@ impl ProxyMode {
         cli_proxy: Option<&str>,
         network_cfg: Option<&NetworkConfig>,
     ) -> CliResult<(Self, Vec<String>)> {
-        let cfg_no_proxy = trimmed_cfg_no_proxy(network_cfg);
-        let raw_no_proxy = first_non_empty_env(&["NO_PROXY", "no_proxy"]).map(|(_, v)| v);
+        let (cfg_no_proxy, raw_no_proxy) = resolve_no_proxy_pair(network_cfg);
         let merged_no_proxy = Some(merge_no_proxy_sources(
             cfg_no_proxy,
             raw_no_proxy.as_deref(),
@@ -298,11 +303,7 @@ impl fmt::Debug for SubprocessProxyOverride {
             Self::Explicit {
                 proxy_url,
                 no_proxy,
-            } => f
-                .debug_struct("Explicit")
-                .field("proxy_url", &redact_proxy_url_for_debug(proxy_url))
-                .field("no_proxy", no_proxy)
-                .finish(),
+            } => fmt_explicit_proxy(f, proxy_url, no_proxy),
         }
     }
 }
@@ -312,8 +313,7 @@ impl SubprocessProxyOverride {
         cli_proxy: Option<&str>,
         network_cfg: Option<&NetworkConfig>,
     ) -> CliResult<Self> {
-        let cfg_no_proxy = trimmed_cfg_no_proxy(network_cfg);
-        let raw_no_proxy = first_non_empty_env(&["NO_PROXY", "no_proxy"]).map(|(_, v)| v);
+        let (cfg_no_proxy, raw_no_proxy) = resolve_no_proxy_pair(network_cfg);
         match resolve_explicit_proxy_choice(cli_proxy, network_cfg)? {
             ExplicitProxyChoice::Direct => Ok(Self::Direct),
             ExplicitProxyChoice::Url(proxy_url) => Ok(Self::Explicit {

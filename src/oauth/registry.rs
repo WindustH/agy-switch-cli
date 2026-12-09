@@ -194,26 +194,38 @@ impl OAuthClientRegistry {
             }
         };
 
-        // 1. Apply config.json `oauth.clients` extensions (secret-redacted warnings on malformed entries)
-        if let Some(cfg) = file_cfg {
-            for (idx, item) in cfg.clients.iter().enumerate() {
-                let entry_no = idx + 1;
-                let key = normalize_client_key(&item.key);
-                let (cid, csec) = (item.client_id.trim(), item.client_secret.trim());
+        let mut register_entry =
+            |warnings: &mut Vec<String>,
+             entry_no: usize,
+             source: &str,
+             raw_key: &str,
+             raw_id: &str,
+             raw_secret: &str,
+             raw_label: Option<&str>,
+             scopes: Option<(Vec<String>, Vec<String>)>| {
+                let key = normalize_client_key(raw_key);
+                let (cid, csec) = (raw_id.trim(), raw_secret.trim());
                 if key.is_empty() || cid.is_empty() || csec.is_empty() {
-                    let safe_key = sanitize_key_for_log(&item.key);
+                    let safe_key = sanitize_key_for_log(raw_key);
                     warnings.push(format!(
-                        "Ignored incomplete OAuth client entry #{entry_no} (key={safe_key}) in config.json: empty key, client_id, or client_secret."
-                    ));
-                    continue;
+                    "Ignored incomplete OAuth client entry #{entry_no} (key={safe_key}) in {source}: empty key, client_id, or client_secret."
+                ));
+                    return;
                 }
-                let label = item
-                    .label
-                    .as_deref()
+                let label = raw_label
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
                     .unwrap_or_else(|| key.clone());
+                let (request_scopes, required_scopes) = scopes.unwrap_or_else(|| {
+                    clients
+                        .iter()
+                        .find(|c| c.key == key)
+                        .map(|c| (c.request_scopes.clone(), c.required_scopes.clone()))
+                        .unwrap_or_else(|| {
+                            (default_request_scopes(), global_required_scopes.clone())
+                        })
+                });
                 upsert_client(
                     &mut clients,
                     OAuthClientConfig {
@@ -222,19 +234,36 @@ impl OAuthClientRegistry {
                         client_id: cid.to_string(),
                         client_secret: csec.to_string(),
                         is_builtin: false,
-                        request_scopes: item
-                            .request_scopes
-                            .as_deref()
-                            .map(clean_scope_vec)
-                            .filter(|v| !v.is_empty())
-                            .unwrap_or_else(default_request_scopes),
-                        required_scopes: item
-                            .required_scopes
-                            .as_deref()
-                            .map(clean_scope_vec)
-                            .filter(|v| !v.is_empty())
-                            .unwrap_or_else(|| global_required_scopes.clone()),
+                        request_scopes,
+                        required_scopes,
                     },
+                );
+            };
+
+        // 1. Apply config.json `oauth.clients` extensions (secret-redacted warnings on malformed entries)
+        if let Some(cfg) = file_cfg {
+            for (idx, item) in cfg.clients.iter().enumerate() {
+                let req = item
+                    .request_scopes
+                    .as_deref()
+                    .map(clean_scope_vec)
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(default_request_scopes);
+                let reqd = item
+                    .required_scopes
+                    .as_deref()
+                    .map(clean_scope_vec)
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| global_required_scopes.clone());
+                register_entry(
+                    &mut warnings,
+                    idx + 1,
+                    "config.json",
+                    &item.key,
+                    &item.client_id,
+                    &item.client_secret,
+                    item.label.as_deref(),
+                    Some((req, reqd)),
                 );
             }
         }
@@ -242,7 +271,6 @@ impl OAuthClientRegistry {
         // 2. Apply `ANTIGRAVITY_OAUTH_CLIENTS` env var extensions (higher precedence than config.json)
         if let Some(raw_extra) = raw_extra_clients {
             for (idx, entry) in raw_extra.split(';').enumerate() {
-                let entry_no = idx + 1;
                 let trimmed = entry.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -250,39 +278,20 @@ impl OAuthClientRegistry {
                 let parts: Vec<&str> = trimmed.split('|').map(str::trim).collect();
                 if parts.len() < 3 {
                     warnings.push(format!(
-                        "Ignored malformed OAuth client entry #{entry_no} in {OAUTH_CLIENTS_ENV}: expected `key|client_id|client_secret[|label]`."
+                        "Ignored malformed OAuth client entry #{} in {OAUTH_CLIENTS_ENV}: expected `key|client_id|client_secret[|label]`.",
+                        idx + 1
                     ));
                     continue;
                 }
-                let key = normalize_client_key(parts[0]);
-                if key.is_empty() || parts[1].is_empty() || parts[2].is_empty() {
-                    let safe_key = sanitize_key_for_log(parts[0]);
-                    warnings.push(format!(
-                        "Ignored incomplete OAuth client entry #{entry_no} (key={safe_key}) in {OAUTH_CLIENTS_ENV}: empty key, client_id, or client_secret."
-                    ));
-                    continue;
-                }
-                let label = parts
-                    .get(3)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| (*s).to_string())
-                    .unwrap_or_else(|| key.clone());
-                let (request_scopes, required_scopes) = clients
-                    .iter()
-                    .find(|c| c.key == key)
-                    .map(|c| (c.request_scopes.clone(), c.required_scopes.clone()))
-                    .unwrap_or_else(|| (default_request_scopes(), global_required_scopes.clone()));
-                upsert_client(
-                    &mut clients,
-                    OAuthClientConfig {
-                        key,
-                        label,
-                        client_id: parts[1].to_string(),
-                        client_secret: parts[2].to_string(),
-                        is_builtin: false,
-                        request_scopes,
-                        required_scopes,
-                    },
+                register_entry(
+                    &mut warnings,
+                    idx + 1,
+                    OAUTH_CLIENTS_ENV,
+                    parts[0],
+                    parts[1],
+                    parts[2],
+                    parts.get(3).copied(),
+                    None,
                 );
             }
         }

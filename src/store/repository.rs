@@ -246,12 +246,11 @@ impl StoreRepository {
         Ok(None)
     }
 
-    /// Pure read-only strict listing of durable `PendingAuthRecord` files (`<data_dir>/state/pending_auth/*.json`).
-    pub fn list_pending_auth_readonly(&self) -> CliResult<Vec<PendingAuthRecord>> {
+    fn list_pending_auth_inner(&self, strict: bool) -> CliResult<Vec<PendingAuthRecord>> {
         let dir = self.paths.pending_auth_dir();
         let entries = match fs::read_dir(&dir) {
             Ok(it) => it,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) if !strict || e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => {
                 return Err(map_io_error(
                     e,
@@ -268,9 +267,15 @@ impl StoreRepository {
             if !name_str.ends_with(".json") || name_str.contains(".tmp.") {
                 continue;
             }
-            if let Some(bytes) =
-                read_regular_file_opt_bounded(&path, MAX_STORE_FILE_BYTES, "Pending auth file")?
-            {
+            let parsed = (|| -> CliResult<Option<PendingAuthRecord>> {
+                let Some(bytes) = read_regular_file_opt_bounded(
+                    &path,
+                    MAX_STORE_FILE_BYTES,
+                    "Pending auth file",
+                )?
+                else {
+                    return Ok(None);
+                };
                 let rec: PendingAuthRecord = serde_json::from_slice(&bytes).map_err(|e| {
                     CliError::data(format_safe_json_error(
                         &format!("Pending auth file '{}'", path.display()),
@@ -291,7 +296,13 @@ impl StoreRepository {
                         name_str, rec.id
                     )));
                 }
-                records.push(rec);
+                Ok(Some(rec))
+            })();
+            match parsed {
+                Ok(Some(rec)) => records.push(rec),
+                Ok(None) => {}
+                Err(err) if strict => return Err(err),
+                Err(_) => {}
             }
         }
         records.sort_by(|a, b| {
@@ -302,42 +313,15 @@ impl StoreRepository {
         Ok(records)
     }
 
+    /// Pure read-only strict listing of durable `PendingAuthRecord` files (`<data_dir>/state/pending_auth/*.json`).
+    pub fn list_pending_auth_readonly(&self) -> CliResult<Vec<PendingAuthRecord>> {
+        self.list_pending_auth_inner(true)
+    }
+
     /// Best-effort read-only scan of valid `PendingAuthRecord` files used when checking whether
     /// `accounts add` resumes an interrupted token exchange without failing on unrelated corrupt files.
     pub fn list_valid_pending_auth_lossy(&self) -> Vec<PendingAuthRecord> {
-        let Ok(entries) = fs::read_dir(self.paths.pending_auth_dir()) else {
-            return Vec::new();
-        };
-        let mut records = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(name_str) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if !name_str.ends_with(".json") || name_str.contains(".tmp.") {
-                continue;
-            }
-            let Ok(Some(bytes)) =
-                read_regular_file_opt_bounded(&path, MAX_STORE_FILE_BYTES, "Pending auth file")
-            else {
-                continue;
-            };
-            let Ok(rec) = serde_json::from_slice::<PendingAuthRecord>(&bytes) else {
-                continue;
-            };
-            if rec.schema_version == STORE_SCHEMA_VERSION
-                && validate_account_id(&rec.id).is_ok()
-                && name_str == format!("{}.json", rec.id)
-            {
-                records.push(rec);
-            }
-        }
-        records.sort_by(|a, b| {
-            a.created_at
-                .cmp(&b.created_at)
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        records
+        self.list_pending_auth_inner(false).unwrap_or_default()
     }
 
     /// Pure read-only config fetch (`<data_dir>/config.json`): returns `HeadlessConfig::default()` when absent.
@@ -497,118 +481,38 @@ impl<'a> StoreWriteTx<'a> {
     }
 
     /// Upsert a verified account record (insert new or merge into existing by matching ID,
-    /// active/inline-superseded `refresh_token`, or `email` + compatible client).
-    /// Rejects superseded rotated refresh tokens while preserving `Manual` / `AccountSuspended` disablement.
-    pub fn upsert_account(
+    fn upsert_or_import_account(
         &self,
         candidate: AccountRecord,
-        select_if_first: bool,
-        now_unix: i64,
-    ) -> CliResult<(AccountRecord, bool)> {
-        validate_account_id(&candidate.id).map_err(CliError::data)?;
-        let mut index = self.load_index_or_init(now_unix)?;
-        let existing_match = self.find_existing_in_index(
-            &index,
-            Some(&candidate.id),
-            &candidate.token.refresh_token,
-            &candidate.email,
-            candidate.token.oauth_client_key.as_deref(),
-        )?;
-
-        if let Some(mut latest) = existing_match {
-            if latest.has_superseded_refresh_token(&candidate.token.refresh_token) {
-                return Err(CliError::conflict(
-                    "stale_rotated_refresh_token",
-                    format!(
-                        "Refusing to overwrite rotated refresh_token on account '{}' with a previously superseded token.",
-                        latest.id
-                    ),
-                ));
-            }
-            let token_changed_or_verified = latest.token.refresh_token.trim()
-                != candidate.token.refresh_token.trim()
-                || candidate.token.granted_scopes.is_some();
-            if !candidate.email.trim().is_empty() {
-                latest.email = candidate.email;
-            }
-            if candidate.name.is_some() {
-                latest.name = candidate.name;
-            }
-            if candidate.custom_label.is_some() {
-                latest.custom_label = candidate.custom_label;
-            }
-            let preserved_project = candidate
-                .token
-                .project_id
-                .clone()
-                .or_else(|| latest.token.project_id.clone());
-            latest.record_token_transition(TokenRecord {
-                project_id: preserved_project,
-                ..candidate.token
-            });
-            for sup_dig in &candidate.previous_refresh_token_digests {
-                latest.record_superseded_digest(sup_dig);
-            }
-            if let Some(q) = candidate.quota {
-                latest.update_quota(q);
-            }
-            merge_disable_flags(
-                &mut latest,
-                candidate.disabled,
-                candidate.disabled_code,
-                candidate.disabled_detail,
-                candidate.disabled_at,
-                token_changed_or_verified,
-            );
-            self.save_account(&latest)?;
-            return Ok((latest, false));
-        }
-
-        self.save_account(&candidate)?;
-        index.account_order.push(candidate.id.clone());
-        if select_if_first && index.selected_account_id.is_none() {
-            index.selected_account_id = Some(candidate.id.clone());
-        }
-        self.save_index(&mut index, now_unix)?;
-        Ok((candidate, true))
-    }
-
-    /// Safe backup/legacy import entry point:
-    /// - Rejects inline-superseded rotated refresh tokens (even when `overwrite == true`);
-    /// - When `overwrite == false` (default), skips duplicates without modifying disk (`SkippedDuplicate`);
-    /// - When `overwrite == true`, preserves fresher `access_token`/`expiry_timestamp` if `refresh_token` matches.
-    pub fn import_account_checked(
-        &self,
-        candidate: AccountRecord,
+        is_import: bool,
         overwrite: bool,
         select_if_first: bool,
         now_unix: i64,
     ) -> CliResult<ImportUpsertOutcome> {
         validate_account_id(&candidate.id).map_err(CliError::data)?;
         let mut index = self.load_index_or_init(now_unix)?;
-        let existing_match = self.find_existing_in_index(
+        if let Some(mut latest) = self.find_existing_in_index(
             &index,
             Some(&candidate.id),
             &candidate.token.refresh_token,
             &candidate.email,
             candidate.token.oauth_client_key.as_deref(),
-        )?;
-
-        if let Some(mut latest) = existing_match {
-            if !overwrite {
+        )? {
+            if is_import && !overwrite {
                 return Ok(ImportUpsertOutcome::SkippedDuplicate(latest));
             }
             if latest.has_superseded_refresh_token(&candidate.token.refresh_token) {
                 return Err(CliError::conflict(
                     "stale_rotated_refresh_token",
                     format!(
-                        "Refusing to overwrite rotated refresh_token on account '{}' with a superseded backup token.",
+                        "Refusing to overwrite rotated refresh_token on account '{}' with a superseded token.",
                         latest.id
                     ),
                 ));
             }
-
             let same_rt = latest.token.refresh_token.trim() == candidate.token.refresh_token.trim();
+            let allow_clear_auth_disable =
+                !same_rt || (!is_import && candidate.token.granted_scopes.is_some());
             if !candidate.email.trim().is_empty() {
                 latest.email = candidate.email;
             }
@@ -618,38 +522,45 @@ impl<'a> StoreWriteTx<'a> {
             if candidate.custom_label.is_some() {
                 latest.custom_label = candidate.custom_label;
             }
-            if same_rt && latest.token.expiry_timestamp >= candidate.token.expiry_timestamp {
-                if latest.token.project_id.is_none() {
-                    latest.token.project_id = candidate.token.project_id;
-                }
-                if latest.token.oauth_client_key.is_none() {
-                    latest.token.oauth_client_key = candidate.token.oauth_client_key;
-                }
-                if latest.token.granted_scopes.is_none() {
-                    latest.token.granted_scopes = candidate.token.granted_scopes;
-                }
+            if is_import
+                && same_rt
+                && latest.token.expiry_timestamp >= candidate.token.expiry_timestamp
+            {
+                latest.token.project_id = latest.token.project_id.or(candidate.token.project_id);
+                latest.token.oauth_client_key = latest
+                    .token
+                    .oauth_client_key
+                    .or(candidate.token.oauth_client_key);
+                latest.token.granted_scopes = latest
+                    .token
+                    .granted_scopes
+                    .or(candidate.token.granted_scopes);
             } else {
-                let preserved_project = candidate
+                let project_id = candidate
                     .token
                     .project_id
-                    .clone()
                     .or_else(|| latest.token.project_id.clone());
-                let preserved_client = candidate.token.oauth_client_key.clone().or_else(|| {
-                    same_rt
+                let oauth_client_key = candidate.token.oauth_client_key.or_else(|| {
+                    (is_import && same_rt)
                         .then(|| latest.token.oauth_client_key.clone())
                         .flatten()
                 });
-                let preserved_scopes = candidate.token.granted_scopes.clone().or_else(|| {
-                    same_rt
+                let granted_scopes = candidate.token.granted_scopes.or_else(|| {
+                    (is_import && same_rt)
                         .then(|| latest.token.granted_scopes.clone())
                         .flatten()
                 });
                 latest.record_token_transition(TokenRecord {
-                    project_id: preserved_project,
-                    oauth_client_key: preserved_client,
-                    granted_scopes: preserved_scopes,
+                    project_id,
+                    oauth_client_key,
+                    granted_scopes,
                     ..candidate.token
                 });
+                if !is_import {
+                    for sup_dig in &candidate.previous_refresh_token_digests {
+                        latest.record_superseded_digest(sup_dig);
+                    }
+                }
             }
             if let Some(q) = candidate.quota {
                 latest.update_quota(q);
@@ -660,7 +571,7 @@ impl<'a> StoreWriteTx<'a> {
                 candidate.disabled_code,
                 candidate.disabled_detail,
                 candidate.disabled_at,
-                !same_rt,
+                allow_clear_auth_disable,
             );
             self.save_account(&latest)?;
             return Ok(ImportUpsertOutcome::Updated(latest));
@@ -675,6 +586,119 @@ impl<'a> StoreWriteTx<'a> {
         Ok(ImportUpsertOutcome::Imported(candidate))
     }
 
+    /// active/inline-superseded `refresh_token`, or `email` + compatible client).
+    /// Rejects superseded rotated refresh tokens while preserving `Manual` / `AccountSuspended` disablement.
+    pub fn upsert_account(
+        &self,
+        candidate: AccountRecord,
+        select_if_first: bool,
+        now_unix: i64,
+    ) -> CliResult<(AccountRecord, bool)> {
+        match self.upsert_or_import_account(candidate, false, true, select_if_first, now_unix)? {
+            ImportUpsertOutcome::Imported(saved) => Ok((saved, true)),
+            ImportUpsertOutcome::Updated(saved) | ImportUpsertOutcome::SkippedDuplicate(saved) => {
+                Ok((saved, false))
+            }
+        }
+    }
+
+    /// Safe backup/legacy import entry point:
+    /// - Rejects inline-superseded rotated refresh tokens (even when `overwrite == true`);
+    /// - When `overwrite == false` (default), skips duplicates without modifying disk (`SkippedDuplicate`);
+    /// - When `overwrite == true`, preserves fresher `access_token`/`expiry_timestamp` if `refresh_token` matches.
+    pub fn import_account_checked(
+        &self,
+        candidate: AccountRecord,
+        overwrite: bool,
+        select_if_first: bool,
+        now_unix: i64,
+    ) -> CliResult<ImportUpsertOutcome> {
+        self.upsert_or_import_account(candidate, true, overwrite, select_if_first, now_unix)
+    }
+
+    fn mutate_account(
+        &self,
+        account_id: &str,
+        missing_msg: Option<String>,
+        f: impl FnOnce(&mut AccountRecord) -> CliResult<()>,
+    ) -> CliResult<AccountRecord> {
+        let mut latest = self.load_account_opt(account_id)?.ok_or_else(|| {
+            CliError::not_found(
+                missing_msg.unwrap_or_else(|| format!("Account '{account_id}' does not exist.")),
+            )
+        })?;
+        f(&mut latest)?;
+        self.save_account(&latest)?;
+        Ok(latest)
+    }
+
+    fn merge_token_inner(
+        &self,
+        account_id: &str,
+        new_token: TokenRecord,
+        discovered_name: Option<String>,
+        missing_scopes: Option<&[String]>,
+        now_unix: i64,
+    ) -> CliResult<AccountRecord> {
+        let index = self.load_index_or_init(now_unix)?;
+        if !index.account_order.iter().any(|id| id == account_id) {
+            return Err(CliError::not_found(format!(
+                "Account '{account_id}' was removed before token persistence."
+            )));
+        }
+        self.mutate_account(
+            account_id,
+            Some(format!("Account file for '{account_id}' is missing.")),
+            |latest| {
+                if latest.has_superseded_refresh_token(&new_token.refresh_token) {
+                    return Err(CliError::conflict(
+                        "stale_rotated_refresh_token",
+                        format!(
+                            "Refusing to merge superseded refresh_token into account '{account_id}'."
+                        ),
+                    ));
+                }
+                let project_id = new_token
+                    .project_id
+                    .or_else(|| latest.token.project_id.clone());
+                latest.record_token_transition(TokenRecord {
+                    project_id,
+                    ..new_token
+                });
+                if latest.name.as_deref().is_none_or(|n| n.trim().is_empty()) {
+                    if let Some(name) = discovered_name.filter(|n| !n.trim().is_empty()) {
+                        latest.name = Some(name);
+                    }
+                }
+                match missing_scopes {
+                    None => {
+                        if latest.disabled
+                            && matches!(
+                                latest.disabled_code,
+                                Some(DisableReasonCode::RevokedOrExpiredGrant)
+                            )
+                        {
+                            clear_disable_state(latest);
+                        }
+                    }
+                    Some([]) => merge_disable_flags(latest, false, None, None, None, true),
+                    Some(scopes) => merge_disable_flags(
+                        latest,
+                        true,
+                        Some(DisableReasonCode::ScopeReauthRequired),
+                        Some(format!(
+                            "Reauthorization still missing required scope(s): {}",
+                            scopes.join(", ")
+                        )),
+                        Some(now_unix),
+                        false,
+                    ),
+                }
+                Ok(())
+            },
+        )
+    }
+
     /// Field-level merge of a refreshed/rotated `TokenRecord` into the latest disk `AccountRecord`.
     /// Preserves concurrent `quota`, `custom_label`, and `Manual` / `AccountSuspended` disablement.
     pub fn merge_refreshed_token(
@@ -684,55 +708,7 @@ impl<'a> StoreWriteTx<'a> {
         discovered_name: Option<String>,
         now_unix: i64,
     ) -> CliResult<AccountRecord> {
-        let index = self.load_index_or_init(now_unix)?;
-        if !index.account_order.iter().any(|id| id == account_id) {
-            return Err(CliError::not_found(format!(
-                "Account '{account_id}' was removed before token persistence."
-            )));
-        }
-        let mut latest = self.load_account_opt(account_id)?.ok_or_else(|| {
-            CliError::not_found(format!("Account file for '{account_id}' is missing."))
-        })?;
-
-        if latest.has_superseded_refresh_token(&new_token.refresh_token) {
-            return Err(CliError::conflict(
-                "stale_rotated_refresh_token",
-                format!("Refusing to merge superseded refresh_token into account '{account_id}'."),
-            ));
-        }
-
-        let preserved_project = new_token
-            .project_id
-            .clone()
-            .or_else(|| latest.token.project_id.clone());
-        latest.record_token_transition(TokenRecord {
-            project_id: preserved_project,
-            ..new_token
-        });
-        if latest
-            .name
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or("")
-            .is_empty()
-        {
-            if let Some(name) = discovered_name.filter(|n| !n.trim().is_empty()) {
-                latest.name = Some(name);
-            }
-        }
-        if latest.disabled
-            && matches!(
-                latest.disabled_code,
-                Some(DisableReasonCode::RevokedOrExpiredGrant)
-            )
-        {
-            latest.disabled = false;
-            latest.disabled_code = None;
-            latest.disabled_detail = None;
-            latest.disabled_at = None;
-        }
-        self.save_account(&latest)?;
-        Ok(latest)
+        self.merge_token_inner(account_id, new_token, discovered_name, None, now_unix)
     }
 
     /// Merge a newly issued token from `auth reauthorize`, clearing only auth-grant/scope disablement
@@ -745,39 +721,13 @@ impl<'a> StoreWriteTx<'a> {
         missing_scopes: &[String],
         now_unix: i64,
     ) -> CliResult<AccountRecord> {
-        let mut merged =
-            self.merge_refreshed_token(account_id, new_token, discovered_name, now_unix)?;
-        if missing_scopes.is_empty() {
-            if merged.disabled
-                && matches!(
-                    merged.disabled_code,
-                    Some(
-                        DisableReasonCode::RevokedOrExpiredGrant
-                            | DisableReasonCode::ScopeReauthRequired
-                    )
-                )
-            {
-                merged.disabled = false;
-                merged.disabled_code = None;
-                merged.disabled_detail = None;
-                merged.disabled_at = None;
-            }
-        } else {
-            merged.disabled = true;
-            if !matches!(
-                merged.disabled_code,
-                Some(DisableReasonCode::Manual | DisableReasonCode::AccountSuspended)
-            ) {
-                merged.disabled_code = Some(DisableReasonCode::ScopeReauthRequired);
-                merged.disabled_detail = Some(format!(
-                    "Reauthorization still missing required scope(s): {}",
-                    missing_scopes.join(", ")
-                ));
-                merged.disabled_at = Some(now_unix);
-            }
-        }
-        self.save_account(&merged)?;
-        Ok(merged)
+        self.merge_token_inner(
+            account_id,
+            new_token,
+            discovered_name,
+            Some(missing_scopes),
+            now_unix,
+        )
     }
 
     pub fn mark_account_disabled(
@@ -787,42 +737,21 @@ impl<'a> StoreWriteTx<'a> {
         detail: Option<String>,
         now_unix: i64,
     ) -> CliResult<AccountRecord> {
-        let mut latest = self.load_account_opt(account_id)?.ok_or_else(|| {
-            CliError::not_found(format!("Account '{account_id}' does not exist."))
-        })?;
-        let preserve_manual_or_suspended = latest.disabled
-            && matches!(
-                latest.disabled_code,
-                Some(DisableReasonCode::Manual | DisableReasonCode::AccountSuspended)
-            )
-            && !matches!(
-                code,
-                DisableReasonCode::Manual | DisableReasonCode::AccountSuspended
-            );
-        latest.disabled = true;
-        if !preserve_manual_or_suspended {
-            latest.disabled_code = Some(code);
-            latest.disabled_detail = detail;
-            latest.disabled_at = Some(now_unix);
-        }
-        self.save_account(&latest)?;
-        Ok(latest)
+        self.mutate_account(account_id, None, |latest| {
+            merge_disable_flags(latest, true, Some(code), detail, Some(now_unix), false);
+            Ok(())
+        })
     }
 
     pub fn mark_account_enabled(&self, account_id: &str) -> CliResult<AccountRecord> {
-        let mut latest = self.load_account_opt(account_id)?.ok_or_else(|| {
-            CliError::not_found(format!("Account '{account_id}' does not exist."))
-        })?;
-        latest.disabled = false;
-        latest.disabled_code = None;
-        latest.disabled_detail = None;
-        latest.disabled_at = None;
-        latest.validation_blocked = false;
-        latest.validation_blocked_until = None;
-        latest.validation_blocked_reason = None;
-        latest.validation_url = None;
-        self.save_account(&latest)?;
-        Ok(latest)
+        self.mutate_account(account_id, None, |latest| {
+            clear_disable_state(latest);
+            latest.validation_blocked = false;
+            latest.validation_blocked_until = None;
+            latest.validation_blocked_reason = None;
+            latest.validation_url = None;
+            Ok(())
+        })
     }
 
     /// Update or clear an account's `custom_label` inside `L3`.
@@ -831,19 +760,10 @@ impl<'a> StoreWriteTx<'a> {
         account_id: &str,
         custom_label: Option<&str>,
     ) -> CliResult<AccountRecord> {
-        let mut latest = self.load_account_opt(account_id)?.ok_or_else(|| {
-            CliError::not_found(format!("Account '{account_id}' does not exist."))
-        })?;
-        latest.custom_label = custom_label
-            .map(|raw| {
-                crate::cli::dto::terminal_text(raw)
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            })
-            .filter(|s| !s.is_empty());
-        self.save_account(&latest)?;
-        Ok(latest)
+        self.mutate_account(account_id, None, |latest| {
+            latest.custom_label = custom_label.and_then(normalize_custom_label);
+            Ok(())
+        })
     }
 
     pub fn update_account_identity_metadata(
@@ -853,28 +773,20 @@ impl<'a> StoreWriteTx<'a> {
         discovered_name: Option<&str>,
         custom_label: Option<&str>,
     ) -> CliResult<AccountRecord> {
-        let mut latest = self.load_account_opt(account_id)?.ok_or_else(|| {
-            CliError::not_found(format!("Account '{account_id}' does not exist."))
-        })?;
-        if let Some(email) = discovered_email.map(str::trim).filter(|s| !s.is_empty()) {
-            latest.email = email.to_string();
-        }
-        if let Some(name) = discovered_name.map(str::trim).filter(|s| !s.is_empty()) {
-            if latest
-                .name
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or("")
-                .is_empty()
-            {
-                latest.name = Some(name.to_string());
+        self.mutate_account(account_id, None, |latest| {
+            if let Some(email) = discovered_email.map(str::trim).filter(|s| !s.is_empty()) {
+                latest.email = email.to_string();
             }
-        }
-        if let Some(label) = custom_label.map(str::trim).filter(|s| !s.is_empty()) {
-            latest.custom_label = Some(label.to_string());
-        }
-        self.save_account(&latest)?;
-        Ok(latest)
+            if latest.name.as_deref().is_none_or(|n| n.trim().is_empty()) {
+                if let Some(name) = discovered_name.map(str::trim).filter(|s| !s.is_empty()) {
+                    latest.name = Some(name.to_string());
+                }
+            }
+            if let Some(label) = custom_label.map(str::trim).filter(|s| !s.is_empty()) {
+                latest.custom_label = Some(label.to_string());
+            }
+            Ok(())
+        })
     }
 
     /// Field-level merge of a fresh `QuotaObservation` without touching rotated tokens.
@@ -886,31 +798,36 @@ impl<'a> StoreWriteTx<'a> {
         validation_block: Option<(String, Option<String>)>,
         allow_clear_validation_block: bool,
     ) -> CliResult<AccountRecord> {
-        let mut latest = self.load_account_opt(account_id)?.ok_or_else(|| {
-            CliError::not_found(format!(
+        self.mutate_account(
+            account_id,
+            Some(format!(
                 "Account '{account_id}' was removed during quota refresh."
-            ))
-        })?;
-        if let Some(pid) = discovered_project_id.filter(|s| !s.trim().is_empty()) {
-            if allow_clear_validation_block || latest.token.project_id.is_none() {
-                latest.token.project_id = Some(pid);
-            }
-        }
-        if let Some((reason, validation_url)) = validation_block {
-            latest.validation_blocked = true;
-            latest.validation_blocked_reason = Some(reason);
-            if validation_url.is_some() {
-                latest.validation_url = validation_url;
-            }
-        } else if allow_clear_validation_block && !quota.is_forbidden && latest.validation_blocked {
-            latest.validation_blocked = false;
-            latest.validation_blocked_until = None;
-            latest.validation_blocked_reason = None;
-            latest.validation_url = None;
-        }
-        latest.update_quota(quota);
-        self.save_account(&latest)?;
-        Ok(latest)
+            )),
+            |latest| {
+                if let Some(pid) = discovered_project_id.filter(|s| !s.trim().is_empty()) {
+                    if allow_clear_validation_block || latest.token.project_id.is_none() {
+                        latest.token.project_id = Some(pid);
+                    }
+                }
+                if let Some((reason, validation_url)) = validation_block {
+                    latest.validation_blocked = true;
+                    latest.validation_blocked_reason = Some(reason);
+                    if validation_url.is_some() {
+                        latest.validation_url = validation_url;
+                    }
+                } else if allow_clear_validation_block
+                    && !quota.is_forbidden
+                    && latest.validation_blocked
+                {
+                    latest.validation_blocked = false;
+                    latest.validation_blocked_until = None;
+                    latest.validation_blocked_reason = None;
+                    latest.validation_url = None;
+                }
+                latest.update_quota(quota);
+                Ok(())
+            },
+        )
     }
 
     pub fn commit_selected_account(
@@ -1111,11 +1028,23 @@ fn merge_disable_flags(
             Some(DisableReasonCode::RevokedOrExpiredGrant | DisableReasonCode::ScopeReauthRequired)
         )
     {
-        latest.disabled = false;
-        latest.disabled_code = None;
-        latest.disabled_detail = None;
-        latest.disabled_at = None;
+        clear_disable_state(latest);
     }
+}
+
+fn clear_disable_state(latest: &mut AccountRecord) {
+    latest.disabled = false;
+    latest.disabled_code = None;
+    latest.disabled_detail = None;
+    latest.disabled_at = None;
+}
+
+pub(crate) fn normalize_custom_label(raw: &str) -> Option<String> {
+    let cleaned = crate::cli::dto::terminal_text(raw)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!cleaned.is_empty()).then_some(cleaned)
 }
 
 fn parse_index_bytes(bytes: &[u8]) -> CliResult<StoreIndex> {
@@ -1136,24 +1065,6 @@ pub fn read_headless_config_readonly(
     paths: &HeadlessPaths,
 ) -> CliResult<(HeadlessConfig, Vec<String>)> {
     let path = paths.config_file();
-    let meta = match fs::symlink_metadata(&path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((HeadlessConfig::default(), Vec::new()));
-        }
-        Err(e) => {
-            return Err(map_io_error(
-                e,
-                &format!("Cannot inspect config file '{}'", path.display()),
-            ))
-        }
-    };
-    if !meta.file_type().is_file() {
-        return Err(CliError::data(format!(
-            "Config file '{}' must be a regular file, not a symlink, FIFO, or directory.",
-            path.display()
-        )));
-    }
     let Some(bytes) = read_regular_file_opt_bounded(&path, MAX_STORE_FILE_BYTES, "Config file")?
     else {
         return Ok((HeadlessConfig::default(), Vec::new()));
@@ -1189,20 +1100,23 @@ pub fn read_headless_config_readonly(
         }
     }
     let mut warnings = Vec::new();
-    let mode = meta.permissions().mode() & 0o777;
     let has_sensitive_cfg = !cfg.oauth.clients.is_empty()
         || cfg
             .network
             .proxy_url
             .as_deref()
             .is_some_and(|u| u.contains('@'));
-    if has_sensitive_cfg && (mode & 0o077) != 0 {
-        warnings.push(format!(
-            "Config file '{}' contains sensitive settings with mode {:04o}; run `chmod 600 \"{}\"`.",
-            path.display(),
-            mode,
-            path.display()
-        ));
+    if has_sensitive_cfg {
+        if let Ok(mode) = fs::symlink_metadata(&path).map(|m| m.permissions().mode() & 0o777) {
+            if (mode & 0o077) != 0 {
+                warnings.push(format!(
+                    "Config file '{}' contains sensitive settings with mode {:04o}; run `chmod 600 \"{}\"`.",
+                    path.display(),
+                    mode,
+                    path.display()
+                ));
+            }
+        }
     }
     Ok((cfg, warnings))
 }

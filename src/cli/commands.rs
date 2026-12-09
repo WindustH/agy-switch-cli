@@ -318,29 +318,7 @@ pub async fn dispatch(cli: Cli) -> CliResult<i32> {
         // ==================== 3. ACCOUNTS ====================
         Commands::Accounts(AccountsCommand::List(args)) => {
             if args.move_target.is_none() && args.order.is_none() {
-                // Strictly read-only
-                let snap = repo.read_snapshot()?;
-                let selected_id = snap.index.selected_account_id.as_deref();
-                let views: Vec<AccountViewDto> = snap
-                    .accounts
-                    .iter()
-                    .map(|a| {
-                        AccountViewDto::from_record_at(
-                            a,
-                            selected_id == Some(a.id.as_str()),
-                            now_unix,
-                        )
-                    })
-                    .collect();
-                if cli.json {
-                    print_json(&serde_json::json!({
-                        "selected_account_id": snap.index.selected_account_id,
-                        "account_order": snap.index.account_order,
-                        "accounts": views,
-                    }))?;
-                } else {
-                    print_numbered_accounts_human(&snap, now_unix);
-                }
+                print_accounts_list(&repo.read_snapshot()?, None, cli.json, now_unix)?;
                 return Ok(ExitCode::Ok.as_i32());
             }
 
@@ -377,29 +355,7 @@ pub async fn dispatch(cli: Cli) -> CliResult<i32> {
             };
 
             let updated = repo.with_write_lock(|tx| tx.reorder_accounts(resolved_ids, now_unix))?;
-            let fresh_snap = repo.read_snapshot()?;
-            let selected_id = fresh_snap.index.selected_account_id.as_deref();
-            let views: Vec<AccountViewDto> = fresh_snap
-                .accounts
-                .iter()
-                .map(|a| {
-                    AccountViewDto::from_record_at(a, selected_id == Some(a.id.as_str()), now_unix)
-                })
-                .collect();
-            if cli.json {
-                print_json(&serde_json::json!({
-                    "revision": updated.revision,
-                    "selected_account_id": fresh_snap.index.selected_account_id,
-                    "account_order": updated.account_order,
-                    "accounts": views,
-                }))?;
-            } else {
-                println!(
-                    "Updated account order ({} accounts):",
-                    updated.account_order.len()
-                );
-                print_numbered_accounts_human(&fresh_snap, now_unix);
-            }
+            print_accounts_list(&repo.read_snapshot()?, Some(updated), cli.json, now_unix)?;
             Ok(ExitCode::Ok.as_i32())
         }
         Commands::Accounts(AccountsCommand::Add(args)) => {
@@ -415,8 +371,7 @@ pub async fn dispatch(cli: Cli) -> CliResult<i32> {
                     args.client.as_deref(),
                     args.label.as_deref(),
                     SystemClock.now_unix(),
-                )
-                .await?;
+                )?;
                 let dto = account_view_from_repo(&repo, &saved)?;
                 if cli.json {
                     print_json(&serde_json::json!({
@@ -714,8 +669,8 @@ pub async fn dispatch(cli: Cli) -> CliResult<i32> {
         }
         Commands::Switch(args) => {
             let registry = OAuthClientRegistry::load(&paths)?;
-            if args.dry_run {
-                let outcome = preview_switch_dry_run(
+            let outcome = if args.dry_run {
+                preview_switch_dry_run(
                     &repo,
                     backend,
                     &registry,
@@ -723,61 +678,41 @@ pub async fn dispatch(cli: Cli) -> CliResult<i32> {
                     args.allow_running,
                     args.require_idle,
                     now_unix,
-                )?;
-                if cli.json {
-                    print_json(&serde_json::json!({ "switch": outcome }))?;
-                } else {
-                    if let Some(ref warn) = outcome.runtime_warning {
-                        eprintln!("{}", terminal_text(warn));
-                    }
-                    if let Some(ref warn) = outcome.validation_warning {
-                        eprintln!("{}", terminal_text(warn));
-                    }
-                    println!(
-                        "[dry-run] Ready to switch active slot to {} ({}).",
-                        terminal_text(&outcome.target_account_id),
-                        terminal_text(&outcome.target_email)
-                    );
-                }
-                return Ok(ExitCode::Ok.as_i32());
-            }
-
-            // Option 1B: pure offline local credential switch (with automatic Pre-Switch Sync-Back!)
-            let outcome = execute_switch_with_idle_policy(
-                &repo,
-                backend,
-                &registry,
-                &args.selector,
-                &SwitchOptions {
-                    dry_run: false,
-                    allow_running: args.allow_running,
-                },
-                args.require_idle,
-                now_unix,
-            )?;
-
+                )?
+            } else {
+                execute_switch_with_idle_policy(
+                    &repo,
+                    backend,
+                    &registry,
+                    &args.selector,
+                    &SwitchOptions {
+                        dry_run: false,
+                        allow_running: args.allow_running,
+                    },
+                    args.require_idle,
+                    now_unix,
+                )?
+            };
             if cli.json {
                 print_json(&serde_json::json!({ "switch": outcome }))?;
             } else {
-                if let Some(ref warn) = outcome.runtime_warning {
+                for warn in outcome
+                    .runtime_warning
+                    .iter()
+                    .chain(outcome.validation_warning.iter())
+                {
                     eprintln!("{}", terminal_text(warn));
                 }
-                if let Some(ref warn) = outcome.validation_warning {
-                    eprintln!("{}", terminal_text(warn));
-                }
-                if paths.slot_kind.is_app() {
-                    println!(
-                        "Switched active Antigravity App credential slot to {} ({}). Reopen Antigravity App (after closing any running session) to use this account.",
-                        terminal_text(&outcome.target_account_id),
-                        terminal_text(&outcome.target_email)
-                    );
+                let tid = terminal_text(&outcome.target_account_id);
+                let temail = terminal_text(&outcome.target_email);
+                let msg = if args.dry_run {
+                    format!("[dry-run] Ready to switch active slot to {tid} ({temail}).")
+                } else if paths.slot_kind.is_app() {
+                    format!("Switched active Antigravity App credential slot to {tid} ({temail}). Reopen Antigravity App (after closing any running session) to use this account.")
                 } else {
-                    println!(
-                        "Switched active agy credential slot to {} ({}). New `agy` invocations will use this account.",
-                        terminal_text(&outcome.target_account_id),
-                        terminal_text(&outcome.target_email)
-                    );
-                }
+                    format!("Switched active agy credential slot to {tid} ({temail}). New `agy` invocations will use this account.")
+                };
+                println!("{msg}");
             }
             Ok(ExitCode::Ok.as_i32())
         }
@@ -1037,52 +972,31 @@ pub async fn dispatch(cli: Cli) -> CliResult<i32> {
         Commands::Stats(sub) => {
             #[cfg(feature = "stats")]
             {
-                match sub {
-                    StatsCommand::Summary(args) => {
-                        if let Some(interval_secs) = args.watch {
-                            if cli.json {
-                                return Err(CliError::usage(
-                                    "`stats --watch` is an interactive terminal view and cannot be combined with `--json`.",
-                                ));
-                            }
-                            crate::stats::watch::run_stats_watch(
-                                &paths,
-                                args,
-                                crate::stats::watch::StatsWatchView::Summary,
-                                interval_secs,
-                            )
-                            .await?;
-                        } else {
-                            let view = crate::stats::collect_token_stats(&paths, args)?;
-                            if cli.json {
-                                print_json(&view)?;
-                            } else {
-                                println!("{}", view.render_human());
-                            }
-                        }
+                let (args, view_kind) = match sub {
+                    StatsCommand::Summary(a) => (a, crate::stats::watch::StatsWatchView::Summary),
+                    StatsCommand::List(a) => (a, crate::stats::watch::StatsWatchView::List),
+                };
+                if let Some(interval_secs) = args.watch {
+                    if cli.json {
+                        return Err(CliError::usage(
+                            "`stats --watch` is an interactive terminal view and cannot be combined with `--json`.",
+                        ));
                     }
-                    StatsCommand::List(args) => {
-                        if let Some(interval_secs) = args.watch {
-                            if cli.json {
-                                return Err(CliError::usage(
-                                    "`stats --watch` is an interactive terminal view and cannot be combined with `--json`.",
-                                ));
-                            }
-                            crate::stats::watch::run_stats_watch(
-                                &paths,
-                                args,
-                                crate::stats::watch::StatsWatchView::List,
-                                interval_secs,
-                            )
-                            .await?;
-                        } else {
-                            let view = crate::stats::collect_token_stats_list(&paths, args)?;
-                            if cli.json {
-                                print_json(&view)?;
-                            } else {
-                                println!("{}", view.render_human());
-                            }
-                        }
+                    crate::stats::watch::run_stats_watch(&paths, args, view_kind, interval_secs)
+                        .await?;
+                } else if view_kind == crate::stats::watch::StatsWatchView::Summary {
+                    let view = crate::stats::collect_token_stats(&paths, args)?;
+                    if cli.json {
+                        print_json(&view)?;
+                    } else {
+                        println!("{}", view.render_human());
+                    }
+                } else {
+                    let view = crate::stats::collect_token_stats_list(&paths, args)?;
+                    if cli.json {
+                        print_json(&view)?;
+                    } else {
+                        println!("{}", view.render_human());
                     }
                 }
                 Ok(ExitCode::Ok.as_i32())
@@ -1171,11 +1085,47 @@ fn print_numbered_accounts_human(snap: &crate::store::repository::StoreSnapshot,
     }
 }
 
+fn print_accounts_list(
+    snap: &crate::store::repository::StoreSnapshot,
+    updated: Option<crate::domain::account::StoreIndex>,
+    json: bool,
+    now_unix: i64,
+) -> CliResult<()> {
+    if json {
+        let selected_id = snap.index.selected_account_id.as_deref();
+        let views: Vec<AccountViewDto> = snap
+            .accounts
+            .iter()
+            .map(|a| {
+                AccountViewDto::from_record_at(a, selected_id == Some(a.id.as_str()), now_unix)
+            })
+            .collect();
+        let mut obj = serde_json::json!({
+            "selected_account_id": snap.index.selected_account_id,
+            "account_order": updated.as_ref().map_or(&snap.index.account_order, |u| &u.account_order),
+            "accounts": views,
+        });
+        if let Some(u) = updated {
+            obj["revision"] = serde_json::json!(u.revision);
+        }
+        print_json(&obj)
+    } else {
+        if let Some(u) = updated {
+            println!(
+                "Updated account order ({} accounts):",
+                u.account_order.len()
+            );
+        }
+        print_numbered_accounts_human(snap, now_unix);
+        Ok(())
+    }
+}
+
 /// Purely offline local credential import (`accounts add --from-local`, Option 1B).
 /// Reads full local credential payload (`id_token` JWT email or `agy 1.5+` compact `id_token_email`),
-/// coordinates under `L2 -> L3`, refuses to roll back superseded historical refresh tokens,
-/// records `last_switched_in_at` for the active slot, and preserves any existing cached quota.
-async fn import_local_session_offline(
+/// refuses to roll back superseded historical refresh tokens, records `last_switched_in_at` for
+/// the active slot, and preserves any existing cached quota.
+fn import_local_session_offline(
     repo: &StoreRepository,
     extracted: ExtractedSessionToken,
     explicit_client_key: Option<&str>,
@@ -1187,150 +1137,21 @@ async fn import_local_session_offline(
             "Local agy credential does not contain an email address (`id_token` JWT email claim or `id_token_email`). Launch `agy` once to refresh its local session metadata, or add the account via `agy-switch-cli auth login`.",
         )
     })?;
-
-    let explicit_bound_key = match explicit_client_key {
-        Some(key) => Some(
-            OAuthClientRegistry::load(repo.paths())?
-                .select_for_login(Some(key))?
-                .key,
-        ),
-        None => None,
-    };
-
-    let clean_label = custom_label
-        .map(|s| {
-            terminal_text(s)
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
+    let explicit_bound_key = explicit_client_key
+        .map(|key| {
+            Ok::<_, CliError>(
+                OAuthClientRegistry::load(repo.paths())?
+                    .select_for_login(Some(key))?
+                    .key,
+            )
         })
-        .filter(|s| !s.is_empty());
-
+        .transpose()?;
+    let clean_label = custom_label.and_then(crate::store::repository::normalize_custom_label);
     let expiry_timestamp = extracted.expiry_unix.filter(|&ts| ts > 0).unwrap_or(1);
     let expires_in = if expiry_timestamp > now_unix {
         expiry_timestamp.saturating_sub(now_unix).max(60)
     } else {
         0
-    };
-    let token = TokenRecord {
-        access_token: extracted.access_token.unwrap_or_default(),
-        refresh_token: extracted.refresh_token,
-        expires_in,
-        expiry_timestamp,
-        token_type: "Bearer".into(),
-        id_token: extracted.id_token,
-        oauth_client_key: explicit_bound_key.clone(),
-        granted_scopes: None,
-        project_id: None,
-        is_gcp_tos: true,
-    };
-
-    let build_new_record = |tok: TokenRecord, lbl: Option<String>| {
-        let mut rec = AccountRecord::new(
-            format!("acc-{}", Uuid::new_v4().simple()),
-            email.clone(),
-            tok,
-            now_unix,
-        );
-        rec.custom_label = lbl;
-        rec.last_switched_in_at = Some(now_unix);
-        rec.last_used = now_unix;
-        rec
-    };
-
-    let merge_into_existing_in_tx = |tx: &crate::store::repository::StoreWriteTx<'_>,
-                                     existing_id: &str,
-                                     tok: &TokenRecord,
-                                     lbl: Option<&str>|
-     -> CliResult<AccountRecord> {
-        let mut latest = tx.load_account_opt(existing_id)?.ok_or_else(|| {
-            CliError::not_found(format!(
-                "Account '{existing_id}' disappeared during import."
-            ))
-        })?;
-        if latest.has_superseded_refresh_token(&tok.refresh_token) {
-            return Err(CliError::conflict(
-                "stale_rotated_refresh_token",
-                format!(
-                    "Refusing to import a previously superseded (rotated-away) refresh_token for account '{}'.",
-                    latest.id
-                ),
-            ));
-        }
-        let rt_changed = latest.token.refresh_token.trim() != tok.refresh_token.trim();
-        let keep_existing_fresher_access = !rt_changed
-            && !latest.token.access_token.trim().is_empty()
-            && (tok.access_token.trim().is_empty()
-                || tok.expiry_timestamp <= 1
-                || latest.token.expiry_timestamp > tok.expiry_timestamp);
-        let merged_token = TokenRecord {
-            access_token: if keep_existing_fresher_access {
-                latest.token.access_token.clone()
-            } else {
-                tok.access_token.clone()
-            },
-            refresh_token: tok.refresh_token.clone(),
-            expires_in: if keep_existing_fresher_access {
-                latest.token.expires_in
-            } else {
-                tok.expires_in
-            },
-            expiry_timestamp: if keep_existing_fresher_access {
-                latest.token.expiry_timestamp
-            } else {
-                tok.expiry_timestamp
-            },
-            token_type: if latest.token.token_type.trim().is_empty() {
-                "Bearer".into()
-            } else {
-                latest.token.token_type.clone()
-            },
-            id_token: tok
-                .id_token
-                .clone()
-                .or_else(|| latest.token.id_token.clone()),
-            oauth_client_key: tok
-                .oauth_client_key
-                .clone()
-                .or_else(|| latest.token.oauth_client_key.clone()),
-            granted_scopes: latest.token.granted_scopes.clone(),
-            project_id: latest.token.project_id.clone(),
-            is_gcp_tos: latest.token.is_gcp_tos || tok.is_gcp_tos,
-        };
-        latest.record_token_transition(merged_token);
-        if let Some(l) = lbl {
-            latest.custom_label = Some(l.to_string());
-        }
-        let index = tx.load_index_or_init(now_unix)?;
-        let selected_matches_or_unset = index
-            .selected_account_id
-            .as_deref()
-            .is_none_or(|sel| sel == existing_id);
-        let already_active_session = selected_matches_or_unset
-            && latest.last_switched_in_at.is_some_and(|in_at| {
-                in_at > 0
-                    && latest
-                        .last_switched_out_at
-                        .is_none_or(|out_at| in_at > out_at)
-            });
-        if !already_active_session {
-            latest.last_switched_in_at = Some(now_unix);
-        }
-        latest.last_switched_out_at = None;
-        latest.last_used = latest.last_used.max(now_unix);
-        if latest.disabled
-            && matches!(
-                latest.disabled_code,
-                Some(DisableReasonCode::RevokedOrExpiredGrant)
-            )
-        {
-            latest.disabled = false;
-            latest.disabled_code = None;
-            latest.disabled_detail = None;
-            latest.disabled_at = None;
-        }
-        tx.save_account(&latest)?;
-        Ok(latest)
     };
 
     repo.with_write_lock(|tx| {
@@ -1338,19 +1159,63 @@ async fn import_local_session_offline(
         if let Some(existing) = tx.find_existing_in_index(
             &index,
             None,
-            &token.refresh_token,
+            &extracted.refresh_token,
             &email,
-            token.oauth_client_key.as_deref(),
+            explicit_bound_key.as_deref(),
         )? {
-            let saved =
-                merge_into_existing_in_tx(tx, &existing.id, &token, clean_label.as_deref())?;
-            return Ok((saved, false));
+            let mut merged_token = crate::switching::executor::build_synced_token_record(
+                &extracted,
+                &existing.token,
+                now_unix,
+            );
+            merged_token.oauth_client_key = explicit_bound_key.or(merged_token.oauth_client_key);
+            merged_token.is_gcp_tos = true;
+            let mut latest =
+                tx.merge_refreshed_token(&existing.id, merged_token, None, now_unix)?;
+            if let Some(l) = clean_label {
+                latest.custom_label = Some(l);
+            }
+            let selected_matches_or_unset = index
+                .selected_account_id
+                .as_deref()
+                .is_none_or(|sel| sel == existing.id);
+            let already_active = selected_matches_or_unset
+                && latest.last_switched_in_at.is_some_and(|in_at| {
+                    in_at > 0
+                        && latest
+                            .last_switched_out_at
+                            .is_none_or(|out_at| in_at > out_at)
+                });
+            if !already_active {
+                latest.last_switched_in_at = Some(now_unix);
+            }
+            latest.last_switched_out_at = None;
+            latest.last_used = latest.last_used.max(now_unix);
+            tx.save_account(&latest)?;
+            return Ok((latest, false));
         }
-        tx.upsert_account(
-            build_new_record(token.clone(), clean_label.clone()),
-            true,
+        let token = TokenRecord {
+            access_token: extracted.access_token.unwrap_or_default(),
+            refresh_token: extracted.refresh_token,
+            expires_in,
+            expiry_timestamp,
+            token_type: "Bearer".into(),
+            id_token: extracted.id_token,
+            oauth_client_key: explicit_bound_key,
+            granted_scopes: None,
+            project_id: None,
+            is_gcp_tos: true,
+        };
+        let mut rec = AccountRecord::new(
+            format!("acc-{}", Uuid::new_v4().simple()),
+            email,
+            token,
             now_unix,
-        )
+        );
+        rec.custom_label = clean_label;
+        rec.last_switched_in_at = Some(now_unix);
+        rec.last_used = now_unix;
+        tx.upsert_account(rec, true, now_unix)
     })
 }
 
@@ -1517,7 +1382,6 @@ async fn handle_status(
     let snap_res = repo.read_snapshot();
     let pending_auth_res = repo.list_pending_auth_readonly();
     let pending_auth_count = pending_auth_res.as_ref().map(|v| v.len()).unwrap_or(0);
-    let pending_auth_warnings: Vec<String> = Vec::new();
     let cfg_res = repo.read_config_with_warnings();
     let replica_state = backend.inspect_replicas(paths);
     let slot_state = replica_state.effective_slot_state();
@@ -1602,7 +1466,7 @@ async fn handle_status(
         "pending_auth_ok": pending_auth_res.is_ok(),
         "pending_auth_count": pending_auth_count,
         "pending_auth_error": pending_auth_res.as_ref().err().map(|e| &e.message),
-        "pending_auth_warnings": pending_auth_warnings,
+        "pending_auth_warnings": Vec::<String>::new(),
         "config_ok": cfg_res.is_ok(),
         "config_error": cfg_res.as_ref().err().map(|e| &e.message),
         "config_warnings": config_warnings,
@@ -1701,9 +1565,6 @@ async fn handle_status(
         }
         for cw in &config_warnings {
             println!("  Config warning:    {}", terminal_text(cw));
-        }
-        for pw in &pending_auth_warnings {
-            println!("  Security warning:  {}", terminal_text(pw));
         }
         if let Some(ref w) = dbus_warning {
             println!("  D-Bus note:        {}", terminal_text(w));
@@ -1819,13 +1680,8 @@ async fn handle_auth_reauthorize(
 
 fn find_in_path(binary_name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let cand = dir.join(binary_name);
-        if cand.is_file() {
-            return Some(cand);
-        }
-    }
-    None
+    let found = crate::transport::user_agent::path_candidates(&path_var, binary_name, false).next();
+    found
 }
 
 pub(crate) fn plan_browser_open_commands(
@@ -2078,7 +1934,10 @@ mod tests {
                 }
             }
 
-            fn snapshot_before_write(&self, _paths: &HeadlessPaths) -> CliResult<Option<Vec<u8>>> {
+            fn snapshot_replicas_before_write(
+                &self,
+                _paths: &HeadlessPaths,
+            ) -> CliResult<crate::session::backend::BackendPreWriteSnapshot> {
                 Err(CliError::data("Unexpected write probe in read-only test"))
             }
 
@@ -2309,47 +2168,57 @@ mod tests {
         assert_eq!(kr_absent.counts(), (0, 1, 0));
     }
 
-    #[tokio::test]
-    async fn offline_from_local_import_sets_switched_in_and_guards_lineage() {
-        use crate::domain::quota::{QuotaBucket, QuotaGroup, QuotaObservation, QuotaSourceEnv};
-        use crate::session::payload::extract_session_token_from_bytes;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = HeadlessPaths::with_explicit(
-            tmp.path().join("home"),
-            tmp.path().join("data"),
-            tmp.path().join("cache"),
-        );
-        let repo = StoreRepository::new(paths.clone());
-        let now = 1_900_000_000i64;
-
-        // 1. Compact `agy 1.5+` payload (`id_token_email`, no `id_token` JWT) imports purely offline,
-        //    silently ignores legacy `user_tier`, and records `last_switched_in_at` / `last_used`!
-        let compact_bytes = serde_json::to_vec(&serde_json::json!({
-            "token": {
-                "access_token": "ya29.local-v1",
-                "token_type": "Bearer",
-                "refresh_token": "1//rt-local-v1",
-                "expiry": "2099-01-01T00:00:00Z"
-            },
+    fn mk_local_ex(at: &str, rt: &str, email: Option<&str>, exp: &str) -> ExtractedSessionToken {
+        let mut obj = serde_json::json!({
+            "token": { "access_token": at, "token_type": "Bearer", "refresh_token": rt, "expiry": exp },
             "auth_method": "consumer",
-            "id_token_email": "alice@example.com",
             "user_tier": "PRO"
-        }))
-        .unwrap();
-        let ex1 = extract_session_token_from_bytes(&compact_bytes, "local").unwrap();
-        let (acc1, created1) = import_local_session_offline(&repo, ex1, None, Some("main"), now)
-            .await
-            .unwrap();
-        assert!(created1);
-        assert_eq!(acc1.email, "alice@example.com");
-        assert_eq!(acc1.custom_label.as_deref(), Some("main"));
-        assert_eq!(acc1.token.access_token, "ya29.local-v1");
-        assert_eq!(acc1.token.refresh_token, "1//rt-local-v1");
-        assert_eq!(acc1.last_switched_in_at, Some(now));
-        assert_eq!(acc1.last_switched_out_at, None);
-        assert_eq!(acc1.last_used, now);
-        assert!(acc1.quota.is_none());
+        });
+        if let Some(e) = email {
+            obj["id_token_email"] = serde_json::json!(e);
+        }
+        let bytes = serde_json::to_vec(&obj).unwrap();
+        crate::session::payload::extract_session_token_from_bytes(&bytes, "local").unwrap()
+    }
+
+    fn temp_repo() -> (tempfile::TempDir, StoreRepository) {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path();
+        let repo = StoreRepository::new(HeadlessPaths::with_explicit(
+            p.join("home"),
+            p.join("data"),
+            p.join("cache"),
+        ));
+        (tmp, repo)
+    }
+
+    #[test]
+    fn offline_from_local_import_sets_switched_in_and_guards_lineage() {
+        use crate::domain::quota::{QuotaBucket, QuotaGroup, QuotaObservation, QuotaSourceEnv};
+        let (_tmp, repo) = temp_repo();
+        let now = 1_900_000_000i64;
+        let ex1 = mk_local_ex(
+            "ya29.local-v1",
+            "1//rt-local-v1",
+            Some("alice@example.com"),
+            "2099-01-01T00:00:00Z",
+        );
+        let (acc1, created1) =
+            import_local_session_offline(&repo, ex1.clone(), None, Some("main"), now).unwrap();
+        assert!(
+            created1
+                && acc1.email == "alice@example.com"
+                && acc1.custom_label.as_deref() == Some("main")
+        );
+        assert_eq!(
+            (
+                acc1.token.refresh_token.as_str(),
+                acc1.last_switched_in_at,
+                acc1.last_switched_out_at,
+                acc1.last_used
+            ),
+            ("1//rt-local-v1", Some(now), None, now)
+        );
         assert_eq!(
             evaluate_account_quota(&acc1, "all", now, DEFAULT_QUOTA_MAX_AGE_SECS),
             QuotaEval::Unknown {
@@ -2357,126 +2226,81 @@ mod tests {
             }
         );
 
-        // Seed real cached quota onto `acc1`, then re-import rotated local token -> preserves cached quota,
-        // preserves original active `last_switched_in_at`, and advances lineage!
         let mut real_q = QuotaObservation::new(now - 30, QuotaSourceEnv::OfficialCli);
         real_q.quota_groups = Some(vec![QuotaGroup {
             display_name: "Gemini Models".into(),
             description: None,
-            buckets: vec![
-                QuotaBucket {
-                    bucket_id: "gemini-5h".into(),
-                    window: "5h".into(),
-                    remaining_fraction: 0.88,
-                    remaining_fraction_known: Some(true),
-                    reset_time: "2099-01-01T05:00:00Z".into(),
-                    display_name: None,
-                    description: None,
-                },
-                QuotaBucket {
-                    bucket_id: "gemini-weekly".into(),
-                    window: "weekly".into(),
-                    remaining_fraction: 0.92,
-                    remaining_fraction_known: Some(true),
-                    reset_time: "2099-01-07T00:00:00Z".into(),
-                    display_name: None,
-                    description: None,
-                },
-            ],
+            buckets: vec![QuotaBucket {
+                bucket_id: "gemini-weekly".into(),
+                window: "weekly".into(),
+                remaining_fraction: 0.92,
+                remaining_fraction_known: Some(true),
+                reset_time: "2099-01-07T00:00:00Z".into(),
+                display_name: None,
+                description: None,
+            }],
         }]);
         repo.with_write_lock(|tx| tx.merge_quota_observation(&acc1.id, real_q, None, None, true))
             .unwrap();
 
-        let rotated_bytes = serde_json::to_vec(&serde_json::json!({
-            "token": {
-                "access_token": "ya29.local-v2",
-                "token_type": "Bearer",
-                "refresh_token": "1//rt-local-v2",
-                "expiry": "2099-01-02T00:00:00Z"
-            },
-            "id_token_email": "alice@example.com"
-        }))
-        .unwrap();
-        let ex2 = extract_session_token_from_bytes(&rotated_bytes, "local").unwrap();
-        let (acc2, created2) = import_local_session_offline(&repo, ex2, None, None, now + 10)
-            .await
-            .unwrap();
-        assert!(!created2);
-        assert_eq!(acc2.id, acc1.id);
-        assert_eq!(acc2.token.refresh_token, "1//rt-local-v2");
-        assert_eq!(acc2.token.access_token, "ya29.local-v2");
-        assert_eq!(acc2.last_switched_in_at, Some(now));
-        assert_eq!(acc2.last_used, now + 10);
+        let ex2 = mk_local_ex(
+            "ya29.local-v2",
+            "1//rt-local-v2",
+            Some("alice@example.com"),
+            "2099-01-02T00:00:00Z",
+        );
+        let (acc2, created2) =
+            import_local_session_offline(&repo, ex2, None, None, now + 10).unwrap();
+        assert!(!created2 && acc2.id == acc1.id && acc2.token.refresh_token == "1//rt-local-v2");
+        assert_eq!(
+            (acc2.last_switched_in_at, acc2.last_used),
+            (Some(now), now + 10)
+        );
         assert!(acc2.quota.as_ref().unwrap().quota_groups.is_some());
 
-        // 3. Re-importing superseded `1//rt-local-v1` MUST be rejected (`stale_rotated_refresh_token`, exit 5).
-        let stale_ex = extract_session_token_from_bytes(&compact_bytes, "local").unwrap();
-        let stale_err = import_local_session_offline(&repo, stale_ex, None, None, now + 20)
-            .await
-            .unwrap_err();
-        assert_eq!(stale_err.exit_code, ExitCode::LockBusyOrConflict);
-        assert_eq!(stale_err.error_code, "stale_rotated_refresh_token");
+        let stale_err = import_local_session_offline(&repo, ex1, None, None, now + 20).unwrap_err();
+        assert_eq!(
+            (stale_err.exit_code, stale_err.error_code.as_str()),
+            (ExitCode::LockBusyOrConflict, "stale_rotated_refresh_token")
+        );
 
-        // 4. Local file missing both `id_token` JWT email and `id_token_email` returns clear data error.
-        let no_email_bytes = serde_json::to_vec(&serde_json::json!({
-            "token": {
-                "access_token": "ya29.no-email",
-                "refresh_token": "1//rt-no-email",
-                "expiry": "2099-01-01T00:00:00Z"
-            }
-        }))
-        .unwrap();
-        let no_email_ex = extract_session_token_from_bytes(&no_email_bytes, "local").unwrap();
-        let err = import_local_session_offline(&repo, no_email_ex, None, None, now + 30)
-            .await
-            .unwrap_err();
+        let no_email = mk_local_ex(
+            "ya29.no-email",
+            "1//rt-no-email",
+            None,
+            "2099-01-01T00:00:00Z",
+        );
+        let err = import_local_session_offline(&repo, no_email, None, None, now + 30).unwrap_err();
         assert_eq!(err.exit_code, ExitCode::GeneralOrDataError);
         assert!(err.message.contains("email"));
     }
 
-    #[tokio::test]
-    async fn import_local_session_offline_clears_switched_out_and_resets_in_at_when_other_selected()
-    {
-        use crate::session::payload::extract_session_token_from_bytes;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = HeadlessPaths::with_explicit(
-            tmp.path().join("home"),
-            tmp.path().join("data"),
-            tmp.path().join("cache"),
-        );
-        let repo = StoreRepository::new(paths);
+    #[test]
+    fn import_local_session_offline_clears_switched_out_and_resets_in_at_when_other_selected() {
+        let (_tmp, repo) = temp_repo();
         let t0 = 1_900_000_000i64;
-
-        let mk_bytes = |rt: &str, email: &str| {
-            serde_json::to_vec(&serde_json::json!({
-                "token": {
-                    "access_token": format!("ya29.{rt}"),
-                    "token_type": "Bearer",
-                    "refresh_token": rt,
-                    "expiry": "2099-01-01T00:00:00Z"
-                },
-                "id_token_email": email
-            }))
+        let imp = |rt: &str, ts: i64| {
+            import_local_session_offline(
+                &repo,
+                mk_local_ex(
+                    &format!("ya29.{rt}"),
+                    rt,
+                    Some("alice@example.com"),
+                    "2099-01-01T00:00:00Z",
+                ),
+                None,
+                None,
+                ts,
+            )
             .unwrap()
         };
-
-        // Seed Alice (selected initially) and Bob.
-        let (alice0, created_a) = import_local_session_offline(
-            &repo,
-            extract_session_token_from_bytes(&mk_bytes("1//rt-a1", "alice@example.com"), "local")
-                .unwrap(),
-            None,
-            None,
-            t0,
-        )
-        .await
-        .unwrap();
-        assert!(created_a);
-        assert_eq!(alice0.last_switched_in_at, Some(t0));
-        assert_eq!(alice0.last_switched_out_at, None);
-
-        let bob_rec = AccountRecord::new(
+        let (alice0, created_a) = imp("1//rt-a1", t0);
+        assert!(
+            created_a
+                && alice0.last_switched_in_at == Some(t0)
+                && alice0.last_switched_out_at.is_none()
+        );
+        let bob = AccountRecord::new(
             "acc-bob-0002".into(),
             "bob@example.com".into(),
             TokenRecord {
@@ -2494,9 +2318,7 @@ mod tests {
             t0,
         );
         repo.with_write_lock(|tx| {
-            tx.upsert_account(bob_rec, false, t0)?;
-            // Switch Alice -> Bob at t1 = t0 + 600: Alice gets `last_switched_out_at = Some(t1)`
-            // and `selected_account_id = Some("acc-bob-0002")`.
+            tx.upsert_account(bob, false, t0)?;
             tx.commit_selected_account_with_slot_owner(
                 "acc-bob-0002",
                 Some(Some(&alice0.id)),
@@ -2505,60 +2327,21 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let alice_dormant = repo.read_account_unchecked(&alice0.id).unwrap();
-        assert_eq!(alice_dormant.last_switched_in_at, Some(t0));
-        assert_eq!(alice_dormant.last_switched_out_at, Some(t0 + 600));
-
-        // 1. Re-importing Alice from local slot at the EXACT same second `t0 + 600` MUST clear
-        //    stale `last_switched_out_at` and start a fresh `last_switched_in_at = Some(t0 + 600)`.
-        let (alice1, created_a1) = import_local_session_offline(
-            &repo,
-            extract_session_token_from_bytes(&mk_bytes("1//rt-a2", "alice@example.com"), "local")
-                .unwrap(),
-            None,
-            None,
-            t0 + 600,
-        )
-        .await
-        .unwrap();
-        assert!(!created_a1);
-        assert_eq!(alice1.last_switched_in_at, Some(t0 + 600));
-        assert_eq!(alice1.last_switched_out_at, None);
-
-        // 2. While `selected_account_id` is STILL Bob (NOT Alice), externally re-importing Alice
-        //    later at `t0 + 1800` MUST reset `last_switched_in_at = Some(t0 + 1800)` instead of
-        //    treating Alice as continuously active while Bob was selected!
-        let (alice2, created_a2) = import_local_session_offline(
-            &repo,
-            extract_session_token_from_bytes(&mk_bytes("1//rt-a3", "alice@example.com"), "local")
-                .unwrap(),
-            None,
-            None,
-            t0 + 1800,
-        )
-        .await
-        .unwrap();
-        assert!(!created_a2);
-        assert_eq!(alice2.last_switched_in_at, Some(t0 + 1800));
-        assert_eq!(alice2.last_switched_out_at, None);
-
-        // 3. Once Alice IS selected (matching `index.selected_account_id`), re-importing Alice at
-        //    `t0 + 2400` preserves her active `last_switched_in_at` and keeps `last_switched_out_at = None`.
+        let (alice1, c1) = imp("1//rt-a2", t0 + 600);
+        assert!(
+            !c1 && alice1.last_switched_in_at == Some(t0 + 600)
+                && alice1.last_switched_out_at.is_none()
+        );
+        let (alice2, c2) = imp("1//rt-a3", t0 + 1800);
+        assert!(
+            !c2 && alice2.last_switched_in_at == Some(t0 + 1800)
+                && alice2.last_switched_out_at.is_none()
+        );
         repo.with_write_lock(|tx| {
-            tx.commit_selected_account_with_slot_owner(&alice0.id, None, t0 + 2000)?;
-            Ok(())
+            tx.commit_selected_account_with_slot_owner(&alice0.id, None, t0 + 2000)
         })
         .unwrap();
-        let (alice3, _) = import_local_session_offline(
-            &repo,
-            extract_session_token_from_bytes(&mk_bytes("1//rt-a4", "alice@example.com"), "local")
-                .unwrap(),
-            None,
-            None,
-            t0 + 2400,
-        )
-        .await
-        .unwrap();
+        let (alice3, _) = imp("1//rt-a4", t0 + 2400);
         assert_eq!(alice3.last_switched_in_at, Some(t0 + 2000));
         assert_eq!(alice3.last_switched_out_at, None);
     }

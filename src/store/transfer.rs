@@ -24,7 +24,7 @@ pub struct ImportItemFailure {
     pub reason: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ImportReport {
     pub source: String,
     pub imported_count: usize,
@@ -37,6 +37,64 @@ pub struct ImportReport {
     #[serde(default)]
     pub skipped_ids: Vec<String>,
     pub failures: Vec<ImportItemFailure>,
+}
+
+impl ImportReport {
+    fn new(source: &Path) -> Self {
+        Self {
+            source: source.to_string_lossy().into_owned(),
+            ..Self::default()
+        }
+    }
+
+    fn record_failure(
+        &mut self,
+        index: usize,
+        identifier: Option<String>,
+        reason: impl Into<String>,
+    ) {
+        self.failed_count += 1;
+        self.failures.push(ImportItemFailure {
+            index,
+            identifier,
+            reason: reason.into(),
+        });
+    }
+
+    fn record_outcome(
+        &mut self,
+        index: usize,
+        identifier: String,
+        res: CliResult<ImportUpsertOutcome>,
+    ) -> Option<String> {
+        let (count, ids, saved) = match res {
+            Ok(ImportUpsertOutcome::Imported(s)) => {
+                (&mut self.imported_count, &mut self.imported_ids, s)
+            }
+            Ok(ImportUpsertOutcome::Updated(s)) => {
+                (&mut self.updated_count, &mut self.updated_ids, s)
+            }
+            Ok(ImportUpsertOutcome::SkippedDuplicate(s)) => {
+                (&mut self.skipped_count, &mut self.skipped_ids, s)
+            }
+            Err(e) => {
+                self.record_failure(index, Some(identifier), e.message);
+                return None;
+            }
+        };
+        *count += 1;
+        ids.push(saved.id.clone());
+        Some(saved.id)
+    }
+}
+
+fn normalize_opt_client_key(raw: Option<String>) -> Option<String> {
+    raw.map(|k| k.trim().to_ascii_lowercase())
+        .filter(|k| !k.is_empty())
+}
+
+fn non_empty_opt(raw: Option<String>) -> Option<String> {
+    raw.filter(|s| !s.trim().is_empty())
 }
 
 /// Read-only import from a `TransferBundle` v1/v2 backup JSON file.
@@ -53,19 +111,14 @@ pub fn import_transfer_bundle_file(
             "`--from-file` expects a filesystem path to a transfer bundle JSON file, not a literal credential value (redacted).",
         ));
     }
-    let meta = fs::symlink_metadata(bundle_path).map_err(|e| {
-        map_io_error(
-            e,
-            &format!("Cannot inspect import file '{}'", bundle_path.display()),
-        )
-    })?;
-    if !meta.file_type().is_file() {
-        return Err(CliError::usage(format!(
-            "Import path '{}' must be a regular file, not a symlink, FIFO, or directory.",
-            bundle_path.display()
-        )));
-    }
-    let bytes = read_regular_file_bounded(bundle_path, MAX_STORE_FILE_BYTES, "Import file")?;
+    let bytes = read_regular_file_bounded(bundle_path, MAX_STORE_FILE_BYTES, "Import file")
+        .map_err(|e| {
+            if e.error_code == "data_error" {
+                CliError::usage(e.message)
+            } else {
+                e
+            }
+        })?;
 
     // Support both `{ "schema_version": 1|2, "accounts": [...] }` and bare v1 array `[...]`
     let bundle: TransferBundle = if let Ok(b) = serde_json::from_slice::<TransferBundle>(&bytes) {
@@ -88,17 +141,7 @@ pub fn import_transfer_bundle_file(
         )));
     };
 
-    let mut report = ImportReport {
-        source: bundle_path.to_string_lossy().into_owned(),
-        imported_count: 0,
-        updated_count: 0,
-        skipped_count: 0,
-        failed_count: 0,
-        imported_ids: Vec::new(),
-        updated_ids: Vec::new(),
-        skipped_ids: Vec::new(),
-        failures: Vec::new(),
-    };
+    let mut report = ImportReport::new(bundle_path);
 
     for (idx, item) in bundle.accounts.into_iter().enumerate() {
         let email = item.email.trim().to_string();
@@ -106,21 +149,11 @@ pub fn import_transfer_bundle_file(
         let ident = (!email.is_empty()).then(|| email.clone());
 
         if email.is_empty() || !email.contains('@') {
-            report.failed_count += 1;
-            report.failures.push(ImportItemFailure {
-                index: idx,
-                identifier: ident,
-                reason: "Missing or invalid email address.".into(),
-            });
+            report.record_failure(idx, ident, "Missing or invalid email address.");
             continue;
         }
         if rt.is_empty() {
-            report.failed_count += 1;
-            report.failures.push(ImportItemFailure {
-                index: idx,
-                identifier: Some(email),
-                reason: "Empty refresh_token.".into(),
-            });
+            report.record_failure(idx, Some(email), "Empty refresh_token.");
             continue;
         }
 
@@ -133,43 +166,19 @@ pub fn import_transfer_bundle_file(
             expiry_timestamp: 1,
             token_type: "Bearer".into(),
             id_token: None,
-            oauth_client_key: item
-                .oauth_client_key
-                .map(|k| k.trim().to_ascii_lowercase())
-                .filter(|k| !k.is_empty()),
+            oauth_client_key: normalize_opt_client_key(item.oauth_client_key),
             // Imported from refresh_token only -> granted_scopes strictly unknown (`None`)
             granted_scopes: None,
-            project_id: item.project_id.filter(|p| !p.trim().is_empty()),
+            project_id: non_empty_opt(item.project_id),
             is_gcp_tos: item.is_gcp_tos,
         };
         let mut record = AccountRecord::new(id, email.clone(), token, now_unix);
-        record.name = item.name.filter(|n| !n.trim().is_empty());
-        record.custom_label = item.custom_label.filter(|l| !l.trim().is_empty());
+        record.name = non_empty_opt(item.name);
+        record.custom_label = non_empty_opt(item.custom_label);
 
-        match repo
-            .with_write_lock(|tx| tx.import_account_checked(record, overwrite, true, now_unix))
-        {
-            Ok(ImportUpsertOutcome::Imported(saved)) => {
-                report.imported_count += 1;
-                report.imported_ids.push(saved.id);
-            }
-            Ok(ImportUpsertOutcome::Updated(saved)) => {
-                report.updated_count += 1;
-                report.updated_ids.push(saved.id);
-            }
-            Ok(ImportUpsertOutcome::SkippedDuplicate(existing)) => {
-                report.skipped_count += 1;
-                report.skipped_ids.push(existing.id);
-            }
-            Err(e) => {
-                report.failed_count += 1;
-                report.failures.push(ImportItemFailure {
-                    index: idx,
-                    identifier: Some(email),
-                    reason: e.message,
-                });
-            }
-        }
+        let res =
+            repo.with_write_lock(|tx| tx.import_account_checked(record, overwrite, true, now_unix));
+        report.record_outcome(idx, email, res);
     }
 
     Ok(report)
@@ -285,28 +294,12 @@ pub fn import_from_legacy_dir(
         ))
     })?;
 
-    let mut report = ImportReport {
-        source: legacy_dir.to_string_lossy().into_owned(),
-        imported_count: 0,
-        updated_count: 0,
-        skipped_count: 0,
-        failed_count: 0,
-        imported_ids: Vec::new(),
-        updated_ids: Vec::new(),
-        skipped_ids: Vec::new(),
-        failures: Vec::new(),
-    };
-
+    let mut report = ImportReport::new(legacy_dir);
     let mut preferred_selected: Option<String> = None;
 
     for (idx, summary) in legacy_index.accounts.iter().enumerate() {
         if let Err(reason) = validate_account_id(&summary.id) {
-            report.failed_count += 1;
-            report.failures.push(ImportItemFailure {
-                index: idx,
-                identifier: Some(summary.id.clone()),
-                reason,
-            });
+            report.record_failure(idx, Some(summary.id.clone()), reason);
             continue;
         }
         let acc_path = legacy_dir
@@ -316,43 +309,35 @@ pub fn import_from_legacy_dir(
             match read_regular_file_bounded(&acc_path, MAX_STORE_FILE_BYTES, "Legacy account") {
                 Ok(b) => b,
                 Err(e) => {
-                    report.failed_count += 1;
-                    report.failures.push(ImportItemFailure {
-                        index: idx,
-                        identifier: Some(summary.id.clone()),
-                        reason: format!("Cannot read legacy account file: {}", e.message),
-                    });
+                    report.record_failure(
+                        idx,
+                        Some(summary.id.clone()),
+                        format!("Cannot read legacy account file: {}", e.message),
+                    );
                     continue;
                 }
             };
         let leg: LegacyAccount = match serde_json::from_slice(&bytes) {
             Ok(a) => a,
             Err(e) => {
-                report.failed_count += 1;
-                report.failures.push(ImportItemFailure {
-                    index: idx,
-                    identifier: Some(summary.id.clone()),
-                    reason: format_safe_json_error("Legacy account file", &e),
-                });
+                report.record_failure(
+                    idx,
+                    Some(summary.id.clone()),
+                    format_safe_json_error("Legacy account file", &e),
+                );
                 continue;
             }
         };
         if leg.id != summary.id {
-            report.failed_count += 1;
-            report.failures.push(ImportItemFailure {
-                index: idx,
-                identifier: Some(summary.id.clone()),
-                reason: "Legacy account ID does not match index entry.".into(),
-            });
+            report.record_failure(
+                idx,
+                Some(summary.id.clone()),
+                "Legacy account ID does not match index entry.",
+            );
             continue;
         }
         if leg.token.refresh_token.trim().is_empty() {
-            report.failed_count += 1;
-            report.failures.push(ImportItemFailure {
-                index: idx,
-                identifier: Some(leg.id),
-                reason: "Legacy account has empty refresh_token.".into(),
-            });
+            report.record_failure(idx, Some(leg.id), "Legacy account has empty refresh_token.");
             continue;
         }
 
@@ -388,16 +373,11 @@ pub fn import_from_legacy_dir(
                     leg.token.token_type
                 },
                 id_token: leg.token.id_token,
-                oauth_client_key: leg
-                    .token
-                    .oauth_client_key
-                    .map(|k| k.trim().to_ascii_lowercase())
-                    .filter(|k| !k.is_empty()),
+                oauth_client_key: normalize_opt_client_key(leg.token.oauth_client_key),
                 granted_scopes: None,
-                project_id: leg.token.project_id.filter(|p| !p.trim().is_empty()),
+                project_id: non_empty_opt(leg.token.project_id),
                 is_gcp_tos: leg.token.is_gcp_tos,
             },
-            token_version: 1,
             previous_refresh_token_digests: Vec::new(),
             quota: leg.quota,
             disabled: leg.disabled,
@@ -418,37 +398,11 @@ pub fn import_from_legacy_dir(
             last_switched_out_at: None,
         };
 
-        match repo
-            .with_write_lock(|tx| tx.import_account_checked(record, overwrite, false, now_unix))
-        {
-            Ok(ImportUpsertOutcome::Imported(saved)) => {
-                if legacy_index.current_account_id.as_deref() == Some(summary.id.as_str()) {
-                    preferred_selected = Some(saved.id.clone());
-                }
-                report.imported_count += 1;
-                report.imported_ids.push(saved.id);
-            }
-            Ok(ImportUpsertOutcome::Updated(saved)) => {
-                if legacy_index.current_account_id.as_deref() == Some(summary.id.as_str()) {
-                    preferred_selected = Some(saved.id.clone());
-                }
-                report.updated_count += 1;
-                report.updated_ids.push(saved.id);
-            }
-            Ok(ImportUpsertOutcome::SkippedDuplicate(existing)) => {
-                if legacy_index.current_account_id.as_deref() == Some(summary.id.as_str()) {
-                    preferred_selected = Some(existing.id.clone());
-                }
-                report.skipped_count += 1;
-                report.skipped_ids.push(existing.id);
-            }
-            Err(e) => {
-                report.failed_count += 1;
-                report.failures.push(ImportItemFailure {
-                    index: idx,
-                    identifier: Some(summary.id.clone()),
-                    reason: e.message,
-                });
+        let res = repo
+            .with_write_lock(|tx| tx.import_account_checked(record, overwrite, false, now_unix));
+        if let Some(saved_id) = report.record_outcome(idx, summary.id.clone(), res) {
+            if legacy_index.current_account_id.as_deref() == Some(summary.id.as_str()) {
+                preferred_selected = Some(saved_id);
             }
         }
     }

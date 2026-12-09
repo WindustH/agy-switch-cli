@@ -127,22 +127,11 @@ pub trait CredentialBackend: Send + Sync {
             file: self.inspect_slot(paths),
         }
     }
-    /// Validate active slot directory is initialized and return effective raw bytes before write.
-    fn snapshot_before_write(&self, paths: &HeadlessPaths) -> CliResult<Option<Vec<u8>>>;
     /// Capture pre-write snapshots of all replicas managed by this backend.
     fn snapshot_replicas_before_write(
         &self,
         paths: &HeadlessPaths,
-    ) -> CliResult<BackendPreWriteSnapshot> {
-        Ok(BackendPreWriteSnapshot {
-            backend_name: self.name(),
-            uses_keyring: false,
-            uses_file: self.uses_file(),
-            keyring_bytes: None,
-            keyring_uniform: true,
-            file_bytes: self.snapshot_before_write(paths)?,
-        })
-    }
+    ) -> CliResult<BackendPreWriteSnapshot>;
     /// Atomically replace active slot payload (caller MUST hold `L1` `ActiveSlotLock`).
     fn write_slot(&self, paths: &HeadlessPaths, payload: &str) -> CliResult<()>;
     /// Remove active slot file/items (caller MUST hold `L1` `ActiveSlotLock`).
@@ -193,6 +182,14 @@ impl FileSessionBackend {
             )),
         }
     }
+    pub fn read_initialized_slot_bytes(paths: &HeadlessPaths) -> CliResult<Option<Vec<u8>>> {
+        Self::ensure_slot_dir_initialized(paths)?;
+        read_regular_file_opt_bounded(
+            &paths.active_slot_file,
+            MAX_STORE_FILE_BYTES,
+            "Active session file",
+        )
+    }
 }
 
 impl CredentialBackend for FileSessionBackend {
@@ -205,46 +202,30 @@ impl CredentialBackend for FileSessionBackend {
     }
 
     fn inspect_slot(&self, paths: &HeadlessPaths) -> SlotInspectState {
-        match fs::symlink_metadata(&paths.active_slot_dir) {
-            Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_dir() => {}
-            Ok(_) => {
-                return SlotInspectState::Corrupt(format!(
-                    "'{}' is not a real directory.",
-                    paths.active_slot_dir.display()
-                ))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return SlotInspectState::Uninitialized
-            }
-            Err(e) => {
-                return SlotInspectState::Unverified(format!(
-                    "Cannot inspect '{}': {e}",
-                    paths.active_slot_dir.display()
-                ))
-            }
-        }
-        match read_regular_file_opt_bounded(
-            &paths.active_slot_file,
-            MAX_STORE_FILE_BYTES,
-            "Active session file",
-        ) {
+        match Self::read_initialized_slot_bytes(paths) {
             Ok(Some(bytes)) => match parse_session_payload_bytes(&bytes) {
                 Ok(parsed) => SlotInspectState::Present(parsed),
                 Err(reason) => SlotInspectState::Corrupt(reason),
             },
             Ok(None) => SlotInspectState::AbsentInInitializedDir,
+            Err(e) if e.error_code == "agy_uninitialized" => SlotInspectState::Uninitialized,
             Err(e) if e.error_code == "data_error" => SlotInspectState::Corrupt(e.message),
             Err(e) => SlotInspectState::Unverified(e.message),
         }
     }
 
-    fn snapshot_before_write(&self, paths: &HeadlessPaths) -> CliResult<Option<Vec<u8>>> {
-        Self::ensure_slot_dir_initialized(paths)?;
-        read_regular_file_opt_bounded(
-            &paths.active_slot_file,
-            MAX_STORE_FILE_BYTES,
-            "Active session file",
-        )
+    fn snapshot_replicas_before_write(
+        &self,
+        paths: &HeadlessPaths,
+    ) -> CliResult<BackendPreWriteSnapshot> {
+        Ok(BackendPreWriteSnapshot {
+            backend_name: self.name(),
+            uses_keyring: false,
+            uses_file: true,
+            keyring_bytes: None,
+            keyring_uniform: true,
+            file_bytes: Self::read_initialized_slot_bytes(paths)?,
+        })
     }
 
     fn write_slot(&self, paths: &HeadlessPaths, payload: &str) -> CliResult<()> {
@@ -380,12 +361,9 @@ pub fn detect_dbus_session_socket_warning() -> Option<String> {
     }
 }
 
-pub fn has_reachable_dbus_session_bus() -> bool {
-    resolve_verified_local_dbus_socket().is_some()
-}
-
 pub fn should_isolate_child_dbus_for_explicit_file_backend() -> bool {
-    std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() || has_reachable_dbus_session_bus()
+    std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some()
+        || resolve_verified_local_dbus_socket().is_some()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -463,11 +441,11 @@ pub fn resolve_credential_backend_for_slot(
             #[cfg(feature = "secret-service-backend")]
             {
                 let sock = resolve_verified_local_dbus_socket();
-                Ok(Box::new(if choice == BackendChoice::Dual {
-                    SecretServiceSessionBackend::with_socket(sock)
-                } else {
-                    SecretServiceSessionBackend::keyring_only_with_socket(sock)
-                }))
+                Ok(Box::new(SecretServiceSessionBackend::new(
+                    sock,
+                    choice == BackendChoice::Dual,
+                    false,
+                )))
             }
             #[cfg(not(feature = "secret-service-backend"))]
             {
@@ -481,8 +459,10 @@ pub fn resolve_credential_backend_for_slot(
                 if let Some(sock) =
                     keyring_impl::probe_auto_socket(resolve_verified_local_dbus_socket())
                 {
-                    return Ok(Box::new(SecretServiceSessionBackend::auto_with_socket(
+                    return Ok(Box::new(SecretServiceSessionBackend::new(
                         Some(sock),
+                        true,
+                        true,
                     )));
                 }
             }
@@ -554,27 +534,15 @@ pub struct SecretServiceSessionBackend {
 
 #[cfg(feature = "secret-service-backend")]
 impl SecretServiceSessionBackend {
-    pub fn with_socket(socket_path: Option<PathBuf>) -> Self {
+    pub fn new(
+        socket_path: Option<PathBuf>,
+        include_file: bool,
+        fail_closed_when_locked: bool,
+    ) -> Self {
         Self {
             socket_path: socket_path.filter(|p| is_local_unix_socket(p)),
-            include_file: true,
-            fail_closed_when_locked: false,
-        }
-    }
-
-    pub fn auto_with_socket(socket_path: Option<PathBuf>) -> Self {
-        Self {
-            socket_path: socket_path.filter(|p| is_local_unix_socket(p)),
-            include_file: true,
-            fail_closed_when_locked: true,
-        }
-    }
-
-    pub fn keyring_only_with_socket(socket_path: Option<PathBuf>) -> Self {
-        Self {
-            socket_path: socket_path.filter(|p| is_local_unix_socket(p)),
-            include_file: false,
-            fail_closed_when_locked: false,
+            include_file,
+            fail_closed_when_locked,
         }
     }
 }
@@ -677,7 +645,10 @@ mod keyring_impl {
                 "Linux Secret Service D-Bus session socket is owned by a different user UID.",
             ));
         }
-        zbus::connection::Builder::unix_stream(stream)
+        let std_stream = stream
+            .into_std()
+            .map_err(|_| unavail("Linux Secret Service D-Bus socket handoff failed."))?;
+        zbus::connection::Builder::unix_stream(std_stream)
             .method_timeout(method_timeout)
             .build()
             .await
@@ -713,7 +684,14 @@ mod keyring_impl {
                 "secret_service_no_result",
                 "Requested Linux Secret Service collection or item was not found.",
             ),
-            secret_service::Error::Zvariant(_) => CliError::env_not_ready(
+            secret_service::Error::Zbus(
+                zbus::Error::IncorrectType
+                | zbus::Error::Utf8(_)
+                | zbus::Error::SignatureMismatch(_, _)
+                | zbus::Error::OutOfBounds
+                | zbus::Error::InvalidField
+                | zbus::Error::InvalidReply,
+            ) => CliError::env_not_ready(
                 "secret_service_invalid_response",
                 "Linux Secret Service returned a malformed D-Bus message payload.",
             ),
@@ -897,6 +875,18 @@ mod keyring_impl {
         })
     }
 
+    fn read_keyring_unconflicted(
+        socket: Option<PathBuf>,
+        fail_closed: bool,
+        conflict_msg: &str,
+    ) -> CliResult<(Option<Vec<u8>>, bool)> {
+        let (found, saw_conflict, uniform) = read_all_keyring_summary(socket, fail_closed)?;
+        if saw_conflict {
+            return Err(CliError::data(conflict_msg));
+        }
+        Ok((found, uniform))
+    }
+
     fn inspect_keyring_readonly(socket: Option<PathBuf>) -> (SlotInspectState, bool) {
         match read_all_keyring_summary(socket, true) {
             Ok((_, true, _)) => (
@@ -1042,27 +1032,20 @@ mod keyring_impl {
             }
         }
 
-        fn snapshot_before_write(&self, paths: &HeadlessPaths) -> CliResult<Option<Vec<u8>>> {
-            let snap = self.snapshot_replicas_before_write(paths)?;
-            Ok(snap.effective_slot_bytes().map(ToOwned::to_owned))
-        }
-
         fn snapshot_replicas_before_write(
             &self,
             paths: &HeadlessPaths,
         ) -> CliResult<BackendPreWriteSnapshot> {
             let file_bytes = if self.include_file {
-                FileSessionBackend.snapshot_before_write(paths)?
+                FileSessionBackend::read_initialized_slot_bytes(paths)?
             } else {
                 None
             };
-            let (keyring_bytes, saw_conflict, keyring_uniform) =
-                read_all_keyring_summary(self.socket_path.clone(), self.fail_closed_when_locked)?;
-            if saw_conflict {
-                return Err(CliError::data(
-                    "Conflicting Antigravity credentials exist across Linux keyring collections; resolve duplicate entries before switching.",
-                ));
-            }
+            let (keyring_bytes, keyring_uniform) = read_keyring_unconflicted(
+                self.socket_path.clone(),
+                self.fail_closed_when_locked,
+                "Conflicting Antigravity credentials exist across Linux keyring collections; resolve duplicate entries before switching.",
+            )?;
             Ok(BackendPreWriteSnapshot {
                 backend_name: self.name(),
                 uses_keyring: true,
@@ -1082,14 +1065,12 @@ mod keyring_impl {
         }
 
         fn read_raw_keyring_secret(&self) -> CliResult<Option<Vec<u8>>> {
-            let (found, saw_conflict, _) =
-                read_all_keyring_summary(self.socket_path.clone(), self.fail_closed_when_locked)?;
-            if saw_conflict {
-                return Err(CliError::data(
-                    "Conflicting Antigravity credentials exist across Linux keyring collections.",
-                ));
-            }
-            Ok(found)
+            read_keyring_unconflicted(
+                self.socket_path.clone(),
+                self.fail_closed_when_locked,
+                "Conflicting Antigravity credentials exist across Linux keyring collections.",
+            )
+            .map(|(found, _)| found)
         }
 
         fn keyring_only_view(&self) -> Option<Box<dyn CredentialBackend>> {

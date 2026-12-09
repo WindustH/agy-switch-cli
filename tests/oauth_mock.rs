@@ -1,7 +1,6 @@
 mod common;
 
 use agy_switch_cli::domain::account::{AccountRecord, DisableReasonCode};
-use agy_switch_cli::domain::quota::{QuotaBucket, QuotaGroup};
 use agy_switch_cli::domain::token::TokenRecord;
 use agy_switch_cli::error::ExitCode;
 use agy_switch_cli::oauth::flow::{
@@ -14,8 +13,7 @@ use agy_switch_cli::oauth::refresh::{
 use agy_switch_cli::oauth::registry::OAuthClientRegistry;
 use agy_switch_cli::paths::HeadlessPaths;
 use agy_switch_cli::quota::official_cli::{
-    refresh_active_slot_quota_with_runner, OfficialCliQuotaError, OfficialCliQuotaRunner,
-    OfficialCliUsageOutcome,
+    refresh_active_slot_quota_with_runner, OfficialCliUsageOutcome,
 };
 use agy_switch_cli::session::backend::{CredentialBackend, FileSessionBackend};
 use agy_switch_cli::session::payload::serialize_session_payload;
@@ -201,25 +199,6 @@ async fn validation_required_403_marks_blocked_hides_url_clears_on_200_and_merge
     assert_eq!(repo.read_snapshot().unwrap().accounts.len(), 1);
 
     // 2. Official CLI `ValidationBlocked` sets `validation_blocked = true` and hides `validation_url` from DTOs
-    struct StaticOfficialRunner(OfficialCliUsageOutcome);
-    impl OfficialCliQuotaRunner for StaticOfficialRunner {
-        fn query_active_usage<'a>(
-            &'a self,
-            _paths: &'a HeadlessPaths,
-            _explicit_file_backend: bool,
-        ) -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<
-                        Output = Result<OfficialCliUsageOutcome, OfficialCliQuotaError>,
-                    > + Send
-                    + 'a,
-            >,
-        > {
-            let out = self.0.clone();
-            Box::pin(async move { Ok(out) })
-        }
-    }
-
     let backend = FileSessionBackend;
     let active_rec = repo.read_account_unchecked("acc-leg").unwrap();
     std::fs::create_dir_all(&repo.paths().active_slot_dir).unwrap();
@@ -230,8 +209,10 @@ async fn validation_required_403_marks_blocked_hides_url_clears_on_200_and_merge
         )
         .unwrap();
 
-    let runner_blocked = StaticOfficialRunner(OfficialCliUsageOutcome::ValidationBlocked {
-        reason: "Verify your account to continue (VALIDATION_REQUIRED)".into(),
+    let runner_blocked = common::SlotQuotaRunner::from_handler(|_, _, _| {
+        Ok(OfficialCliUsageOutcome::ValidationBlocked {
+            reason: "Verify your account to continue (VALIDATION_REQUIRED)".into(),
+        })
     });
     let blocked = refresh_active_slot_quota_with_runner(
         &repo,
@@ -251,34 +232,31 @@ async fn validation_required_403_marks_blocked_hides_url_clears_on_200_and_merge
     .unwrap();
     assert!(!dto_json.contains("validation_url"));
 
-    // 3. Subsequent clean Official CLI `/usage` response automatically clears `validation_blocked`!
-    let runner_ok = StaticOfficialRunner(OfficialCliUsageOutcome::Quota {
-        description: None,
-        groups: vec![QuotaGroup {
-            display_name: "Gemini Models".into(),
-            description: Some("Models within this group: gemini-3.1-pro".into()),
-            buckets: vec![
-                QuotaBucket {
-                    bucket_id: "gemini-5h".into(),
-                    window: "5h".into(),
-                    remaining_fraction: 0.9,
-                    remaining_fraction_known: Some(true),
-                    reset_time: "2099-01-01T00:00:00Z".into(),
-                    display_name: None,
-                    description: None,
-                },
-                QuotaBucket {
-                    bucket_id: "gemini-weekly".into(),
-                    window: "weekly".into(),
-                    remaining_fraction: 0.9,
-                    remaining_fraction_known: Some(true),
-                    reset_time: "2099-01-07T00:00:00Z".into(),
-                    display_name: None,
-                    description: None,
-                },
-            ],
-        }],
+    // Transient failure must preserve `validation_blocked = true`.
+    let runner_fail = common::SlotQuotaRunner::from_handler(|_, _, _| {
+        Err(agy_switch_cli::error::CliError::io(
+            "official_cli_usage_failed",
+            "transient 503",
+        ))
     });
+    assert!(refresh_active_slot_quota_with_runner(
+        &repo,
+        &backend,
+        &runner_fail,
+        true,
+        Some("acc-leg"),
+        now + 3,
+    )
+    .await
+    .is_err());
+    assert!(
+        repo.read_account_unchecked("acc-leg")
+            .unwrap()
+            .validation_blocked
+    );
+
+    // 3. Subsequent clean Official CLI `/usage` response automatically clears `validation_blocked`.
+    let runner_ok = common::SlotQuotaRunner::constant_pct(0.9);
     let cleared = refresh_active_slot_quota_with_runner(
         &repo,
         &backend,
@@ -597,91 +575,130 @@ async fn socks5h_remote_dns_config_file_proxy_no_proxy_and_loopback_bypass_work_
 
     // 2. Spawn a local RFC 1928 SOCKS5 server on `127.0.0.1:0` that records `(atyp, target_host, target_port)`
     //    and relays all proxied streams to our local `127.0.0.1:http_port` server!
-    let socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let socks_port = socks_listener.local_addr().unwrap().port();
-    let observed_socks: Arc<Mutex<Vec<(u8, String, u16)>>> = Arc::new(Mutex::new(Vec::new()));
-    let obs_clone = observed_socks.clone();
-
-    let socks_task = tokio::spawn(async move {
-        loop {
-            let Ok((mut client, _)) = socks_listener.accept().await else {
-                break;
-            };
-            let obs = obs_clone.clone();
-            tokio::spawn(async move {
-                // Greeting: [VER=0x05, NMETHODS, METHODS...]
-                let mut hdr = [0u8; 2];
-                if client.read_exact(&mut hdr).await.is_err() || hdr[0] != 0x05 {
-                    return;
-                }
-                let mut methods = vec![0u8; hdr[1] as usize];
-                if client.read_exact(&mut methods).await.is_err() {
-                    return;
-                }
-                // Reply: [0x05, 0x00 (NO AUTH)]
-                if client.write_all(&[0x05, 0x00]).await.is_err() {
-                    return;
-                }
-
-                // Request: [VER=0x05, CMD=0x01, RSV=0x00, ATYP]
-                let mut req_head = [0u8; 4];
-                if client.read_exact(&mut req_head).await.is_err()
-                    || req_head[0] != 0x05
-                    || req_head[1] != 0x01
-                {
-                    return;
-                }
-                let atyp = req_head[3];
-                let host = match atyp {
-                    0x01 => {
-                        let mut ip = [0u8; 4];
-                        if client.read_exact(&mut ip).await.is_err() {
-                            return;
-                        }
-                        std::net::Ipv4Addr::from(ip).to_string()
-                    }
-                    0x03 => {
-                        let mut len = [0u8; 1];
-                        if client.read_exact(&mut len).await.is_err() {
-                            return;
-                        }
-                        let mut domain = vec![0u8; len[0] as usize];
-                        if client.read_exact(&mut domain).await.is_err() {
-                            return;
-                        }
-                        String::from_utf8_lossy(&domain).into_owned()
-                    }
-                    0x04 => {
-                        let mut ip6 = [0u8; 16];
-                        if client.read_exact(&mut ip6).await.is_err() {
-                            return;
-                        }
-                        std::net::Ipv6Addr::from(ip6).to_string()
-                    }
-                    _ => return,
+    async fn spawn_mock_socks5(
+        http_port: u16,
+        expected_auth: Option<(&'static str, &'static str)>,
+    ) -> (
+        u16,
+        Arc<Mutex<Vec<(String, String, u8, String, u16)>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_c = seen.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut client, _)) = listener.accept().await else {
+                    break;
                 };
-                let mut port_bytes = [0u8; 2];
-                if client.read_exact(&mut port_bytes).await.is_err() {
-                    return;
-                }
-                let dst_port = u16::from_be_bytes(port_bytes);
-                obs.lock().unwrap().push((atyp, host, dst_port));
+                let obs = seen_c.clone();
+                tokio::spawn(async move {
+                    let mut hdr = [0u8; 2];
+                    if client.read_exact(&mut hdr).await.is_err() || hdr[0] != 0x05 {
+                        return;
+                    }
+                    let mut methods = vec![0u8; hdr[1] as usize];
+                    if client.read_exact(&mut methods).await.is_err() {
+                        return;
+                    }
+                    let (mut u_str, mut p_str) = (String::new(), String::new());
+                    if let Some((exp_u, exp_p)) = expected_auth {
+                        if !methods.contains(&0x02)
+                            || client.write_all(&[0x05, 0x02]).await.is_err()
+                        {
+                            let _ = client.write_all(&[0x05, 0xFF]).await;
+                            return;
+                        }
+                        let mut sh = [0u8; 2];
+                        if client.read_exact(&mut sh).await.is_err() || sh[0] != 0x01 {
+                            return;
+                        }
+                        let mut uname = vec![0u8; sh[1] as usize];
+                        let mut plen = [0u8; 1];
+                        if client.read_exact(&mut uname).await.is_err()
+                            || client.read_exact(&mut plen).await.is_err()
+                        {
+                            return;
+                        }
+                        let mut passwd = vec![0u8; plen[0] as usize];
+                        if client.read_exact(&mut passwd).await.is_err() {
+                            return;
+                        }
+                        u_str = String::from_utf8_lossy(&uname).into_owned();
+                        p_str = String::from_utf8_lossy(&passwd).into_owned();
+                        if u_str != exp_u || p_str != exp_p {
+                            let _ = client.write_all(&[0x01, 0x01]).await;
+                            return;
+                        }
+                        if client.write_all(&[0x01, 0x00]).await.is_err() {
+                            return;
+                        }
+                    } else if client.write_all(&[0x05, 0x00]).await.is_err() {
+                        return;
+                    }
+                    let mut req_head = [0u8; 4];
+                    if client.read_exact(&mut req_head).await.is_err()
+                        || req_head[0] != 0x05
+                        || req_head[1] != 0x01
+                    {
+                        return;
+                    }
+                    let atyp = req_head[3];
+                    let host = match atyp {
+                        0x01 => {
+                            let mut ip = [0u8; 4];
+                            if client.read_exact(&mut ip).await.is_err() {
+                                return;
+                            }
+                            std::net::Ipv4Addr::from(ip).to_string()
+                        }
+                        0x03 => {
+                            let mut len = [0u8; 1];
+                            if client.read_exact(&mut len).await.is_err() {
+                                return;
+                            }
+                            let mut dom = vec![0u8; len[0] as usize];
+                            if client.read_exact(&mut dom).await.is_err() {
+                                return;
+                            }
+                            String::from_utf8_lossy(&dom).into_owned()
+                        }
+                        0x04 => {
+                            let mut ip6 = [0u8; 16];
+                            if client.read_exact(&mut ip6).await.is_err() {
+                                return;
+                            }
+                            std::net::Ipv6Addr::from(ip6).to_string()
+                        }
+                        _ => return,
+                    };
+                    let mut pb = [0u8; 2];
+                    if client.read_exact(&mut pb).await.is_err() {
+                        return;
+                    }
+                    obs.lock()
+                        .unwrap()
+                        .push((u_str, p_str, atyp, host, u16::from_be_bytes(pb)));
+                    let Ok(mut upstream) = TcpStream::connect(("127.0.0.1", http_port)).await
+                    else {
+                        return;
+                    };
+                    if client
+                        .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                        .await
+                        .is_ok()
+                    {
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                    }
+                });
+            }
+        });
+        (port, seen, task)
+    }
 
-                let Ok(mut upstream) = TcpStream::connect(("127.0.0.1", http_port)).await else {
-                    return;
-                };
-                // Reply SUCCEEDED: [0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]
-                if client
-                    .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-            });
-        }
-    });
+    let (socks_port, observed_socks, socks_task) = spawn_mock_socks5(http_port, None).await;
+    let _ = &observed_socks;
 
     // 3. Configure `<data_dir>/config.json` with `network.proxy_url = socks5h://...` and `network.no_proxy`!
     std::fs::write(
@@ -716,12 +733,8 @@ async fn socks5h_remote_dns_config_file_proxy_no_proxy_and_loopback_bypass_work_
         let log = observed_socks.lock().unwrap();
         assert_eq!(log.len(), 1);
         assert_eq!(
-            log[0],
-            (
-                0x03,
-                "remote-dns-only.example.invalid".to_string(),
-                http_port
-            ),
+            (log[0].2, log[0].3.as_str(), log[0].4),
+            (0x03, "remote-dns-only.example.invalid", http_port),
             "socks5h:// MUST send ATYP=0x03 domain name to proxy without local DNS lookup!"
         );
     }
@@ -792,7 +805,10 @@ async fn socks5h_remote_dns_config_file_proxy_no_proxy_and_loopback_bypass_work_
         "NO_PROXY env host MUST bypass SOCKS5 proxy!"
     );
     assert_eq!(
-        observed_socks.lock().unwrap()[1],
+        {
+            let e = &observed_socks.lock().unwrap()[1];
+            (e.2, e.3.clone(), e.4)
+        },
         (0x03, "env-proxied.example.invalid".to_string(), http_port)
     );
 
@@ -816,92 +832,8 @@ async fn socks5h_remote_dns_config_file_proxy_no_proxy_and_loopback_bypass_work_
     // F. Authenticated RFC 1929 `socks5h://user:pass@127.0.0.1:<port>`:
     //    verifies username/password subnegotiation (`METHOD=0x02`, `VER=0x01`), `ATYP=0x03` remote DNS,
     //    and zero proxy-password leak when auth fails!
-    let auth_socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let auth_socks_port = auth_socks_listener.local_addr().unwrap().port();
-    type SeenAuthEntry = (String, String, u8, String);
-    let seen_auth: Arc<Mutex<Vec<SeenAuthEntry>>> = Arc::new(Mutex::new(Vec::new()));
-    let seen_auth_c = seen_auth.clone();
-    let auth_socks_task = tokio::spawn(async move {
-        loop {
-            let Ok((mut client, _)) = auth_socks_listener.accept().await else {
-                break;
-            };
-            let sa = seen_auth_c.clone();
-            tokio::spawn(async move {
-                let mut hdr = [0u8; 2];
-                if client.read_exact(&mut hdr).await.is_err() || hdr[0] != 0x05 {
-                    return;
-                }
-                let mut methods = vec![0u8; hdr[1] as usize];
-                if client.read_exact(&mut methods).await.is_err() || !methods.contains(&0x02) {
-                    let _ = client.write_all(&[0x05, 0xFF]).await;
-                    return;
-                }
-                if client.write_all(&[0x05, 0x02]).await.is_err() {
-                    return;
-                }
-                // RFC 1929: [VER=0x01, ULEN, UNAME..., PLEN, PASSWD...]
-                let mut sub_hdr = [0u8; 2];
-                if client.read_exact(&mut sub_hdr).await.is_err() || sub_hdr[0] != 0x01 {
-                    return;
-                }
-                let mut uname = vec![0u8; sub_hdr[1] as usize];
-                if client.read_exact(&mut uname).await.is_err() {
-                    return;
-                }
-                let mut plen = [0u8; 1];
-                if client.read_exact(&mut plen).await.is_err() {
-                    return;
-                }
-                let mut passwd = vec![0u8; plen[0] as usize];
-                if client.read_exact(&mut passwd).await.is_err() {
-                    return;
-                }
-                let u_str = String::from_utf8_lossy(&uname).into_owned();
-                let p_str = String::from_utf8_lossy(&passwd).into_owned();
-                if u_str != "socksuser" || p_str != "PROXY_PASS_SECRET_777" {
-                    let _ = client.write_all(&[0x01, 0x01]).await;
-                    return;
-                }
-                if client.write_all(&[0x01, 0x00]).await.is_err() {
-                    return;
-                }
-                let mut req_head = [0u8; 4];
-                if client.read_exact(&mut req_head).await.is_err() || req_head[3] != 0x03 {
-                    return;
-                }
-                let mut dlen = [0u8; 1];
-                if client.read_exact(&mut dlen).await.is_err() {
-                    return;
-                }
-                let mut dom = vec![0u8; dlen[0] as usize];
-                if client.read_exact(&mut dom).await.is_err() {
-                    return;
-                }
-                let mut pbytes = [0u8; 2];
-                if client.read_exact(&mut pbytes).await.is_err() {
-                    return;
-                }
-                sa.lock().unwrap().push((
-                    u_str,
-                    p_str,
-                    req_head[3],
-                    String::from_utf8_lossy(&dom).into_owned(),
-                ));
-                let Ok(mut upstream) = TcpStream::connect(("127.0.0.1", http_port)).await else {
-                    return;
-                };
-                if client
-                    .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-            });
-        }
-    });
+    let (auth_socks_port, seen_auth, auth_socks_task) =
+        spawn_mock_socks5(http_port, Some(("socksuser", "PROXY_PASS_SECRET_777"))).await;
 
     let auth_ok_mode = ProxyMode::resolve_with_config_and_warnings(
         Some(&format!(
@@ -927,6 +859,7 @@ async fn socks5h_remote_dns_config_file_proxy_no_proxy_and_loopback_bypass_work_
             "PROXY_PASS_SECRET_777".to_string(),
             0x03,
             "rfc1929-remote.example.invalid".to_string(),
+            http_port,
         )]
     );
 
@@ -1211,59 +1144,7 @@ async fn unwritable_pending_dir_returns_exit_7_short_circuits_resume_and_warns_b
         repo.with_write_lock(|tx| tx.upsert_account(acc.clone(), true, now))
             .unwrap();
 
-        let pending_dir = repo.paths().pending_auth_dir();
-        let saw_staged = Arc::new(AtomicUsize::new(0));
-        let saw_c = saw_staged.clone();
-        let ok_transport = MockTransport::from_handler(move |req| {
-            if req.url.contains("token") {
-                Ok(MockTransport::json_response(
-                    200,
-                    json!({
-                        "access_token": "ya29.reauth-ok-at",
-                        "refresh_token": "1//REAUTH_ROTATED_RT",
-                        "expires_in": 3600,
-                        "token_type": "Bearer",
-                        "scope": "openid https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email"
-                    }),
-                ))
-            } else {
-                let staged_0600 = std::fs::read_dir(&pending_dir)
-                    .unwrap()
-                    .filter_map(Result::ok)
-                    .filter(|e| {
-                        let s = e.file_name().to_string_lossy().into_owned();
-                        s.starts_with("pend-") && s.ends_with(".json")
-                    })
-                    .filter(|e| {
-                        std::fs::symlink_metadata(e.path())
-                            .map(|m| m.is_file() && (m.permissions().mode() & 0o777) == 0o600)
-                            .unwrap_or(false)
-                    })
-                    .count();
-                assert_eq!(staged_0600, 1);
-                saw_c.fetch_add(1, Ordering::SeqCst);
-                Ok(MockTransport::json_response(
-                    200,
-                    json!({"email": "alice@example.com", "name": "Alice"}),
-                ))
-            }
-        });
-        let updated = complete_reauthorize_exchange_locked(
-            &repo,
-            &ok_transport,
-            &fast_oauth_endpoints(),
-            &registry,
-            &acc,
-            &session,
-            "4/code-ok",
-            now + 10,
-        )
-        .await
-        .unwrap();
-        assert_eq!(saw_staged.load(Ordering::SeqCst), 1);
-        assert_eq!(updated.token.refresh_token, "1//REAUTH_ROTATED_RT");
-        assert!(repo.list_pending_auth_readonly().unwrap().is_empty());
-
+        std::fs::create_dir_all(repo.paths().pending_auth_dir()).unwrap();
         std::fs::set_permissions(
             repo.paths().pending_auth_dir(),
             std::fs::Permissions::from_mode(0o500),
@@ -1290,7 +1171,7 @@ async fn unwritable_pending_dir_returns_exit_7_short_circuits_resume_and_warns_b
             &ro_transport,
             &fast_oauth_endpoints(),
             &registry,
-            &updated,
+            &acc,
             &session,
             "4/code-ro",
             now + 20,

@@ -3,7 +3,9 @@ pub mod watch;
 use crate::cli::args::{
     CliStatsRange, CliStatsSource, StatsArgs, DEFAULT_STATS_LIST_RECENT, MAX_STATS_RECENT_LIMIT,
 };
-use crate::cli::dto::{detect_stdout_terminal_cols, terminal_text};
+use crate::cli::dto::{
+    detect_stdout_terminal_cols, pad_right_display_width, terminal_text, truncate_display_width,
+};
 use crate::domain::clock::parse_strict_ymd_date;
 use crate::error::{CliError, CliResult};
 use crate::paths::HeadlessPaths;
@@ -23,7 +25,6 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
-use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 const GEMINI_DIR: &str = ".gemini";
@@ -463,32 +464,77 @@ pub struct StatsViewDto {
     tz: jiff::tz::TimeZone,
 }
 
+fn format_local_ts(sec: i64, tz: &jiff::tz::TimeZone, fmt: &str) -> String {
+    jiff::Timestamp::from_second(sec)
+        .ok()
+        .map(|ts| ts.to_zoned(tz.clone()).strftime(fmt).to_string())
+        .unwrap_or_else(|| "—".to_string())
+}
+
+fn pad_left_display_width(s: &str, width: usize) -> String {
+    let cur = UnicodeWidthStr::width(s);
+    if cur >= width {
+        s.to_string()
+    } else {
+        format!("{}{s}", " ".repeat(width - cur))
+    }
+}
+
+fn max_col_width<T>(rows: &[T], min_w: usize, f: impl Fn(&T) -> &str) -> usize {
+    rows.iter()
+        .map(|r| UnicodeWidthStr::width(f(r)))
+        .max()
+        .unwrap_or(0)
+        .max(min_w)
+}
+
+fn start_stats_human_lines(
+    source: StatsSource,
+    databases_scanned: u64,
+    last_activity: Option<i64>,
+    range_human: &str,
+    tz: &jiff::tz::TimeZone,
+    max_cols: Option<usize>,
+    heading: String,
+) -> Vec<String> {
+    let latest_str = last_activity
+        .map(|sec| format_local_ts(sec, tz, "%Y-%m-%d %H:%M"))
+        .unwrap_or_else(|| "—".to_string());
+    let db_count_str = format_u64_commas(databases_scanned);
+    vec![
+        format_source_header_line(source, &db_count_str, &latest_str, max_cols),
+        format!("Range  : {range_human}"),
+        String::new(),
+        heading,
+    ]
+}
+
+fn finish_stats_human_lines(mut lines: Vec<String>, max_cols: Option<usize>) -> String {
+    if let Some(cols) = max_cols {
+        for line in &mut lines {
+            if UnicodeWidthStr::width(line.as_str()) > cols {
+                *line = truncate_display_width(line, cols).0;
+            }
+        }
+    }
+    lines.join("\n")
+}
+
 impl StatsViewDto {
     pub fn render_human(&self) -> String {
         self.render_human_for_width(detect_stdout_terminal_cols())
     }
 
     pub fn render_human_for_width(&self, max_cols: Option<usize>) -> String {
-        let latest_str = self
-            .last_activity
-            .and_then(|sec| jiff::Timestamp::from_second(sec).ok())
-            .map(|ts| {
-                ts.to_zoned(self.tz.clone())
-                    .strftime("%Y-%m-%d %H:%M")
-                    .to_string()
-            })
-            .unwrap_or_else(|| "—".to_string());
-
-        let db_count_str = format_u64_commas(self.databases_scanned);
-        let source_line =
-            format_source_header_line(self.source, &db_count_str, &latest_str, max_cols);
-
-        let mut lines = Vec::new();
-        lines.push(source_line);
-        lines.push(format!("Range  : {}", self.range_human));
-        lines.push(String::new());
-        lines.push("Summary".to_string());
-
+        let mut lines = start_stats_human_lines(
+            self.source,
+            self.databases_scanned,
+            self.last_activity,
+            &self.range_human,
+            &self.tz,
+            max_cols,
+            "Summary".to_string(),
+        );
         let left_total_in = format_compact_tokens(self.summary.total_input_tokens);
         let right_total_out = format_compact_tokens(self.summary.total_output_tokens);
         let left_cached_in = format_compact_tokens(self.summary.cached_input_tokens);
@@ -498,28 +544,26 @@ impl StatsViewDto {
             self.summary.cached_input_tokens,
         ));
         let right_requests = format_u64_commas(self.summary.request_count);
-        let (left_ttft, right_tps) = match self.performance.as_ref() {
-            Some(perf) => (
-                format!(
-                    "{:.1} / {:.1} / {:.1} s",
-                    perf.ttft_seconds.p10, perf.ttft_seconds.p50, perf.ttft_seconds.p90
-                ),
-                format!(
-                    "{:.1} / {:.1} / {:.1} t/s",
-                    perf.output_tps.p10, perf.output_tps.p50, perf.output_tps.p90
-                ),
-            ),
-            None => ("—".to_string(), "—".to_string()),
-        };
-
-        let max_left_val = [&left_total_in, &left_cached_in, &left_cache_hit, &left_ttft]
-            .iter()
-            .map(|s| UnicodeWidthStr::width(s.as_str()))
-            .max()
-            .unwrap_or(0)
-            .max(20);
-        let left_col_w = max_left_val + 3;
-
+        let (left_ttft, right_tps) = self.performance.as_ref().map_or_else(
+            || ("—".to_string(), "—".to_string()),
+            |p| {
+                (
+                    format!(
+                        "{:.1} / {:.1} / {:.1} s",
+                        p.ttft_seconds.p10, p.ttft_seconds.p50, p.ttft_seconds.p90
+                    ),
+                    format!(
+                        "{:.1} / {:.1} / {:.1} t/s",
+                        p.output_tps.p10, p.output_tps.p50, p.output_tps.p90
+                    ),
+                )
+            },
+        );
+        let left_col_w = max_col_width(
+            &[&left_total_in, &left_cached_in, &left_cache_hit, &left_ttft],
+            20,
+            |s| s.as_str(),
+        ) + 3;
         let summary_pairs = [
             (
                 "Total input",
@@ -541,328 +585,126 @@ impl StatsViewDto {
                 right_tps,
             ),
         ];
-
-        let dual_summary_lines: Vec<String> = summary_pairs
+        let dual: Vec<String> = summary_pairs
             .iter()
             .map(|(ll, lv, rl, rv)| {
-                let pad =
-                    " ".repeat(left_col_w.saturating_sub(UnicodeWidthStr::width(lv.as_str())));
-                format!("  {ll:<18} : {lv}{pad}{rl:<17} : {rv}")
+                format!(
+                    "  {ll:<18} : {}{rl:<17} : {rv}",
+                    pad_right_display_width(lv, left_col_w)
+                )
             })
             .collect();
-
-        let use_single_col_summary = match max_cols {
-            None => false,
-            Some(cols) => {
-                cols < WIDE_TERM_MIN_COLS
-                    || dual_summary_lines
-                        .iter()
-                        .any(|line| UnicodeWidthStr::width(line.as_str()) > cols)
-            }
-        };
-
-        if use_single_col_summary {
+        let single = max_cols.is_some_and(|cols| {
+            cols < WIDE_TERM_MIN_COLS
+                || dual
+                    .iter()
+                    .any(|l| UnicodeWidthStr::width(l.as_str()) > cols)
+        });
+        if single {
             for (ll, lv, rl, rv) in summary_pairs {
                 lines.push(format!("  {ll:<18} : {lv}"));
                 lines.push(format!("  {rl:<18} : {rv}"));
             }
         } else {
-            lines.extend(dual_summary_lines);
+            lines.extend(dual);
         }
 
         lines.push(String::new());
         lines.push("Models (sorted by total tokens)".to_string());
-
         if self.models.is_empty() {
             lines.push("  (no token usage recorded in selected range)".to_string());
         } else {
-            struct RawModelRow {
-                clean_name: String,
-                reqs_comma: String,
-                in_comma: String,
-                cached_comma: String,
-                hit_s: String,
-                out_comma: String,
-                tot_comma: String,
-                in_short: String,
-                cached_short: String,
-                out_short: String,
-                tot_short: String,
-            }
-
-            let raw_rows: Vec<RawModelRow> = self
+            let build_num_rows = |short: bool| -> Vec<[String; 6]> {
+                let fmt_tok = if short {
+                    format_short_tokens
+                } else {
+                    format_u64_commas
+                };
+                self.models
+                    .iter()
+                    .map(|m| {
+                        [
+                            format_u64_commas(m.request_count),
+                            fmt_tok(m.total_input_tokens),
+                            fmt_tok(m.cached_input_tokens),
+                            format_hit_tenths(m.hit_tenths),
+                            fmt_tok(m.output_tokens),
+                            fmt_tok(m.total_tokens),
+                        ]
+                    })
+                    .collect()
+            };
+            let measure_nums = |rows: &[[String; 6]], mins: [usize; 6]| -> [usize; 6] {
+                std::array::from_fn(|i| max_col_width(rows, mins[i], |r| &r[i]))
+            };
+            let comma_mins = match max_cols {
+                Some(c) if c < 106 => [4, 8, 8, "Hit%".len(), 8, 8],
+                _ => [6, 11, 11, 6, 11, 11],
+            };
+            let comma_rows = build_num_rows(false);
+            let comma_w = measure_nums(&comma_rows, comma_mins);
+            let (num_rows, w, max_model_cap, min_model_floor) = match max_cols {
+                None => (
+                    comma_rows,
+                    comma_w,
+                    MAX_HUMAN_MODEL_COL_WIDTH,
+                    MIN_HUMAN_MODEL_COL_WIDTH,
+                ),
+                Some(cols) => {
+                    let comma_fixed: usize = 14 + comma_w.iter().sum::<usize>();
+                    if cols >= WIDE_TERM_MIN_COLS && cols >= comma_fixed + 20 {
+                        let cap = (cols - comma_fixed).min(MAX_HUMAN_MODEL_COL_WIDTH);
+                        (comma_rows, comma_w, cap, MIN_HUMAN_MODEL_COL_WIDTH.min(cap))
+                    } else {
+                        let short_rows = build_num_rows(true);
+                        let short_w = measure_nums(&short_rows, [4, 7, 7, "Hit%".len(), 7, 7]);
+                        let short_fixed: usize = 14 + short_w.iter().sum::<usize>();
+                        let cap = cols
+                            .saturating_sub(short_fixed)
+                            .clamp(8, MAX_HUMAN_MODEL_COL_WIDTH);
+                        (short_rows, short_w, cap, 16usize.min(cap))
+                    }
+                }
+            };
+            let names: Vec<(String, usize)> = self
                 .models
                 .iter()
-                .map(|m| RawModelRow {
-                    clean_name: terminal_text(&m.model),
-                    reqs_comma: format_u64_commas(m.request_count),
-                    in_comma: format_u64_commas(m.total_input_tokens),
-                    cached_comma: format_u64_commas(m.cached_input_tokens),
-                    hit_s: format_hit_tenths(m.hit_tenths),
-                    out_comma: format_u64_commas(m.output_tokens),
-                    tot_comma: format_u64_commas(m.total_tokens),
-                    in_short: format_short_tokens(m.total_input_tokens),
-                    cached_short: format_short_tokens(m.cached_input_tokens),
-                    out_short: format_short_tokens(m.output_tokens),
-                    tot_short: format_short_tokens(m.total_tokens),
-                })
+                .map(|m| truncate_display_width(&terminal_text(&m.model), max_model_cap))
                 .collect();
-
-            let (use_short_nums, max_model_cap, min_model_floor, min_reqs_w, min_tok_w, min_hit_w) =
-                match max_cols {
-                    None => (
-                        false,
-                        MAX_HUMAN_MODEL_COL_WIDTH,
-                        MIN_HUMAN_MODEL_COL_WIDTH,
-                        6usize,
-                        11usize,
-                        6usize,
-                    ),
-                    Some(cols) => {
-                        let reqs_min = if cols >= 106 { 6 } else { 4 };
-                        let tok_min = if cols >= 106 { 11 } else { 8 };
-                        let hit_min = if cols >= 106 { 6 } else { "Hit%".len() };
-                        let reqs_c = raw_rows
-                            .iter()
-                            .map(|r| r.reqs_comma.len())
-                            .max()
-                            .unwrap_or(0)
-                            .max(reqs_min);
-                        let in_c = raw_rows
-                            .iter()
-                            .map(|r| r.in_comma.len())
-                            .max()
-                            .unwrap_or(0)
-                            .max(tok_min);
-                        let cached_c = raw_rows
-                            .iter()
-                            .map(|r| r.cached_comma.len())
-                            .max()
-                            .unwrap_or(0)
-                            .max(tok_min);
-                        let hit_c = raw_rows
-                            .iter()
-                            .map(|r| UnicodeWidthStr::width(r.hit_s.as_str()))
-                            .max()
-                            .unwrap_or(0)
-                            .max(hit_min);
-                        let out_c = raw_rows
-                            .iter()
-                            .map(|r| r.out_comma.len())
-                            .max()
-                            .unwrap_or(0)
-                            .max(tok_min);
-                        let tot_c = raw_rows
-                            .iter()
-                            .map(|r| r.tot_comma.len())
-                            .max()
-                            .unwrap_or(0)
-                            .max(tok_min);
-                        let comma_fixed = 14 + reqs_c + in_c + cached_c + hit_c + out_c + tot_c;
-
-                        if cols >= WIDE_TERM_MIN_COLS && cols >= comma_fixed + 20 {
-                            let cap = (cols - comma_fixed).min(MAX_HUMAN_MODEL_COL_WIDTH);
-                            let floor = MIN_HUMAN_MODEL_COL_WIDTH.min(cap);
-                            (false, cap, floor, reqs_min, tok_min, hit_min)
-                        } else {
-                            let reqs_s = raw_rows
-                                .iter()
-                                .map(|r| r.reqs_comma.len())
-                                .max()
-                                .unwrap_or(0)
-                                .max(4);
-                            let in_s = raw_rows
-                                .iter()
-                                .map(|r| r.in_short.len())
-                                .max()
-                                .unwrap_or(0)
-                                .max(7);
-                            let cached_s = raw_rows
-                                .iter()
-                                .map(|r| r.cached_short.len())
-                                .max()
-                                .unwrap_or(0)
-                                .max(7);
-                            let hit_s = raw_rows
-                                .iter()
-                                .map(|r| UnicodeWidthStr::width(r.hit_s.as_str()))
-                                .max()
-                                .unwrap_or(0)
-                                .max("Hit%".len());
-                            let out_s = raw_rows
-                                .iter()
-                                .map(|r| r.out_short.len())
-                                .max()
-                                .unwrap_or(0)
-                                .max(7);
-                            let tot_s = raw_rows
-                                .iter()
-                                .map(|r| r.tot_short.len())
-                                .max()
-                                .unwrap_or(0)
-                                .max(7);
-                            let short_fixed = 14 + reqs_s + in_s + cached_s + hit_s + out_s + tot_s;
-                            let cap = cols
-                                .saturating_sub(short_fixed)
-                                .clamp(8, MAX_HUMAN_MODEL_COL_WIDTH);
-                            let floor = 16usize.min(cap);
-                            (true, cap, floor, 4usize, 7usize, "Hit%".len())
-                        }
-                    }
-                };
-
-            struct RenderedModelRow {
-                name: String,
-                name_width: usize,
-                reqs: String,
-                input: String,
-                cached: String,
-                hit: String,
-                output: String,
-                total: String,
-            }
-
-            let rows: Vec<RenderedModelRow> = raw_rows
-                .into_iter()
-                .map(|r| {
-                    let (bounded_name, name_width) =
-                        truncate_display_width(&r.clean_name, max_model_cap);
-                    if use_short_nums {
-                        RenderedModelRow {
-                            name: bounded_name,
-                            name_width,
-                            reqs: r.reqs_comma,
-                            input: r.in_short,
-                            cached: r.cached_short,
-                            hit: r.hit_s,
-                            output: r.out_short,
-                            total: r.tot_short,
-                        }
-                    } else {
-                        RenderedModelRow {
-                            name: bounded_name,
-                            name_width,
-                            reqs: r.reqs_comma,
-                            input: r.in_comma,
-                            cached: r.cached_comma,
-                            hit: r.hit_s,
-                            output: r.out_comma,
-                            total: r.tot_comma,
-                        }
-                    }
-                })
-                .collect();
-
-            let model_w = rows
+            let model_w = names
                 .iter()
-                .map(|r| r.name_width)
+                .map(|(_, nw)| *nw)
                 .max()
                 .unwrap_or(0)
                 .max(min_model_floor);
-            let reqs_w = rows
-                .iter()
-                .map(|r| r.reqs.len())
-                .max()
-                .unwrap_or(0)
-                .max(min_reqs_w);
-            let in_w = rows
-                .iter()
-                .map(|r| r.input.len())
-                .max()
-                .unwrap_or(0)
-                .max(min_tok_w);
-            let cached_w = rows
-                .iter()
-                .map(|r| r.cached.len())
-                .max()
-                .unwrap_or(0)
-                .max(min_tok_w);
-            let hit_w = rows
-                .iter()
-                .map(|r| UnicodeWidthStr::width(r.hit.as_str()))
-                .max()
-                .unwrap_or(0)
-                .max(min_hit_w);
-            let out_w = rows
-                .iter()
-                .map(|r| r.output.len())
-                .max()
-                .unwrap_or(0)
-                .max(min_tok_w);
-            let tot_w = rows
-                .iter()
-                .map(|r| r.total.len())
-                .max()
-                .unwrap_or(0)
-                .max(min_tok_w);
-
-            let pad_left_w = |s: &str, w: usize| -> String {
-                let sw = UnicodeWidthStr::width(s);
-                if sw >= w {
-                    s.to_string()
-                } else {
-                    format!("{}{s}", " ".repeat(w - sw))
+            let fmt_row = |name: &str, cols_txt: [&str; 6]| {
+                let mut line = format!("  {}", pad_right_display_width(name, model_w));
+                for (i, cell) in cols_txt.into_iter().enumerate() {
+                    let _ = write!(line, "  {}", pad_left_display_width(cell, w[i]));
                 }
+                line
             };
-
-            let header_model_pad = " ".repeat(model_w.saturating_sub("Model".len()));
-            lines.push(format!(
-                "  Model{header_model_pad}  {:>reqs_w$}  {:>in_w$}  {:>cached_w$}  {}  {:>out_w$}  {:>tot_w$}",
-                "Reqs",
-                "Input",
-                "Cached",
-                pad_left_w("Hit%", hit_w),
-                "Output",
-                "Total",
-                reqs_w = reqs_w,
-                in_w = in_w,
-                cached_w = cached_w,
-                out_w = out_w,
-                tot_w = tot_w,
+            lines.push(fmt_row(
+                "Model",
+                ["Reqs", "Input", "Cached", "Hit%", "Output", "Total"],
             ));
-            let rule_len =
-                model_w + 2 + reqs_w + 2 + in_w + 2 + cached_w + 2 + hit_w + 2 + out_w + 2 + tot_w;
-            lines.push(format!("  {}", "─".repeat(rule_len)));
-
-            for r in &rows {
-                let model_pad = " ".repeat(model_w.saturating_sub(r.name_width));
-                lines.push(format!(
-                    "  {}{model_pad}  {:>reqs_w$}  {:>in_w$}  {:>cached_w$}  {}  {:>out_w$}  {:>tot_w$}",
-                    r.name,
-                    r.reqs,
-                    r.input,
-                    r.cached,
-                    pad_left_w(&r.hit, hit_w),
-                    r.output,
-                    r.total,
-                    reqs_w = reqs_w,
-                    in_w = in_w,
-                    cached_w = cached_w,
-                    out_w = out_w,
-                    tot_w = tot_w,
-                ));
+            lines.push(format!(
+                "  {}",
+                "─".repeat(model_w + 12 + w.iter().sum::<usize>())
+            ));
+            for ((name, _), nums) in names.iter().zip(num_rows.iter()) {
+                lines.push(fmt_row(name, std::array::from_fn(|i| nums[i].as_str())));
             }
         }
-
-        if let Some(cols) = max_cols {
-            for line in &mut lines {
-                if UnicodeWidthStr::width(line.as_str()) > cols {
-                    let (clipped, _) = truncate_display_width(line, cols);
-                    *line = clipped;
-                }
-            }
-        }
-
-        lines.join("\n")
+        finish_stats_human_lines(lines, max_cols)
     }
 }
 
 #[derive(Debug)]
-pub(super) enum TrustedDir {
-    Ready(PathBuf),
-    Absent,
-    Unsafe,
-    IoError,
+pub(super) enum Probe<T> {
+    Ready(T),
+    Skip,
+    Unreadable,
 }
 
 fn is_strict_normalized_abs_path(path: &Path) -> bool {
@@ -898,7 +740,6 @@ fn verify_stats_root_dir_no_path_echo(dir: &Path, category: &str) -> CliResult<(
             Ok(meta) if meta.is_dir() => Ok(()),
             Ok(_) => Err(invalid_dir()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) if is_notdir_or_loop(&e) => Err(invalid_dir()),
             Err(e) => Err(inspect_err(e)),
         },
         Err(e) if e.kind() == io::ErrorKind::NotFound => match fs::symlink_metadata(dir) {
@@ -911,33 +752,40 @@ fn verify_stats_root_dir_no_path_echo(dir: &Path, category: &str) -> CliResult<(
     }
 }
 
-pub(super) fn resolve_trusted_stats_gemini_dir(home_dir: &Path) -> TrustedDir {
+pub(super) fn resolve_trusted_stats_gemini_dir(home_dir: &Path) -> Probe<PathBuf> {
     if !is_strict_normalized_abs_path(home_dir) {
-        return TrustedDir::Unsafe;
+        return Probe::Skip;
     }
     let canon = match fs::canonicalize(home_dir.join(GEMINI_DIR)) {
         Ok(p) => p,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return TrustedDir::Absent,
-        Err(e) if is_notdir_or_loop(&e) => return TrustedDir::Unsafe,
-        Err(_) => return TrustedDir::IoError,
+        Err(e) if e.kind() == io::ErrorKind::NotFound || is_notdir_or_loop(&e) => {
+            return Probe::Skip
+        }
+        Err(_) => return Probe::Unreadable,
     };
     match fs::metadata(&canon) {
-        Ok(m) if m.is_dir() => TrustedDir::Ready(canon),
-        Ok(_) => TrustedDir::Unsafe,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => TrustedDir::Absent,
-        Err(e) if is_notdir_or_loop(&e) => TrustedDir::Unsafe,
-        Err(_) => TrustedDir::IoError,
+        Ok(m) if m.is_dir() => Probe::Ready(canon),
+        Ok(_) => Probe::Skip,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Probe::Skip,
+        Err(_) => Probe::Unreadable,
     }
 }
 
-pub(super) fn resolve_child_dir_no_symlink(parent: &Path, child_name: &str) -> TrustedDir {
+pub(super) fn resolve_child_dir_no_symlink(parent: &Path, child_name: &str) -> Probe<PathBuf> {
     let path = parent.join(child_name);
     match fs::symlink_metadata(&path) {
-        Ok(m) if m.file_type().is_dir() => TrustedDir::Ready(path),
-        Ok(_) => TrustedDir::Unsafe,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => TrustedDir::Absent,
-        Err(e) if is_notdir_or_loop(&e) => TrustedDir::Unsafe,
-        Err(_) => TrustedDir::IoError,
+        Ok(m) if m.file_type().is_dir() => Probe::Ready(path),
+        Ok(_) => Probe::Skip,
+        Err(e) if e.kind() == io::ErrorKind::NotFound || is_notdir_or_loop(&e) => Probe::Skip,
+        Err(_) => Probe::Unreadable,
+    }
+}
+
+pub(super) fn source_client_specs(source: StatsSource) -> &'static [(&'static str, bool)] {
+    match source {
+        StatsSource::Cli => &[(CLI_DIR_NAME, false)],
+        StatsSource::App => &[(APP_DIR_NAME, true)],
+        StatsSource::All => &[(CLI_DIR_NAME, false), (APP_DIR_NAME, true)],
     }
 }
 
@@ -1094,267 +942,126 @@ impl StatsListViewDto {
     }
 
     pub fn render_human_for_width(&self, max_cols: Option<usize>) -> String {
-        let latest_str = self
-            .last_activity
-            .and_then(|sec| jiff::Timestamp::from_second(sec).ok())
-            .map(|ts| {
-                ts.to_zoned(self.tz.clone())
-                    .strftime("%Y-%m-%d %H:%M")
-                    .to_string()
-            })
-            .unwrap_or_else(|| "—".to_string());
-
-        let db_count_str = format_u64_commas(self.databases_scanned);
-        let source_line =
-            format_source_header_line(self.source, &db_count_str, &latest_str, max_cols);
-
-        let mut lines = Vec::new();
-        lines.push(source_line);
-        lines.push(format!("Range  : {}", self.range_human));
-        lines.push(String::new());
-        if self.truncated {
-            lines.push(format!(
+        let heading = if self.truncated {
+            format!(
                 "Requests (newest first, showing {} of {} — capped at {}; narrow with --date/--from or --recent)",
                 self.shown_count,
                 format_u64_commas(self.total_matching),
                 MAX_STATS_RECENT_LIMIT
-            ));
+            )
         } else {
-            lines.push(format!(
-                "Requests (newest first, showing {})",
-                self.shown_count
-            ));
-        }
-
+            format!("Requests (newest first, showing {})", self.shown_count)
+        };
+        let mut lines = start_stats_human_lines(
+            self.source,
+            self.databases_scanned,
+            self.last_activity,
+            &self.range_human,
+            &self.tz,
+            max_cols,
+            heading,
+        );
         if self.items.is_empty() {
             lines.push("  (no token usage recorded in selected range)".to_string());
         } else {
-            let now_year = jiff::Timestamp::from_second(self.generated_at)
-                .ok()
-                .map(|ts| ts.to_zoned(self.tz.clone()).year());
-            let cross_year = self.items.iter().any(|it| {
-                jiff::Timestamp::from_second(it.timestamp)
+            let year_of = |sec: i64| {
+                jiff::Timestamp::from_second(sec)
                     .ok()
                     .map(|ts| ts.to_zoned(self.tz.clone()).year())
-                    != now_year
-            });
-            let is_wide = max_cols.is_none_or(|cols| cols >= WIDE_LIST_MIN_COLS);
-            let time_fmt = if is_wide {
-                if cross_year {
-                    "%Y-%m-%d %H:%M:%S"
-                } else {
-                    "%m-%d %H:%M:%S"
-                }
-            } else {
-                "%m-%d %H:%M"
             };
-
-            struct RawCallRow {
-                time_s: String,
-                clean_model: String,
-                in_s: String,
-                cache_s: String,
-                hit_s: String,
-                out_s: String,
-                ttft_s: String,
-                dur_s: String,
-                tps_s: String,
-                st_s: &'static str,
-            }
-
-            let raw_rows: Vec<RawCallRow> = self
+            let now_year = year_of(self.generated_at);
+            let cross_year = self
+                .items
+                .iter()
+                .any(|it| year_of(it.timestamp) != now_year);
+            let is_wide = max_cols.is_none_or(|cols| cols >= WIDE_LIST_MIN_COLS);
+            let time_fmt = match (is_wide, cross_year) {
+                (true, true) => "%Y-%m-%d %H:%M:%S",
+                (true, false) => "%m-%d %H:%M:%S",
+                (false, _) => "%m-%d %H:%M",
+            };
+            // Non-model columns: [Time, In, Cache, Hit%, Out, TTFT, Dur, TPS, St]
+            let rows: Vec<[String; 9]> = self
                 .items
                 .iter()
                 .map(|it| {
-                    let time_s = jiff::Timestamp::from_second(it.timestamp)
-                        .ok()
-                        .map(|ts| ts.to_zoned(self.tz.clone()).strftime(time_fmt).to_string())
-                        .unwrap_or_else(|| "—".to_string());
-                    let hit_s = format_hit_tenths(it.hit_tenths);
-                    let tps_s = match it.output_tps {
-                        Some(tps) => (tps.round() as u64).to_string(),
-                        None => "—".to_string(),
-                    };
-                    RawCallRow {
-                        time_s,
-                        clean_model: terminal_text(&it.model),
-                        in_s: format_short_tokens(it.total_input_tokens),
-                        cache_s: format_short_tokens(it.cached_input_tokens),
-                        hit_s,
-                        out_s: format_short_tokens(it.output_tokens),
-                        ttft_s: format_list_duration_cell(it.ttft_seconds),
-                        dur_s: format_list_duration_cell(it.duration_seconds),
-                        tps_s,
-                        st_s: it.status.short_label(),
-                    }
+                    [
+                        format_local_ts(it.timestamp, &self.tz, time_fmt),
+                        format_short_tokens(it.total_input_tokens),
+                        format_short_tokens(it.cached_input_tokens),
+                        format_hit_tenths(it.hit_tenths),
+                        format_short_tokens(it.output_tokens),
+                        format_list_duration_cell(it.ttft_seconds),
+                        format_list_duration_cell(it.duration_seconds),
+                        it.output_tps
+                            .map_or_else(|| "—".to_string(), |t| (t.round() as u64).to_string()),
+                        it.status.short_label().to_string(),
+                    ]
                 })
                 .collect();
-
-            let time_w = raw_rows
-                .iter()
-                .map(|r| UnicodeWidthStr::width(r.time_s.as_str()))
-                .max()
-                .unwrap_or(0)
-                .max("Time".len());
-            let in_min = if is_wide { 6 } else { "In".len() };
-            let cache_min = if is_wide { 6 } else { "Cache".len() };
-            let hit_min = "Hit%".len();
-            let out_min = if is_wide { 5 } else { "Out".len() };
-            let ttft_min = if is_wide { 5 } else { "TTFT".len() };
-            let dur_min = if is_wide { 5 } else { "Dur".len() };
-            let tps_min = "TPS".len();
-            let st_min = "St".len();
-
-            let in_w = raw_rows
-                .iter()
-                .map(|r| UnicodeWidthStr::width(r.in_s.as_str()))
-                .max()
-                .unwrap_or(0)
-                .max(in_min);
-            let cache_w = raw_rows
-                .iter()
-                .map(|r| UnicodeWidthStr::width(r.cache_s.as_str()))
-                .max()
-                .unwrap_or(0)
-                .max(cache_min);
-            let hit_w = raw_rows
-                .iter()
-                .map(|r| UnicodeWidthStr::width(r.hit_s.as_str()))
-                .max()
-                .unwrap_or(0)
-                .max(hit_min);
-            let out_w = raw_rows
-                .iter()
-                .map(|r| UnicodeWidthStr::width(r.out_s.as_str()))
-                .max()
-                .unwrap_or(0)
-                .max(out_min);
-            let ttft_w = raw_rows
-                .iter()
-                .map(|r| UnicodeWidthStr::width(r.ttft_s.as_str()))
-                .max()
-                .unwrap_or(0)
-                .max(ttft_min);
-            let dur_w = raw_rows
-                .iter()
-                .map(|r| UnicodeWidthStr::width(r.dur_s.as_str()))
-                .max()
-                .unwrap_or(0)
-                .max(dur_min);
-            let tps_w = raw_rows
-                .iter()
-                .map(|r| UnicodeWidthStr::width(r.tps_s.as_str()))
-                .max()
-                .unwrap_or(0)
-                .max(tps_min);
-            let st_w = raw_rows
-                .iter()
-                .map(|r| r.st_s.len())
-                .max()
-                .unwrap_or(0)
-                .max(st_min);
-
-            let non_model_cells =
-                time_w + in_w + cache_w + hit_w + out_w + ttft_w + dur_w + tps_w + st_w;
+            let mins = if is_wide {
+                [4, 6, 6, 4, 5, 5, 5, 3, 2]
+            } else {
+                [4, 2, 5, 4, 3, 4, 3, 3, 2]
+            };
+            let w: [usize; 9] = std::array::from_fn(|i| max_col_width(&rows, mins[i], |r| &r[i]));
+            let non_model: usize = w.iter().sum();
             let (gap, max_model_cap, min_model_floor) = match max_cols {
                 None => ("  ", 40usize, 25usize),
-                Some(cols) if is_wide => {
-                    let fixed = 2 + 18 + non_model_cells;
-                    if cols >= fixed + "Model".len() {
-                        let cap = (cols - fixed).clamp(5, 44);
-                        ("  ", cap, 25usize.min(cap))
-                    } else {
-                        let fixed_1sp = 2 + 9 + non_model_cells;
-                        let cap = cols.saturating_sub(fixed_1sp).clamp(5, 44);
-                        (" ", cap, "Model".len().min(cap))
-                    }
-                }
                 Some(cols) => {
-                    let fixed_2sp = 2 + 18 + non_model_cells;
-                    if cols >= fixed_2sp + 10 {
-                        let cap = (cols - fixed_2sp).min(36);
-                        ("  ", cap, "Model".len().min(cap))
+                    let (max_cap, min_2sp, wide_floor) =
+                        if is_wide { (44, 5, 25) } else { (36, 10, 5) };
+                    let fixed_2sp = 20 + non_model;
+                    if cols >= fixed_2sp + min_2sp {
+                        let cap = (cols - fixed_2sp).clamp(5, max_cap);
+                        ("  ", cap, wide_floor.min(cap))
                     } else {
-                        let fixed_1sp = 2 + 9 + non_model_cells;
-                        let cap = cols.saturating_sub(fixed_1sp).clamp(5, 36);
-                        (" ", cap, "Model".len().min(cap))
+                        let cap = cols.saturating_sub(11 + non_model).clamp(5, max_cap);
+                        (" ", cap, 5usize.min(cap))
                     }
                 }
             };
-
-            let truncated_models: Vec<(String, usize)> = raw_rows
+            let models: Vec<(String, usize)> = self
+                .items
                 .iter()
-                .map(|r| truncate_display_width(&r.clean_model, max_model_cap))
+                .map(|it| truncate_display_width(&terminal_text(&it.model), max_model_cap))
                 .collect();
-            let model_w = truncated_models
+            let model_w = models
                 .iter()
-                .map(|(_, w)| *w)
+                .map(|(_, mw)| *mw)
                 .max()
                 .unwrap_or(0)
                 .max(min_model_floor);
-
-            let pad_left_w = |s: &str, w: usize| -> String {
-                let sw = UnicodeWidthStr::width(s);
-                if sw >= w {
-                    s.to_string()
-                } else {
-                    format!("{}{s}", " ".repeat(w - sw))
-                }
+            let fmt_row = |model: &str, c: [&str; 9]| {
+                format!(
+                    "  {}{gap}{}{gap}{}{gap}{}{gap}{}{gap}{}{gap}{}{gap}{}{gap}{}{gap}{}",
+                    pad_right_display_width(c[0], w[0]),
+                    pad_right_display_width(model, model_w),
+                    pad_left_display_width(c[1], w[1]),
+                    pad_left_display_width(c[2], w[2]),
+                    pad_left_display_width(c[3], w[3]),
+                    pad_left_display_width(c[4], w[4]),
+                    pad_left_display_width(c[5], w[5]),
+                    pad_left_display_width(c[6], w[6]),
+                    pad_left_display_width(c[7], w[7]),
+                    c[8],
+                )
             };
-            let pad_right_w = |s: &str, w: usize| -> String {
-                let sw = UnicodeWidthStr::width(s);
-                if sw >= w {
-                    s.to_string()
-                } else {
-                    format!("{s}{}", " ".repeat(w - sw))
-                }
-            };
-
-            let header_line = format!(
-                "  {}{gap}{}{gap}{}{gap}{}{gap}{}{gap}{}{gap}{}{gap}{}{gap}{}{gap}{}",
-                pad_right_w("Time", time_w),
-                pad_right_w("Model", model_w),
-                pad_left_w("In", in_w),
-                pad_left_w("Cache", cache_w),
-                pad_left_w("Hit%", hit_w),
-                pad_left_w("Out", out_w),
-                pad_left_w("TTFT", ttft_w),
-                pad_left_w("Dur", dur_w),
-                pad_left_w("TPS", tps_w),
-                "St",
-            );
-            let rule_len = non_model_cells + model_w + 9 * gap.len();
-            lines.push(header_line);
-            lines.push(format!("  {}", "─".repeat(rule_len)));
-
-            for (r, (m_name, m_w)) in raw_rows.iter().zip(truncated_models.iter()) {
-                let m_pad = " ".repeat(model_w.saturating_sub(*m_w));
-                lines.push(format!(
-                    "  {}{gap}{}{m_pad}{gap}{}{gap}{}{gap}{}{gap}{}{gap}{}{gap}{}{gap}{}{gap}{}",
-                    pad_right_w(&r.time_s, time_w),
-                    m_name,
-                    pad_left_w(&r.in_s, in_w),
-                    pad_left_w(&r.cache_s, cache_w),
-                    pad_left_w(&r.hit_s, hit_w),
-                    pad_left_w(&r.out_s, out_w),
-                    pad_left_w(&r.ttft_s, ttft_w),
-                    pad_left_w(&r.dur_s, dur_w),
-                    pad_left_w(&r.tps_s, tps_w),
-                    r.st_s,
-                ));
+            lines.push(fmt_row(
+                "Model",
+                [
+                    "Time", "In", "Cache", "Hit%", "Out", "TTFT", "Dur", "TPS", "St",
+                ],
+            ));
+            lines.push(format!(
+                "  {}",
+                "─".repeat(non_model + model_w + 9 * gap.len())
+            ));
+            for ((m_name, _), r) in models.iter().zip(rows.iter()) {
+                lines.push(fmt_row(m_name, std::array::from_fn(|i| r[i].as_str())));
             }
         }
-
-        if let Some(cols) = max_cols {
-            for line in &mut lines {
-                if UnicodeWidthStr::width(line.as_str()) > cols {
-                    let (clipped, _) = truncate_display_width(line, cols);
-                    *line = clipped;
-                }
-            }
-        }
-
-        lines.join("\n")
+        finish_stats_human_lines(lines, max_cols)
     }
 }
 
@@ -1639,11 +1346,6 @@ struct RawScanResult {
     agg: StatsAggregator,
 }
 
-enum RawScanEarly {
-    Empty { unreadable_databases: u64 },
-    Scanned(Box<RawScanResult>),
-}
-
 fn flush_unmatched_archive_entries(
     source_key: &str,
     entries: HashMap<i64, ArchiveEntry>,
@@ -1677,48 +1379,35 @@ fn execute_stats_scan_core(
     tz: &jiff::tz::TimeZone,
     sink_cap: Option<usize>,
     archive_row_budget: usize,
-) -> RawScanEarly {
+) -> RawScanResult {
     let mut candidate_dbs = Vec::new();
     let mut unreadable_databases = 0_u64;
     let mut app_dir_opt = None;
-
-    let gemini_dir = match resolve_trusted_stats_gemini_dir(home_dir) {
-        TrustedDir::Ready(p) => p,
-        TrustedDir::Absent | TrustedDir::Unsafe => {
-            return RawScanEarly::Empty {
-                unreadable_databases: 0,
-            };
-        }
-        TrustedDir::IoError => {
-            return RawScanEarly::Empty {
-                unreadable_databases: 1,
-            };
-        }
+    let empty = |unreadable: u64| RawScanResult {
+        scanned_sources: HashSet::new(),
+        generations_scanned: 0,
+        skipped_large_records: 0,
+        unreadable_databases: unreadable,
+        agg: StatsAggregator::with_sink_cap(sink_cap),
     };
 
-    if matches!(source, StatsSource::Cli | StatsSource::All) {
-        if let Some(cli_dir) =
-            resolve_client_dir(&gemini_dir, CLI_DIR_NAME, &mut unreadable_databases)
-        {
+    let gemini_dir = match resolve_trusted_stats_gemini_dir(home_dir) {
+        Probe::Ready(p) => p,
+        Probe::Skip => return empty(0),
+        Probe::Unreadable => return empty(1),
+    };
+
+    for &(dir_name, is_app) in source_client_specs(source) {
+        if let Some(dir) = resolve_client_dir(&gemini_dir, dir_name, &mut unreadable_databases) {
             discover_client_db_candidates(
-                &cli_dir,
-                CLI_DIR_NAME,
+                &dir,
+                dir_name,
                 &mut candidate_dbs,
                 &mut unreadable_databases,
             );
-        }
-    }
-    if matches!(source, StatsSource::App | StatsSource::All) {
-        if let Some(app_dir) =
-            resolve_client_dir(&gemini_dir, APP_DIR_NAME, &mut unreadable_databases)
-        {
-            discover_client_db_candidates(
-                &app_dir,
-                APP_DIR_NAME,
-                &mut candidate_dbs,
-                &mut unreadable_databases,
-            );
-            app_dir_opt = Some(app_dir);
+            if is_app {
+                app_dir_opt = Some(dir);
+            }
         }
     }
 
@@ -1728,11 +1417,11 @@ fn execute_stats_scan_core(
         match scan_sqlite_with_retry(&archive_path, |conn| {
             load_archive_db(conn, source, archive_row_budget)
         }) {
-            RetryScanOutcome::Absent | RetryScanOutcome::SkippedUnsafe => {}
-            RetryScanOutcome::Unreadable => {
+            Probe::Skip => {}
+            Probe::Unreadable => {
                 unreadable_databases = unreadable_databases.saturating_add(1);
             }
-            RetryScanOutcome::Scanned(data) => archived = data,
+            Probe::Ready(data) => archived = data,
         }
     }
 
@@ -1756,11 +1445,11 @@ fn execute_stats_scan_core(
                 agg.spawn_local(),
             )
         }) {
-            RetryScanOutcome::Absent | RetryScanOutcome::SkippedUnsafe => {}
-            RetryScanOutcome::Unreadable => {
+            Probe::Skip => {}
+            Probe::Unreadable => {
                 unreadable_databases = unreadable_databases.saturating_add(1);
             }
-            RetryScanOutcome::Scanned(res) => {
+            Probe::Ready(res) => {
                 scanned_sources.insert(candidate.source_key.clone());
                 generations_scanned = generations_scanned.saturating_add(res.generations_scanned);
                 skipped_large_records =
@@ -1794,13 +1483,13 @@ fn execute_stats_scan_core(
         );
     }
 
-    RawScanEarly::Scanned(Box::new(RawScanResult {
+    RawScanResult {
         scanned_sources,
         generations_scanned,
         skipped_large_records,
         unreadable_databases,
         agg,
-    }))
+    }
 }
 
 pub fn collect_token_stats_at(
@@ -1832,21 +1521,14 @@ fn collect_token_stats_at_with_budget(
         skipped_large_records,
         unreadable_databases,
         mut agg,
-    } = match execute_stats_scan_core(
+    } = execute_stats_scan_core(
         home_dir,
         source,
         range_spec,
         &tz,
         sink_cap,
         archive_row_budget,
-    ) {
-        RawScanEarly::Empty {
-            unreadable_databases,
-        } => {
-            return empty_stats_view(source, range_spec, generated_at, unreadable_databases, tz);
-        }
-        RawScanEarly::Scanned(res) => *res,
-    };
+    );
 
     if let Some(sink) = agg.record_sink.take() {
         for rec in sink.into_newest_first_vec() {
@@ -1949,37 +1631,14 @@ pub fn collect_token_stats_list_at(
         skipped_large_records,
         unreadable_databases,
         mut agg,
-    } = match execute_stats_scan_core(
+    } = execute_stats_scan_core(
         home_dir,
         source,
         range_spec,
         &tz,
         Some(cap),
         MAX_ARCHIVE_ROWS,
-    ) {
-        RawScanEarly::Empty {
-            unreadable_databases,
-        } => {
-            return StatsListViewDto {
-                source,
-                range: range_spec.to_dto(),
-                databases_scanned: 0,
-                generations_scanned: 0,
-                skipped_large_records: 0,
-                unreadable_databases,
-                last_activity: None,
-                range_last_activity: None,
-                generated_at,
-                total_matching: 0,
-                shown_count: 0,
-                truncated: false,
-                items: Vec::new(),
-                range_human: range_spec.human_label(),
-                tz,
-            };
-        }
-        RawScanEarly::Scanned(res) => *res,
-    };
+    );
 
     let sink = agg
         .record_sink
@@ -2062,38 +1721,6 @@ pub fn collect_token_stats_list_at(
     }
 }
 
-fn empty_stats_view(
-    source: StatsSource,
-    range_spec: &StatsRangeSpec,
-    generated_at: i64,
-    unreadable_databases: u64,
-    tz: jiff::tz::TimeZone,
-) -> StatsViewDto {
-    StatsViewDto {
-        source,
-        range: range_spec.to_dto(),
-        databases_scanned: 0,
-        generations_scanned: 0,
-        skipped_large_records: 0,
-        unreadable_databases,
-        last_activity: None,
-        range_last_activity: None,
-        generated_at,
-        summary: StatsSummaryDto::default(),
-        performance: None,
-        models: Vec::new(),
-        range_human: range_spec.human_label(),
-        tz,
-    }
-}
-
-enum RetryScanOutcome<T> {
-    Absent,
-    SkippedUnsafe,
-    Unreadable,
-    Scanned(T),
-}
-
 struct PrivateTempDir {
     path: PathBuf,
 }
@@ -2116,21 +1743,25 @@ impl Drop for PrivateTempDir {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileFingerprint {
-    dev: u64,
-    ino: u64,
-    size: u64,
-    mtime_sec: i64,
-    mtime_nsec: i64,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct FileFingerprint {
+    pub(super) dev: u64,
+    pub(super) ino: u64,
+    pub(super) size: u64,
+    pub(super) mtime_sec: i64,
+    pub(super) mtime_nsec: i64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CohortFileState {
-    Absent,
-    Regular(FileFingerprint),
-    Unsafe,
-    IoError,
+impl FileFingerprint {
+    pub(super) fn from_metadata(m: &fs::Metadata) -> Self {
+        Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            size: m.len(),
+            mtime_sec: m.mtime(),
+            mtime_nsec: m.mtime_nsec(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2141,51 +1772,36 @@ struct CohortFingerprint {
     journal: Option<FileFingerprint>,
 }
 
-enum CohortProbe {
-    Absent,
-    SkippedUnsafe,
-    Unreadable,
-    Ready(CohortFingerprint),
-}
-
 fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut os = OsString::from(path.as_os_str());
     os.push(suffix);
     PathBuf::from(os)
 }
 
-fn stat_cohort_file(path: &Path) -> CohortFileState {
+fn stat_cohort_file(path: &Path) -> Probe<Option<FileFingerprint>> {
     match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_file() => CohortFileState::Regular(FileFingerprint {
-            dev: m.dev(),
-            ino: m.ino(),
-            size: m.len(),
-            mtime_sec: m.mtime(),
-            mtime_nsec: m.mtime_nsec(),
-        }),
-        Ok(_) => CohortFileState::Unsafe,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => CohortFileState::Absent,
-        Err(_) => CohortFileState::IoError,
+        Ok(m) if m.file_type().is_file() => Probe::Ready(Some(FileFingerprint::from_metadata(&m))),
+        Ok(_) => Probe::Skip,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Probe::Ready(None),
+        Err(_) => Probe::Unreadable,
     }
 }
 
-fn capture_cohort_fingerprint(db_path: &Path) -> CohortProbe {
+fn capture_cohort_fingerprint(db_path: &Path) -> Probe<CohortFingerprint> {
     let main = match stat_cohort_file(db_path) {
-        CohortFileState::Regular(fp) => fp,
-        CohortFileState::Absent => return CohortProbe::Absent,
-        CohortFileState::Unsafe => return CohortProbe::SkippedUnsafe,
-        CohortFileState::IoError => return CohortProbe::Unreadable,
+        Probe::Ready(Some(fp)) => fp,
+        Probe::Ready(None) | Probe::Skip => return Probe::Skip,
+        Probe::Unreadable => return Probe::Unreadable,
     };
     let mut sidecars = [None; 3];
     for (slot, suffix) in sidecars.iter_mut().zip(["-wal", "-shm", "-journal"]) {
         match stat_cohort_file(&append_suffix(db_path, suffix)) {
-            CohortFileState::Absent => {}
-            CohortFileState::Regular(fp) => *slot = Some(fp),
-            CohortFileState::Unsafe => return CohortProbe::SkippedUnsafe,
-            CohortFileState::IoError => return CohortProbe::Unreadable,
+            Probe::Ready(fp) => *slot = fp,
+            Probe::Skip => return Probe::Skip,
+            Probe::Unreadable => return Probe::Unreadable,
         }
     }
-    CohortProbe::Ready(CohortFingerprint {
+    Probe::Ready(CohortFingerprint {
         main,
         wal: sidecars[0],
         shm: sidecars[1],
@@ -2194,7 +1810,7 @@ fn capture_cohort_fingerprint(db_path: &Path) -> CohortProbe {
 }
 
 fn cohort_matches(db_path: &Path, expected: &CohortFingerprint) -> bool {
-    matches!(capture_cohort_fingerprint(db_path), CohortProbe::Ready(curr) if curr == *expected)
+    matches!(capture_cohort_fingerprint(db_path), Probe::Ready(curr) if curr == *expected)
 }
 
 fn encode_sqlite_immutable_uri(path: &Path) -> String {
@@ -2231,17 +1847,6 @@ fn configure_readonly_conn(conn: &Connection) -> Result<(), rusqlite::Error> {
     Ok(())
 }
 
-fn is_transient_sqlite_err(err: &rusqlite::Error) -> bool {
-    matches!(
-        err,
-        rusqlite::Error::SqliteFailure(f, _)
-            if matches!(
-                f.code,
-                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-            )
-    )
-}
-
 fn snapshot_retry_sleep(attempt: usize) {
     let idx = attempt.min(SNAPSHOT_RETRY_BACKOFF_MS.len() - 1);
     std::thread::sleep(Duration::from_millis(SNAPSHOT_RETRY_BACKOFF_MS[idx]));
@@ -2252,17 +1857,16 @@ fn snapshot_retry_sleep(attempt: usize) {
 /// - Live databases with any sidecar copy the main DB plus `-wal`/`-journal` (never source `-shm`)
 ///   into a private `0700` temp dir (`Drop`-cleaned) so SQLite WAL/journal recovery never touches the source dir.
 /// - Source cohort fingerprints are compared before and after with short bounded backoff retries.
-fn scan_sqlite_with_retry<T, F>(db_path: &Path, mut scan_fn: F) -> RetryScanOutcome<T>
+fn scan_sqlite_with_retry<T, F>(db_path: &Path, mut scan_fn: F) -> Probe<T>
 where
     F: FnMut(&Connection) -> Result<T, rusqlite::Error>,
 {
     for attempt in 0..SNAPSHOT_RETRY_LIMIT {
         let can_retry = attempt + 1 < SNAPSHOT_RETRY_LIMIT;
         let before_fp = match capture_cohort_fingerprint(db_path) {
-            CohortProbe::Absent => return RetryScanOutcome::Absent,
-            CohortProbe::SkippedUnsafe => return RetryScanOutcome::SkippedUnsafe,
-            CohortProbe::Unreadable => return RetryScanOutcome::Unreadable,
-            CohortProbe::Ready(fp) => fp,
+            Probe::Skip => return Probe::Skip,
+            Probe::Unreadable => return Probe::Unreadable,
+            Probe::Ready(fp) => fp,
         };
         let has_sidecars =
             before_fp.wal.is_some() || before_fp.shm.is_some() || before_fp.journal.is_some();
@@ -2275,22 +1879,21 @@ where
             (None, Connection::open_with_flags(&uri, flags))
         } else {
             let Ok(temp_dir) = PrivateTempDir::create() else {
-                return RetryScanOutcome::Unreadable;
+                return Probe::Unreadable;
             };
             let dst_main = temp_dir.path().join("db.sqlite");
             let copy_res = (|| -> io::Result<()> {
                 copy_regular_file_0600(db_path, &dst_main)?;
-                if before_fp.wal.is_some() {
-                    copy_regular_file_0600(
-                        &append_suffix(db_path, "-wal"),
-                        &temp_dir.path().join("db.sqlite-wal"),
-                    )?;
-                }
-                if before_fp.journal.is_some() {
-                    copy_regular_file_0600(
-                        &append_suffix(db_path, "-journal"),
-                        &temp_dir.path().join("db.sqlite-journal"),
-                    )?;
+                for (present, suffix) in [
+                    (before_fp.wal.is_some(), "-wal"),
+                    (before_fp.journal.is_some(), "-journal"),
+                ] {
+                    if present {
+                        copy_regular_file_0600(
+                            &append_suffix(db_path, suffix),
+                            &temp_dir.path().join(format!("db.sqlite{suffix}")),
+                        )?;
+                    }
                 }
                 Ok(())
             })();
@@ -2303,15 +1906,7 @@ where
                     snapshot_retry_sleep(attempt);
                     continue;
                 }
-                return RetryScanOutcome::Unreadable;
-            }
-            if !cohort_matches(db_path, &before_fp) {
-                drop(temp_dir);
-                if can_retry {
-                    snapshot_retry_sleep(attempt);
-                    continue;
-                }
-                return RetryScanOutcome::Unreadable;
+                return Probe::Unreadable;
             }
             let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
             let opened = Connection::open_with_flags(&dst_main, flags);
@@ -2326,15 +1921,12 @@ where
 
         let unchanged = cohort_matches(db_path, &before_fp);
         match scan_res {
-            Ok(val) if unchanged => return RetryScanOutcome::Scanned(val),
-            Ok(_) if can_retry => snapshot_retry_sleep(attempt),
-            Err(err) if can_retry && (!unchanged || is_transient_sqlite_err(&err)) => {
-                snapshot_retry_sleep(attempt);
-            }
-            _ => return RetryScanOutcome::Unreadable,
+            Ok(val) if unchanged => return Probe::Ready(val),
+            _ if can_retry && !unchanged => snapshot_retry_sleep(attempt),
+            _ => return Probe::Unreadable,
         }
     }
-    RetryScanOutcome::Unreadable
+    Probe::Unreadable
 }
 
 fn resolve_client_dir(
@@ -2343,9 +1935,9 @@ fn resolve_client_dir(
     unreadable_databases: &mut u64,
 ) -> Option<PathBuf> {
     match resolve_child_dir_no_symlink(gemini_dir, client_dir_name) {
-        TrustedDir::Ready(p) => Some(p),
-        TrustedDir::Absent | TrustedDir::Unsafe => None,
-        TrustedDir::IoError => {
+        Probe::Ready(p) => Some(p),
+        Probe::Skip => None,
+        Probe::Unreadable => {
             *unreadable_databases = unreadable_databases.saturating_add(1);
             None
         }
@@ -2358,13 +1950,9 @@ fn discover_client_db_candidates(
     out: &mut Vec<CandidateDb>,
     unreadable_databases: &mut u64,
 ) {
-    let conv_dir = match resolve_child_dir_no_symlink(client_dir, CONVERSATIONS_DIR) {
-        TrustedDir::Ready(p) => p,
-        TrustedDir::Absent | TrustedDir::Unsafe => return,
-        TrustedDir::IoError => {
-            *unreadable_databases = unreadable_databases.saturating_add(1);
-            return;
-        }
+    let Some(conv_dir) = resolve_client_dir(client_dir, CONVERSATIONS_DIR, unreadable_databases)
+    else {
+        return;
     };
 
     let rd = match fs::read_dir(&conv_dir) {
@@ -2584,9 +2172,7 @@ fn load_archive_db(
         if !archive_key_matches_source(&source_key, source_filter) {
             continue;
         }
-        let ValueRef::Integer(gen_idx) = row.get_ref(1)? else {
-            continue;
-        };
+        let gen_idx: i64 = row.get(1)?;
         data.source_keys.insert(source_key.clone());
 
         let (decoded, was_oversized) = decode_archive_row_fields(row)?;
@@ -2685,11 +2271,7 @@ fn decode_step_row(row: &rusqlite::Row<'_>) -> Result<StepGenInfo, rusqlite::Err
         ValueRef::Blob(bytes) => step_timestamp(bytes),
         _ => None,
     };
-    let status = match row.get_ref(1)? {
-        ValueRef::Null => StepStatusValue::Absent,
-        ValueRef::Integer(v) => StepStatusValue::Known(v),
-        _ => StepStatusValue::InvalidType,
-    };
+    let status = row.get_ref(1)?.as_i64().ok();
     Ok(StepGenInfo { timestamp, status })
 }
 
@@ -2764,20 +2346,14 @@ fn scan_live_database(
             },
             None => StepGenInfo::default(),
         };
-        let ValueRef::Integer(generation_idx) = row.get_ref(0)? else {
-            continue;
-        };
+        let generation_idx: i64 = row.get(0)?;
         let Some(blob_size): Option<i64> = row.get(2)? else {
             // Preserve ordinal alignment with `steps`, skip NULL payload.
             continue;
         };
-        let blob_ref = if blob_size <= MAX_GENERATION_BLOB_BYTES {
-            match row.get_ref(1)? {
-                ValueRef::Blob(b) => Some(b),
-                _ => None,
-            }
-        } else {
-            None
+        let blob_ref = match row.get_ref(1)? {
+            ValueRef::Blob(b) => Some(b),
+            _ => None,
         };
 
         let rec_opt = match src_archive.get(&generation_idx) {
@@ -3070,8 +2646,6 @@ fn is_safe_model_name(cleaned: &str) -> bool {
     }
     let lower = cleaned.to_ascii_lowercase();
     !cleaned.contains(['/', '\\', '@'])
-        && !lower.contains("://")
-        && !cleaned.contains("1//")
         && !cleaned.contains("ya29.")
         && !cleaned.contains("GOCSPX-")
         && !lower.contains("go-keyring-base64:")
@@ -3097,29 +2671,6 @@ fn classify_model_name(raw: &str) -> ModelNameClass {
     ModelNameClass::Valid(collapsed)
 }
 
-fn truncate_display_width(value: &str, max_cols: usize) -> (String, usize) {
-    let full_w = UnicodeWidthStr::width(value);
-    if full_w <= max_cols {
-        return (value.to_string(), full_w);
-    }
-    if max_cols == 0 {
-        return (String::new(), 0);
-    }
-    let budget = max_cols.saturating_sub(1);
-    let mut out = String::new();
-    let mut used = 0usize;
-    for g in UnicodeSegmentation::graphemes(value, true) {
-        let gw = UnicodeWidthStr::width(g);
-        if used.saturating_add(gw) > budget {
-            break;
-        }
-        out.push_str(g);
-        used += gw;
-    }
-    out.push('…');
-    (out, used + 1)
-}
-
 fn step_timestamp(step_metadata: &[u8]) -> Option<i64> {
     let mut secs = None;
     visit_wire_fields(step_metadata, |num, val| match (num, val) {
@@ -3132,41 +2683,28 @@ fn step_timestamp(step_metadata: &[u8]) -> Option<i64> {
     (secs > 0).then_some(secs)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-enum StepStatusValue {
-    #[default]
-    Absent,
-    Known(i64),
-    InvalidType,
-}
-
 #[derive(Clone, Copy, Default)]
 struct StepGenInfo {
     timestamp: Option<i64>,
-    status: StepStatusValue,
+    status: Option<i64>,
 }
 
 fn is_tps_eligible_status(status: StatsCallStatus) -> bool {
     matches!(status, StatsCallStatus::Ok | StatsCallStatus::Cleared)
 }
 
-fn classify_step_status_from_flag(
-    step_status: StepStatusValue,
-    has_error: bool,
-) -> StatsCallStatus {
+fn classify_step_status_from_flag(step_status: Option<i64>, has_error: bool) -> StatsCallStatus {
     if has_error {
         return StatsCallStatus::Error;
     }
     match step_status {
-        StepStatusValue::Known(3) => StatsCallStatus::Ok,
-        StepStatusValue::Known(5) => StatsCallStatus::Cleared,
-        StepStatusValue::Known(4 | 7) => StatsCallStatus::Error,
-        StepStatusValue::Known(6) => StatsCallStatus::Canceled,
-        StepStatusValue::Known(12) => StatsCallStatus::Interrupted,
-        StepStatusValue::Known(1 | 2 | 8 | 9 | 11) => StatsCallStatus::Running,
-        StepStatusValue::Absent | StepStatusValue::InvalidType | StepStatusValue::Known(_) => {
-            StatsCallStatus::Unknown
-        }
+        Some(3) => StatsCallStatus::Ok,
+        Some(5) => StatsCallStatus::Cleared,
+        Some(4 | 7) => StatsCallStatus::Error,
+        Some(6) => StatsCallStatus::Canceled,
+        Some(12) => StatsCallStatus::Interrupted,
+        Some(1 | 2 | 8 | 9 | 11) => StatsCallStatus::Running,
+        _ => StatsCallStatus::Unknown,
     }
 }
 
@@ -3331,7 +2869,7 @@ fn build_performance_dto(
     model_count: usize,
     source_count: usize,
 ) -> Option<StatsPerformanceDto> {
-    if ttft_samples.is_empty() || ttft_samples.len() != tps_samples.len() {
+    if ttft_samples.is_empty() {
         return None;
     }
     ttft_samples.sort_by(f64::total_cmp);
@@ -3359,12 +2897,8 @@ pub fn format_u64_commas(value: u64) -> String {
 
 pub fn format_compact_tokens(value: u64) -> String {
     let exact = format_u64_commas(value);
-    if value >= 999_950_000 {
-        format!("{:.1}B ({exact})", value as f64 / 1_000_000_000.0)
-    } else if value >= 999_950 {
-        format!("{:.1}M ({exact})", value as f64 / 1_000_000.0)
-    } else if value >= 1_000 {
-        format!("{:.1}K ({exact})", value as f64 / 1_000.0)
+    if value >= 1_000 {
+        format!("{} ({exact})", format_short_tokens(value))
     } else {
         exact
     }
@@ -3387,7 +2921,7 @@ mod tests {
     use super::*;
     use std::fs;
 
-    fn classify_live_step_status(step_status: StepStatusValue, blob: &[u8]) -> StatsCallStatus {
+    fn classify_live_step_status(step_status: Option<i64>, blob: &[u8]) -> StatsCallStatus {
         let has_error = !matches!(parse_outer_blob(blob), Ok(ref p) if !p.has_error);
         classify_step_status_from_flag(step_status, has_error)
     }
@@ -4412,12 +3946,12 @@ mod tests {
             }
             Ok(sum)
         });
-        assert!(matches!(outcome, RetryScanOutcome::Scanned(100)));
+        assert!(matches!(outcome, Probe::Ready(100)));
         assert_eq!(calls, 2);
 
         // Static unchanged DB returning `SQLITE_CORRUPT` fails on attempt 0 without retry spin.
         let mut static_calls = 0usize;
-        let static_res: RetryScanOutcome<()> = scan_sqlite_with_retry(&db_path, |_| {
+        let static_res: Probe<()> = scan_sqlite_with_retry(&db_path, |_| {
             static_calls += 1;
             Err(rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error {
@@ -4427,7 +3961,7 @@ mod tests {
                 None,
             ))
         });
-        assert!(matches!(static_res, RetryScanOutcome::Unreadable));
+        assert!(matches!(static_res, Probe::Unreadable));
         assert_eq!(static_calls, 1);
 
         // Percent-encoding handles spaces, `#`, `?`, and `%` in closed DB paths.
@@ -4440,7 +3974,7 @@ mod tests {
         let sp = scan_sqlite_with_retry(&special_db, |c| {
             c.query_row("SELECT v FROM t", [], |r| r.get::<_, i64>(0))
         });
-        assert!(matches!(sp, RetryScanOutcome::Scanned(7)));
+        assert!(matches!(sp, Probe::Ready(7)));
     }
 
     #[test]
@@ -4510,11 +4044,11 @@ mod tests {
         let mut sample_err = sample_ok.clone();
         sample_err.extend(pb_bytes(5, b"synthetic upstream error"));
         assert_eq!(
-            classify_live_step_status(StepStatusValue::Known(5), &sample_ok),
+            classify_live_step_status(Some(5), &sample_ok),
             StatsCallStatus::Cleared
         );
         assert_eq!(
-            classify_live_step_status(StepStatusValue::Known(5), &sample_err),
+            classify_live_step_status(Some(5), &sample_err),
             StatsCallStatus::Error
         );
         assert!(is_tps_eligible_status(StatsCallStatus::Ok));

@@ -1,6 +1,6 @@
 [package]
 name = "agy-switch-cli"
-version = "1.4.0"
+version = "1.4.1"
 edition = "2021"
 rust-version = "1.89"
 license = "CC-BY-NC-SA-4.0"
@@ -8,7 +8,7 @@ description = "Headless multi-account manager and credential switcher for Antigr
 
 [features]
 default = ["tui", "stats", "secret-service-backend"]
-tui = ["dep:crossterm", "dep:comfy-table", "dep:unicode-width", "dep:unicode-segmentation"]
+tui = ["dep:crossterm", "dep:unicode-width", "dep:unicode-segmentation"]
 stats = ["dep:rusqlite", "dep:crossterm", "dep:unicode-width", "dep:unicode-segmentation"]
 # Pure-Rust D-Bus Secret Service stack (enabled by default in the unified edition; removable via `--no-default-features`)
 # Note: rquest 5.1.0 / 5.2.0 are yanked on crates.io as verified in Phase 0;
@@ -19,8 +19,8 @@ secret-service-backend = ["dep:secret-service", "dep:zbus"]
 clap = { version = "4.5", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "signal", "net", "io-util", "process"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "socks"] }
-secret-service = { version = "5.2", optional = true, features = ["rt-tokio-crypto-rust"] }
-zbus = { version = "5", optional = true, default-features = false, features = ["tokio"] }
+secret-service = { version = "6.0", optional = true, default-features = false, features = ["rt-tokio", "crypto-rust"] }
+zbus = { version = "6", optional = true, default-features = false, features = ["tokio"] }
 
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
@@ -38,7 +38,6 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 
 rusqlite = { version = "0.43", optional = true, features = ["bundled"] }
 crossterm = { version = "0.29", optional = true }
-comfy-table = { version = "7.1", optional = true }
 unicode-width = { version = "0.2", optional = true }
 unicode-segmentation = { version = "1.12", optional = true }
 

@@ -275,7 +275,7 @@ pub fn write_journal(paths: &HeadlessPaths, journal: &SwitchJournal) -> CliResul
 pub fn write_journal_create_new(paths: &HeadlessPaths, journal: &SwitchJournal) -> CliResult<()> {
     let (path, bytes) = encode_journal(paths, journal)?;
     write_atomic_durable_create_new(&path, &bytes).map_err(|err| {
-        if err.error_code == "already_exists" {
+        if err.error_code == "target_already_exists" {
             CliError::partial_commit(
                 "recovery_incomplete",
                 format!(
@@ -557,7 +557,12 @@ mod tests {
         );
         j.outgoing_owner = Some("acc-a".into());
         write_journal_create_new(&cli_paths, &j).unwrap();
-        assert!(write_journal_create_new(&cli_paths, &j).is_err());
+        let dup_err = write_journal_create_new(&cli_paths, &j).unwrap_err();
+        assert_eq!(
+            dup_err.exit_code,
+            crate::error::ExitCode::PartialCommitOrRecovery
+        );
+        assert_eq!(dup_err.error_code, "recovery_incomplete");
 
         // Independent app journal does not collide with cli journal.
         std::fs::write(app_paths.switch_journal_file(), b"{corrupt-app").unwrap();

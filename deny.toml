@@ -17,15 +17,7 @@ targets = [
 [advisories]
 version = 2
 yanked = "deny"
-ignore = [
-    # 以下 3 条均为架构合并维护性通告（zbus 6.0 已将独立子包收归主包），并非安全漏洞（CVE / unsound）：
-    # 默认全特性构建启用 `secret-service-backend`，其所用 `secret-service 5.2.0` 为 crates.io 最新稳定版（6.0 仍处 rc 阶段），
-    # 内部锁定 `zbus 5.19.0` 暂无可用升级路径（`--no-default-features` 与 `--no-default-features --features tui,stats` 裁剪构建不引入该依赖链）。
-    # 待上游 `secret-service 6.0` 正式发布后应升级依赖并移除本豁免项。
-    { id = "RUSTSEC-2026-0370", reason = "secret-service-backend (enabled by default): secret-service 5.2.0 -> zbus 5.19.0 pulls zvariant 5.15.1 (merged into zbus 6.0, informational unmaintained notice, not a vulnerability; secret-service 6.0 is still RC)" },
-    { id = "RUSTSEC-2026-0371", reason = "secret-service-backend (enabled by default): secret-service 5.2.0 -> zbus 5.19.0 pulls zbus_names 4.3.5 (merged into zbus 6.0, informational unmaintained notice, not a vulnerability; secret-service 6.0 is still RC)" },
-    { id = "RUSTSEC-2026-0372", reason = "secret-service-backend (enabled by default): secret-service 5.2.0 -> zbus 5.19.0 pulls zvariant_derive 5.15.1 (merged into zbus 6.0, informational unmaintained notice, not a vulnerability; secret-service 6.0 is still RC)" },
-]
+ignore = []
 
 [licenses]
 version = 2

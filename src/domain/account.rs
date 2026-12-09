@@ -65,8 +65,6 @@ pub struct AccountRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_label: Option<String>,
     pub token: TokenRecord,
-    #[serde(default)]
-    pub token_version: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub previous_refresh_token_digests: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -107,7 +105,6 @@ impl fmt::Debug for AccountRecord {
             .field("name", &self.name)
             .field("custom_label", &self.custom_label)
             .field("token", &self.token)
-            .field("token_version", &self.token_version)
             .field(
                 "previous_rt_count",
                 &self.previous_refresh_token_digests.len(),
@@ -142,7 +139,6 @@ impl AccountRecord {
             name: None,
             custom_label: None,
             token,
-            token_version: 1,
             previous_refresh_token_digests: Vec::new(),
             quota: None,
             disabled: false,
@@ -178,7 +174,6 @@ impl AccountRecord {
                 &token_digest(old_rt_trimmed),
             );
         }
-        self.token_version = self.token_version.saturating_add(1).max(1);
         self.token = new_token;
     }
 
@@ -234,7 +229,7 @@ fn is_false(b: &bool) -> bool {
 
 /// Durable `0600` pre-userinfo token staging record (`<data_dir>/state/pending_auth/<id>.json`).
 /// Ensures newly issued or rotated tokens from `/token` are persisted before `userinfo`.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingAuthRecord {
     pub schema_version: u32,
     pub id: String,
@@ -251,18 +246,27 @@ pub struct PendingAuthRecord {
     pub created_at: i64,
 }
 
-impl fmt::Debug for PendingAuthRecord {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PendingAuthRecord")
-            .field("schema_version", &self.schema_version)
-            .field("id", &self.id)
-            .field("flow", &self.flow)
-            .field("email_mismatch", &self.email_mismatch)
-            .field("token", &self.token)
-            .field("input_rt_digest", &self.input_rt_digest)
-            .field("custom_label", &self.custom_label)
-            .field("created_at", &self.created_at)
-            .finish()
+impl PendingAuthRecord {
+    pub fn new(
+        flow: PendingAuthFlow,
+        token: TokenRecord,
+        input_rt_digest: Option<String>,
+        custom_label: Option<&str>,
+        created_at: i64,
+    ) -> Self {
+        Self {
+            schema_version: STORE_SCHEMA_VERSION,
+            id: format!("pend-{}", uuid::Uuid::new_v4().simple()),
+            flow,
+            token,
+            email_mismatch: false,
+            input_rt_digest,
+            custom_label: custom_label
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            created_at,
+        }
     }
 }
 

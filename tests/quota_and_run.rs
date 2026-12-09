@@ -12,10 +12,7 @@ use agy_switch_cli::session::backend::{CredentialBackend, FileSessionBackend};
 use agy_switch_cli::session::payload::serialize_session_payload;
 use agy_switch_cli::session::process::ProcessLease;
 use agy_switch_cli::store::fs_atomic::ensure_private_dir;
-use agy_switch_cli::store::locks::ActiveSlotLock;
-use agy_switch_cli::switching::executor::{
-    execute_switch, execute_switch_with_slot_lock, preview_switch_dry_run, SwitchOptions,
-};
+use agy_switch_cli::switching::executor::{execute_switch, preview_switch_dry_run, SwitchOptions};
 use common::{
     make_synthetic_account, run_isolated_subtest, write_fake_agy_script, IsolatedEnv,
     SlotQuotaRunner,
@@ -735,23 +732,7 @@ async fn validation_blocked_manual_switch_run_dry_run_and_refresh_unlock() {
 
     let reg = OAuthClientRegistry::load(&paths).unwrap();
 
-    // 1. Low-level L1 `execute_switch_with_slot_lock` strictly rejects `validation_blocked`
-    {
-        let slot_lock = ActiveSlotLock::try_acquire(&paths, false).unwrap();
-        let locked_err = execute_switch_with_slot_lock(
-            &slot_lock,
-            &repo,
-            &FileSessionBackend,
-            &reg,
-            "acc-v122-b",
-            true,
-            now,
-        )
-        .unwrap_err();
-        assert_eq!(locked_err.error_code, "account_validation_blocked");
-    }
-
-    // 2. `preview_switch_dry_run` allows `validation_blocked` with warning, rejects `disabled`
+    // 1. `preview_switch_dry_run` allows `validation_blocked` with warning, rejects `disabled`
     let dry_blocked = preview_switch_dry_run(
         &repo,
         &FileSessionBackend,

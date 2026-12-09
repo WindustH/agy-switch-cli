@@ -208,29 +208,6 @@ pub fn map_io_error(err: io::Error, context: &str) -> CliError {
     }
 }
 
-fn check_target_leaf(target: &Path, allow_existing: bool) -> CliResult<()> {
-    match fs::symlink_metadata(target) {
-        Ok(meta) if !meta.file_type().is_file() => Err(CliError::data(format!(
-            "Refusing to write '{}': target exists and is not a regular file (symlink, FIFO, or directory).",
-            target.display()
-        ))),
-        Ok(_) if !allow_existing => Err(CliError::io(
-            "target_already_exists",
-            format!("Target '{}' already exists.", target.display()),
-        )),
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => Err(CliError::data(format!(
-            "Refusing to write '{}': target ancestor is not a directory.",
-            target.display()
-        ))),
-        Err(e) => Err(map_io_error(
-            e,
-            &format!("Cannot inspect target file '{}'", target.display()),
-        )),
-    }
-}
-
 fn write_synced_temp(
     parent_dir: &Path,
     file_name: &str,
@@ -271,7 +248,6 @@ fn write_synced_temp(
 /// Durable single-file atomic write (`0600` temp file, `sync_all`, `rename`, parent dir `fsync`).
 pub fn write_atomic_durable(target: &Path, content: &[u8]) -> CliResult<()> {
     let (parent_dir, file_name) = split_parent_and_name(target, "Target path")?;
-    check_target_leaf(target, true)?;
     let mut guard = write_synced_temp(parent_dir, file_name, content)?;
     fs::rename(&guard.path, target).map_err(|e| {
         map_io_error(
@@ -286,7 +262,6 @@ pub fn write_atomic_durable(target: &Path, content: &[u8]) -> CliResult<()> {
 /// Durable single-file atomic write that fails with `target_already_exists` if `target` already exists.
 pub fn write_atomic_durable_create_new(target: &Path, content: &[u8]) -> CliResult<()> {
     let (parent_dir, file_name) = split_parent_and_name(target, "Target path")?;
-    check_target_leaf(target, false)?;
     let mut guard = write_synced_temp(parent_dir, file_name, content)?;
     match fs::hard_link(&guard.path, target) {
         Ok(()) => {
@@ -337,22 +312,6 @@ pub fn write_atomic_durable_create_new(target: &Path, content: &[u8]) -> CliResu
 /// Remove a regular file if present and fsync its parent directory.
 pub fn remove_file_durable(target: &Path, label: &str) -> CliResult<bool> {
     let (parent_dir, _) = split_parent_and_name(target, label)?;
-    match fs::symlink_metadata(target) {
-        Ok(meta) if !meta.file_type().is_file() => {
-            return Err(CliError::data(format!(
-                "Refusing to remove non-regular {label} '{}'.",
-                target.display()
-            )));
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => {
-            return Err(map_io_error(
-                e,
-                &format!("Cannot inspect {label} '{}'", target.display()),
-            ));
-        }
-    }
     match fs::remove_file(target) {
         Ok(()) => {
             fsync_dir(parent_dir)?;
@@ -471,23 +430,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejects_symlink_and_dir_leaves_while_allowing_symlinked_parent_dir() {
+    fn replaces_symlink_leaf_without_following_target_and_allows_symlinked_parent_dir() {
         let tmp = tempfile::tempdir().unwrap();
         let original = tmp.path().join("real.txt");
         fs::write(&original, b"keep-me").unwrap();
 
         let link = tmp.path().join("link.txt");
         std::os::unix::fs::symlink(&original, &link).unwrap();
-        let err = write_atomic_durable(&link, b"overwrite").unwrap_err();
-        assert!(err.message.contains("not a regular file"));
-        assert_eq!(fs::read(&original).unwrap(), b"keep-me");
-        assert!(link.is_symlink());
         assert!(read_regular_file_bounded(&link, MAX_STORE_FILE_BYTES, "Link").is_err());
+        write_atomic_durable(&link, b"replaced").unwrap();
+        assert_eq!(fs::read(&original).unwrap(), b"keep-me");
+        assert!(!link.is_symlink());
+        assert_eq!(fs::read(&link).unwrap(), b"replaced");
 
         let subdir = tmp.path().join("subdir");
         fs::create_dir(&subdir).unwrap();
-        let err2 = write_atomic_durable(&subdir, b"overwrite").unwrap_err();
-        assert!(err2.message.contains("not a regular file"));
+        assert!(write_atomic_durable(&subdir, b"overwrite").is_err());
 
         let real_dir = tmp.path().join("real_dir");
         fs::create_dir(&real_dir).unwrap();

@@ -73,7 +73,7 @@ flowchart TD
 | `domain/quota.rs` | 配额池分类（`Gemini` / `ThirdParty` / `Argon`）、`OfficialCli` 纯 `quota_groups` 池级双窗口直接评估（按实际返回的 `Weekly` / `5h` 桶评估，缺省池归入 `"unknown_pool"`）、满额未消耗桶 Epoch 0 重置时间归一化与四态配额评估纯函数 `evaluate_account_quota`（默认 `3600s` 保鲜期） |
 | `domain/config.rs` / `clock.rs` | `config.json` 配置解析（`Debug` 自动脱敏密钥与代理口令；静默忽略老版本残留 `"notifications"` / `"targets"` 等未知字段）、基于纯 Rust `jiff` 的严格 RFC 3339 / 本地时区 / `YYYY-MM-DD` 自然日工具与测试时钟 |
 | `store/locks.rs` | 基于 Rust 1.89 稳定 `std::fs::File::try_lock()` / `unlock()` 的双层文件锁实现（`L1` `ActiveSlotLock` 含全局 `keyring.lock`，与 `L3` 同步闭包 `StoreWriteLock`） |
-| `store/fs_atomic.rs` | 纯 `std::fs` 安全文件原语：受管目录 `0700`（保留既有属主只读位）、叶子节点软链/非普通文件拦截、8 MiB 有界读取与 `0600` 临时文件 + 双 `fsync` 原子替换/`hard_link` 不覆盖创建（无 `unsafe`、无故障注入钩子） |
+| `store/fs_atomic.rs` | 纯 `std::fs` 安全文件原语：受管目录 `0700`（保留既有属主只读位）、读路径 `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` 非普通文件拦截、8 MiB 有界读取与 `0600` 临时文件 + 双 `fsync` 原子替换/`hard_link` 不覆盖创建（无 `unsafe`、无故障注入钩子） |
 | `store/repository.rs` / `transfer.rs` | 账号库事务读写、`switch` 同一 `L3` 事务原子更新切出/切入时间戳、内联最近 `512` 条轮换指纹 FIFO 谱系（静默忽略历史溢出目录与 `auth_sequence.json`）、同步备份包导入导出与旧桌面端只读迁移 |
 | `session/backend.rs` / `payload.rs` | 官方凭据 JSON 序列化与提取（兼容 `agy 1.5+` 紧凑 `id_token_email` 与 Antigravity App 2.x `jetski-standalone-oauth-token` 的 `token.expires_in` + 43 位随机 Base64URL `writer_id`、空 `access_token` 传输包离线切槽）、`auto` 只读 `ListNames` 防唤醒零解锁探测、单一超时收敛（只读返 `8`、写删返 `7`）、`SO_PEERCRED` 同 UID 校验（经 `/proc/self` 读取，零 `unsafe`）、空壳 WSL2 D-Bus 告警消误报与 `file` / `dual` / `keyring` 后端边界 |
 | `session/journal.rs` / `process.rs` | 按槽分文件单阶段崩溃恢复日志（`switch_journal.json` / `switch_journal_app.json`）与故障关闭对账机、`/proc` 根目录不可读返 `Unverified` / 单 PID 不可读跳过扫描（覆盖 `cli` 槽位 `agy` 与 `app` 槽位 `.antigravity-server/.../language_server` hub 后端）与轻量双因子（`pid + starttime`）进程租约（普通 `0600` 写入、损坏跳过） |
@@ -119,7 +119,7 @@ flowchart TD
 
 所有受管配置文件、账号文件与导入读取路径均基于纯 Rust `std::fs`（零 `unsafe`、无运行时故障注入钩子）实现：
 - **私有目录权限收敛**：受管目录创建为 `0700`；对已存在目录仅剥离 group/other 权限位（`mode & 0o700`），保留属主既有只读位（如 `0500`）不静默抬权；合法符号链接形式的 `HOME`、`~/.gemini` 与 XDG 基础目录均可正常使用。
-- **叶子节点类型校验与有界读取**：通过 `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` 与 `symlink_metadata` 拒绝叶子符号链接与非普通文件，并对单文件施加 8 MiB 读取上限（`MAX_STORE_FILE_BYTES`）防止异常超大文件耗尽内存。
+- **叶子节点读取校验与有界读取**：读路径通过 `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` 拒绝叶子符号链接与非普通文件，并对单文件施加 8 MiB 读取上限（`MAX_STORE_FILE_BYTES`）防止异常超大文件耗尽内存；写/删路径依赖 POSIX `rename`、`link` 与 `unlink` 语义，不跟随目标末级符号链接且不覆写目录。
 - **双 `fsync` 原子替换与不覆盖创建**：受管状态更新先在同一父目录下创建 `0600` 临时文件（配 RAII 清理守卫），写入后调用 `sync_all()`，再经 POSIX 原子 `rename`（或安全 `hard_link` 不覆盖提交，遇到 `EOPNOTSUPP`/`ENOSYS` 回退 `OpenOptions::create_new`）落盘，最后对父目录执行 `fsync`。
 
 ### 3.3 官方客户端双层凭据存储与事务性双写机制（`session/backend.rs`）
@@ -132,7 +132,7 @@ flowchart TD
 - **第二优先级：磁盘凭据文件回退层**
   - 当环境不存在桌面钥匙串（如纯无头 SSH 服务器、Docker 容器、无桌面 WSL2）、钥匙串中无对应条目，或显式指定 `file` 后端并通过可选的 `run` 自动将子进程 `DBUS_SESSION_BUS_ADDRESS` 定向至 `/dev/null` 时，`agy` CLI 回退读写 `~/.gemini/antigravity-cli/antigravity-oauth-token`（桌面端 Antigravity App 与 VS Code 中的 Antigravity 扩展插件则回退读写 `~/.gemini/jetski-standalone-oauth-token`；而常见的 `~/.gemini/oauth_creds.json` 并非官方 Antigravity App 或 `agy` CLI 读写的槽位）。
 - **统一全特性发行包与四种清晰后端模式（`auto` / `dual` / `file` / `keyring`）**
-  - 默认编译特性统一为 `default = ["tui", "stats", "secret-service-backend"]`，使每个目标架构仅提供单一完整的预编译纯静态二进制（`x86_64` `musl` 约 `10.5 MiB`、`aarch64` `musl` 约 `9.3 MiB`，零外部 `.so` 共享库依赖），免去服务器版与桌面版的选包负担；从源码编译时仍可通过 `--no-default-features` 构建纯 Rust 最小无头核，或按需单独组合 `tui`、`stats`、`secret-service-backend` 特性。
+  - 默认编译特性统一为 `default = ["tui", "stats", "secret-service-backend"]`，使每个目标架构仅提供单一完整的预编译纯静态二进制（`x86_64` `musl` 约 `9.8 MiB`、`aarch64` `musl` 约 `8.8 MiB`，零外部 `.so` 共享库依赖），免去服务器版与桌面版的选包负担；从源码编译时仍可通过 `--no-default-features` 构建纯 Rust 最小无头核，或按需单独组合 `tui`、`stats`、`secret-service-backend` 特性。
   - 全局 `--backend`（以及 `AGY_SWITCH_CLI_BACKEND` 与 `config.json` `"backend"`）与 `--slot`（以及 `AGY_SWITCH_CLI_SLOT` 与 `config.json` `"slot"`）协同提供边界明确的运行模式：
     - `auto`（默认）：在 `app` 槽位下直接落入纯文件模式；在 `cli` 槽位下先校验本机真实 Unix 域套接字路径（拒绝 `tcp:`、`unixexec:`、抽象套接字、`/dev/null` 与非套接字叶子，并在连接后核对内核 `SO_PEERCRED` 对端 UID 与 `/proc/self` 有效 UID 一致），在 `1500ms` 墙钟上限内**先调用只读 D-Bus `ListNames` 核验 `org.freedesktop.secrets` 当前是否已在运行**（不触发 D-Bus 按需激活唤醒休眠的 `gnome-keyring`），确认已运行后再以只读不解锁方式探测持久化集合——检测到活跃桌面钥匙串时自动启用 `dual`，无活跃钥匙串（含空壳 WSL2 D-Bus）自动回退至 `file`；对于已运行但处于锁定态的钥匙串，只读诊断（`status` / `current`）保持零解锁并如实报告锁定态（退出码 `0`），而尝试导入或切槽写路径则维持零解锁故障关闭（退出码 `8 / keyring_locked`）。
     - 空壳 D-Bus 告警消误报：`status` 的 `D-Bus note` 探测对已校验的本机 D-Bus 会话套接字先以只读方式检查 `ListNames`，未检测到已运行服务时再查询 `ListActivatableNames`，仅当两者均明确确认不存在 `org.freedesktop.secrets`（如默认空壳 Ubuntu WSL2 `active=0, activatable=0`）或当前位于 `app` 槽位时静默消警；若总线查询本身不确定或失败，仍按保守原则保留提示。
@@ -151,8 +151,8 @@ flowchart TD
   - 对**无伴生文件**（无 `-wal` / `-journal` / `-shm`）的已关闭数据库，直接以零拷贝只读不可变 URI（`file://...?mode=ro&immutable=1`）叠加 `SQLITE_OPEN_READ_ONLY`、`PRAGMA query_only = true` 与 `PRAGMA temp_store = MEMORY` 打开。
   - 对**存在伴生文件**的活跃数据库，将主库与 `-wal` / `-journal`（绝不复制源 `-shm`）以 `0600` 权限复制到私有 `0700` 临时目录中读取，并在复制前后核对源文件的 `(dev, ino, size, mtime)` 指纹；若读取窗口内源文件发生变化则短暂退避重试（最多 4 次），仍变化则降级计入 `unreadable_databases`，扫描结束由 RAII 守卫自动清理临时目录。
   - 上述路径全程不对官方会话目录创建或修改任何伴生文件，也不依赖自定义 C VFS 或 `unsafe` 代码。
-- **锁步流式关联、索引归档点查、有界最小堆（`O(500)`）与异常无索引预算保护**：
-  - 在标准带索引的官方库与归档库上，通过 `steps` / `gen_metadata` 双游标锁步扫描、索引归档点查（同时打开的数据库句柄恒定 `<= 2`，即 `O(1)` 描述符占用）与容量上限 `500` 的有界最小堆完成聚合与最近明细筛选，无需将全量步骤或归档事件驻留内存；遇到缺少索引的异常表结构时，先仅按 `(rowid, idx)` 在显式行数预算（默认 `50,000` 行）内排序再逐行按 `rowid` 读取（避免将大 BLOB 投入 SQLite 内存排序器），超出预算时明确降级计入 `unreadable_databases`，并将目录迭代错误、损坏文件与权限/I/O 异常统一计入 `unreadable_databases`。
+- **锁步流式关联、单轨有界归档加载与有界最小堆（`O(500)`）**：
+  - 扫描官方实时会话库时，采用 `steps` / `gen_metadata` 按序号位置对齐的双游标锁步扫描与容量上限 `500` 的有界最小堆完成聚合与最近明细筛选；读取 `token_usage_archive.db` 时采用单轨内存 `HashMap` 加载并施加显式行数预算（`MAX_ARCHIVE_ROWS = 200,000` 行），超出预算时明确降级计入 `unreadable_databases`，同时将目录迭代错误、损坏文件与权限/I/O 异常统一计入 `unreadable_databases`。
   - 在 SQL 层通过 `typeof(...)` 与 `octet_length(...)` 严格校验列类型与字节上限（过滤 `> 64 MiB` 的异常 `gen_metadata.data` 并区分显式 `NULL` 与超限/非 BLOB 的 `step_payload`）。
 - **逐片段 Protobuf 帧校验、有效归档优先去重、统一性能采样与十列响应式明细**：
   - 零外部生成代码的内联 Protobuf 解码器施加 29 位字段号上限（`1..=536,870,911`），区分“字段缺失”与“帧/编码损坏”，在重复子消息拼接前对每个独立片段先行完成帧完整性校验，并对标量字段遵循标准 `Last-One-Wins` 语义。
@@ -254,10 +254,10 @@ flowchart LR
 
 | 目标三元组 (`--target`) | 精简最小核 (`--no-default-features`) | 无钥匙串裁剪档 (`--no-default-features --features tui,stats`) | 默认统一发行版 (`default`: 全特性合一) | ELF 链接属性与 `readelf` 核验结果 |
 | :--- | :---: | :---: | :---: | :--- |
-| **`x86_64-unknown-linux-gnu`** | `~6.2 MiB` | `~8.5 MiB` | `~10.7 MiB` | 动态链接 glibc：仅依赖基础 C / 数学 / 运行时共享库（`NEEDED = 5`，**0 桌面/GUI/外部 SQLite 库**） |
-| **`x86_64-unknown-linux-musl`** | `~6.1 MiB` | `~8.3 MiB` | `~10.5 MiB` | **`static-pie` 完全静态 ELF**：无 `PT_INTERP`、**`0` 个 `NEEDED` 共享库**；本机原生三特性档全量测试通过 |
-| **`aarch64-unknown-linux-musl`** | `~5.3 MiB` | `~7.4 MiB` | `~9.3 MiB` | **`statically linked` 完全静态 ARM64 ELF**：无 `PT_INTERP`、**`0` 个 `NEEDED` 共享库**；通过 QEMU 用户态端到端冒烟 |
-| **`aarch64-unknown-linux-gnu`** | `~5.4 MiB` | `~7.5 MiB` | `~9.5 MiB` | 动态链接 ARM64 glibc：仅依赖基础 C / 数学 / 运行时共享库（`NEEDED = 4`，**0 桌面/GUI/外部 SQLite 库**）；通过 QEMU 用户态端到端冒烟 |
+| **`x86_64-unknown-linux-gnu`** | `~6.1 MiB` | `~8.3 MiB` | `~10.0 MiB` | 动态链接 glibc：仅依赖基础 C / 数学 / 运行时共享库（`NEEDED = 5`，**0 桌面/GUI/外部 SQLite 库**） |
+| **`x86_64-unknown-linux-musl`** | `~6.0 MiB` | `~8.2 MiB` | `~9.8 MiB` | **`static-pie` 完全静态 ELF**：无 `PT_INTERP`、**`0` 个 `NEEDED` 共享库**；本机原生三特性档全量测试通过 |
+| **`aarch64-unknown-linux-musl`** | `~5.3 MiB` | `~7.3 MiB` | `~8.8 MiB` | **`statically linked` 完全静态 ARM64 ELF**：无 `PT_INTERP`、**`0` 个 `NEEDED` 共享库**；通过 QEMU 用户态端到端冒烟 |
+| **`aarch64-unknown-linux-gnu`** | `~5.3 MiB` | `~7.4 MiB` | `~8.9 MiB` | 动态链接 ARM64 glibc：仅依赖基础 C / 数学 / 运行时共享库（`NEEDED = 4`，**0 桌面/GUI/外部 SQLite 库**）；通过 QEMU 用户态端到端冒烟 |
 
 ### 7.2 本机原生运行性能指标（`x86_64`）
 
@@ -275,4 +275,4 @@ flowchart LR
 | **构建、MSRV 与云端 CI 门禁** | 本机隔离沙盒与 GitHub Actions 云端（`Ubuntu 26.04` 5 项门禁作业）均已实测通过：`cargo fmt --check`、`rustc 1.100.0` 与最低 MSRV `rustc 1.89.0` 三特性档零警告 `clippy`、三特性档全量单元与集成测试（基于共享测试夹具 `tests/common/mod.rs` 与 `--test-threads=32` 并发交错压测）、`x86_64` 与 `aarch64` 纯静态 `musl` 构建及 QEMU 端到端正负向冒烟（见 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)）。 | 云端与本机针对 `aarch64` 的自动化运行验证基于 QEMU 用户态仿真完成，不等同于原生物理 ARM64 服务器硬件上的高负载压测。 |
 | **官方 `agy` 契约与在线协议** | 已基于隔离临时 `HOME`、合成 `AGY_SWITCH_CLI_AGY_BIN` 子进程替身、本地 HTTP/SOCKS5 Mock 服务及私有 Mock D-Bus Secret Service 完整验证官方 `agy -p "/usage" --output-format json` 委托查额、Epoch 0 满额未消耗桶归一化、未认证交互提示即时中止、切出前单路径有效槽位本地回采同步、离线 `--from-local` 入库与 PKCE 换码（零自定义 `User-Agent`）。 | 配额刷新依赖本机已安装的官方 `agy` CLI 支持 `-p "/usage" --output-format json` 输出结构；若未来上游官方 `agy` 调整 `/usage` JSON 结构，需随版本同步更新适配器解析逻辑。 |
 | **并发锁、崩溃恢复与防回退** | 自动化测试覆盖跨目录混合后端 `L1` 锁互斥（含 `keyring.lock`）、`L1 -> L3` 双层锁解耦、`pending_auth` 落盘与 `issued_token_unpersisted` 退出码 `7` 短路、`email_mismatch` 异号保护、合法符号链接基础目录（`HOME`、`~/.gemini`、XDG 与备份目录）、只读目录 `chmod 0500` 一次性 I/O 失败路径、预置与真实子进程 `SIGKILL` 单阶段日志对账（按槽独立 `switch_journal.json` / `switch_journal_app.json`），以及内联 `512` 条 FIFO 轮换谱系防近期旧备份覆盖。 | 进程级 `SIGKILL` 与只读目录测试验证了应用层协议的一致性，不等同于物理断电或底层存储介质硬件损坏场景下的全矩阵测试。 |
-| **许可证与第三方依赖审计** | 完整保留 `CC-BY-NC-SA-4.0` [`LICENSE`](../LICENSE) 与 [`PROVENANCE.md`](../PROVENANCE.md)，已将全仓时间库从 `chrono` 一次性迁移至 `jiff 0.2`（移除 `RUSTSEC-2026-0543` 豁免），引入 `rusqlite 0.43`（内嵌 `SQLite 3.54+`），通过在线 `cargo deny check advisories bans licenses sources` 四项全检（0 安全漏洞）。 | 默认启用的 `secret-service-backend` 特性所用 `secret-service 5.2.0` 经 `zbus 5.19.0` 传递依赖 3 个已合并至 `zbus 6.0` 的子包（`RUSTSEC-2026-0370`/`0371`/`0372` 仓库合并维护提示，无安全漏洞；`--no-default-features` 等裁剪构建不引入该依赖链），已在 [`deny.toml`](../deny.toml) 中记录说明，待 `secret-service 6.0` 稳定发布后升级移除。 |
+| **许可证与第三方依赖审计** | 完整保留 `CC-BY-NC-SA-4.0` [`LICENSE`](../LICENSE) 与 [`PROVENANCE.md`](../PROVENANCE.md)，已将全仓时间库迁移至 `jiff 0.2`，引入 `rusqlite 0.43`（内嵌 `SQLite 3.54+`），并将默认 `secret-service-backend` 特性升级至 `secret-service 6.0.0` / `zbus 6.6.0`（移除独立 `zvariant` / `zbus_names` / `zvariant_derive` 子包与 `RUSTSEC-2026-0370`/`0371`/`0372` 豁免），[`deny.toml`](../deny.toml) 豁免列表为空，通过在线 `cargo deny check advisories bans licenses sources` 与 `cargo audit`（0 漏洞、0 警告）。 | 上游依赖新撤回（yank）或新公告须随常规维护更新 `Cargo.lock`。 |

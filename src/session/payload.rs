@@ -139,6 +139,51 @@ pub fn serialize_session_payload_for_slot(
     }
 }
 
+fn serialize_payload_inner(
+    token: &TokenRecord,
+    auth_method: Option<&str>,
+    id_token_email: Option<&str>,
+    app_now_unix: Option<i64>,
+) -> CliResult<String> {
+    let f = prepare_serialize_fields(token, auth_method, id_token_email)?;
+
+    #[derive(Serialize)]
+    struct WireToken<'a> {
+        access_token: &'a str,
+        token_type: &'a str,
+        refresh_token: &'a str,
+        expiry: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        expires_in: Option<i64>,
+    }
+    #[derive(Serialize)]
+    struct WirePayload<'a> {
+        token: WireToken<'a>,
+        auth_method: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id_token: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id_token_email: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        writer_id: Option<String>,
+    }
+
+    serde_json::to_string(&WirePayload {
+        token: WireToken {
+            access_token: f.access_token,
+            token_type: "Bearer",
+            refresh_token: f.refresh_token,
+            expiry: f.expiry,
+            expires_in: app_now_unix.map(|now| token.expiry_timestamp.saturating_sub(now).max(0)),
+        },
+        auth_method: &f.method,
+        id_token: app_now_unix.is_none().then_some(f.id_token).flatten(),
+        id_token_email: f.email.as_deref(),
+        writer_id: app_now_unix.map(|_| generate_app_writer_id()),
+    })
+    .map_err(|_| CliError::data("Failed to serialize session credential payload."))
+}
+
 /// Serialize Antigravity App 2.x `~/.gemini/jetski-standalone-oauth-token`.
 pub fn serialize_app_session_payload(
     token: &TokenRecord,
@@ -146,38 +191,7 @@ pub fn serialize_app_session_payload(
     id_token_email: Option<&str>,
     now_unix: i64,
 ) -> CliResult<String> {
-    let f = prepare_serialize_fields(token, auth_method, id_token_email)?;
-
-    #[derive(Serialize)]
-    struct AppToken<'a> {
-        access_token: &'a str,
-        token_type: &'a str,
-        refresh_token: &'a str,
-        expiry: String,
-        expires_in: i64,
-    }
-    #[derive(Serialize)]
-    struct AppPayload<'a> {
-        token: AppToken<'a>,
-        auth_method: &'a str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        id_token_email: Option<&'a str>,
-        writer_id: String,
-    }
-
-    serde_json::to_string(&AppPayload {
-        token: AppToken {
-            access_token: f.access_token,
-            token_type: "Bearer",
-            refresh_token: f.refresh_token,
-            expiry: f.expiry,
-            expires_in: token.expiry_timestamp.saturating_sub(now_unix).max(0),
-        },
-        auth_method: &f.method,
-        id_token_email: f.email.as_deref(),
-        writer_id: generate_app_writer_id(),
-    })
-    .map_err(|_| CliError::data("Failed to serialize session credential payload."))
+    serialize_payload_inner(token, auth_method, id_token_email, Some(now_unix))
 }
 
 /// Serialize `antigravity-oauth-token` with optional `auth_method` and compact `id_token_email`.
@@ -186,37 +200,7 @@ pub fn serialize_session_payload_with_meta(
     auth_method: Option<&str>,
     id_token_email: Option<&str>,
 ) -> CliResult<String> {
-    let f = prepare_serialize_fields(token, auth_method, id_token_email)?;
-
-    #[derive(Serialize)]
-    struct CliToken<'a> {
-        access_token: &'a str,
-        token_type: &'a str,
-        refresh_token: &'a str,
-        expiry: String,
-    }
-    #[derive(Serialize)]
-    struct CliPayload<'a> {
-        token: CliToken<'a>,
-        auth_method: &'a str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        id_token: Option<&'a str>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        id_token_email: Option<&'a str>,
-    }
-
-    serde_json::to_string(&CliPayload {
-        token: CliToken {
-            access_token: f.access_token,
-            token_type: "Bearer",
-            refresh_token: f.refresh_token,
-            expiry: f.expiry,
-        },
-        auth_method: &f.method,
-        id_token: f.id_token,
-        id_token_email: f.email.as_deref(),
-    })
-    .map_err(|_| CliError::data("Failed to serialize session credential payload."))
+    serialize_payload_inner(token, auth_method, id_token_email, None)
 }
 
 #[derive(Clone, Debug)]

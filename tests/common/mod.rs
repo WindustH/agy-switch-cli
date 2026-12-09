@@ -5,11 +5,10 @@ use agy_switch_cli::domain::quota::{
     ModelQuota, QuotaBucket, QuotaGroup, QuotaObservation, QuotaSourceEnv,
 };
 use agy_switch_cli::domain::token::TokenRecord;
+use agy_switch_cli::error::CliResult;
 use agy_switch_cli::oauth::refresh::OAuthEndpoints;
 use agy_switch_cli::paths::HeadlessPaths;
-use agy_switch_cli::quota::official_cli::{
-    OfficialCliQuotaError, OfficialCliQuotaRunner, OfficialCliUsageOutcome,
-};
+use agy_switch_cli::quota::official_cli::{OfficialCliQuotaRunner, OfficialCliUsageOutcome};
 use agy_switch_cli::store::repository::StoreRepository;
 use agy_switch_cli::transport::client::BoxFuture;
 use std::ffi::OsStr;
@@ -208,7 +207,6 @@ pub fn make_rich_sample_account(id: &str, email: &str, now: i64) -> AccountRecor
         "https://example.invalid/SECRET_VALIDATION_URL_{id}"
     ));
     let mut q = QuotaObservation::new(now, QuotaSourceEnv::Production);
-    q.forbidden_reason = Some(format!("SECRET_FORBIDDEN_REASON_{id}"));
     q.models.push(ModelQuota {
         name: "gemini-3.8-flash".into(),
         percentage: 75,
@@ -246,10 +244,7 @@ pub fn make_rich_sample_account(id: &str, email: &str, now: i64) -> AccountRecor
 }
 
 pub fn fast_oauth_endpoints() -> OAuthEndpoints {
-    OAuthEndpoints {
-        base_backoff: Duration::from_millis(5),
-        ..OAuthEndpoints::default()
-    }
+    OAuthEndpoints::default()
 }
 
 pub fn write_fake_agy_script(dir: &Path, name: &str, body: &str) -> PathBuf {
@@ -259,9 +254,8 @@ pub fn write_fake_agy_script(dir: &Path, name: &str, body: &str) -> PathBuf {
     path
 }
 
-pub type SlotUsageHandler = dyn Fn(&HeadlessPaths, bool, &str) -> Result<OfficialCliUsageOutcome, OfficialCliQuotaError>
-    + Send
-    + Sync;
+pub type SlotUsageHandler =
+    dyn Fn(&HeadlessPaths, bool, &str) -> CliResult<OfficialCliUsageOutcome> + Send + Sync;
 
 pub struct SlotQuotaRunner {
     handler: Arc<SlotUsageHandler>,
@@ -271,7 +265,7 @@ pub struct SlotQuotaRunner {
 impl SlotQuotaRunner {
     pub fn from_handler<F>(f: F) -> Self
     where
-        F: Fn(&HeadlessPaths, bool, &str) -> Result<OfficialCliUsageOutcome, OfficialCliQuotaError>
+        F: Fn(&HeadlessPaths, bool, &str) -> CliResult<OfficialCliUsageOutcome>
             + Send
             + Sync
             + 'static,
@@ -296,7 +290,7 @@ impl OfficialCliQuotaRunner for SlotQuotaRunner {
         &'a self,
         paths: &'a HeadlessPaths,
         explicit_file_backend: bool,
-    ) -> BoxFuture<'a, Result<OfficialCliUsageOutcome, OfficialCliQuotaError>> {
+    ) -> BoxFuture<'a, CliResult<OfficialCliUsageOutcome>> {
         Box::pin(async move {
             let slot_text = fs::read_to_string(&paths.active_slot_file).unwrap_or_default();
             self.probed_slots.lock().unwrap().push(slot_text.clone());
@@ -307,7 +301,6 @@ impl OfficialCliQuotaRunner for SlotQuotaRunner {
 
 pub fn make_usage_outcome(short_5h: f64, weekly: f64, reset_str: &str) -> OfficialCliUsageOutcome {
     OfficialCliUsageOutcome::Quota {
-        description: None,
         groups: vec![QuotaGroup {
             display_name: "Gemini Models".into(),
             description: Some("Models within this group: gemini-3.1-pro".into()),
@@ -1064,117 +1057,62 @@ pub mod stats_fixture {
     }
 }
 
-pub type MockHandler = std::sync::Arc<
-    dyn Fn(
-            &agy_switch_cli::transport::client::HttpRequest,
-        ) -> Result<
-            agy_switch_cli::transport::client::HttpResponse,
-            agy_switch_cli::transport::client::TransportError,
-        > + Send
-        + Sync,
->;
+use agy_switch_cli::transport::client::{
+    redact_url_for_debug, HttpRequest, HttpResponse, HttpTransport, TransportError,
+};
+use std::collections::{HashMap, VecDeque};
+
+pub type MockResult = Result<HttpResponse, TransportError>;
+pub type MockHandler = Arc<dyn Fn(&HttpRequest) -> MockResult + Send + Sync>;
 
 /// Deterministic offline mock transport migrated from `src/transport/client.rs` to test harness.
 #[derive(Clone, Default)]
 pub struct MockTransport {
-    queued: std::sync::Arc<
-        std::sync::Mutex<
-            std::collections::VecDeque<
-                Result<
-                    agy_switch_cli::transport::client::HttpResponse,
-                    agy_switch_cli::transport::client::TransportError,
-                >,
-            >,
-        >,
-    >,
+    queued: Arc<Mutex<VecDeque<MockResult>>>,
     handler: Option<MockHandler>,
-    recorded: std::sync::Arc<std::sync::Mutex<Vec<agy_switch_cli::transport::client::HttpRequest>>>,
-    artificial_delay: std::time::Duration,
+    recorded: Arc<Mutex<Vec<HttpRequest>>>,
 }
 
 impl MockTransport {
-    pub fn from_queue(
-        responses: impl IntoIterator<
-            Item = Result<
-                agy_switch_cli::transport::client::HttpResponse,
-                agy_switch_cli::transport::client::TransportError,
-            >,
-        >,
-    ) -> Self {
+    pub fn from_queue(responses: impl IntoIterator<Item = MockResult>) -> Self {
         Self {
-            queued: std::sync::Arc::new(std::sync::Mutex::new(responses.into_iter().collect())),
-            handler: None,
-            recorded: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            artificial_delay: std::time::Duration::ZERO,
+            queued: Arc::new(Mutex::new(responses.into_iter().collect())),
+            ..Self::default()
         }
     }
 
-    pub fn from_handler(
-        f: impl Fn(
-                &agy_switch_cli::transport::client::HttpRequest,
-            ) -> Result<
-                agy_switch_cli::transport::client::HttpResponse,
-                agy_switch_cli::transport::client::TransportError,
-            > + Send
-            + Sync
-            + 'static,
-    ) -> Self {
+    pub fn from_handler(f: impl Fn(&HttpRequest) -> MockResult + Send + Sync + 'static) -> Self {
         Self {
-            queued: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
-            handler: Some(std::sync::Arc::new(f)),
-            recorded: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            artificial_delay: std::time::Duration::ZERO,
+            handler: Some(Arc::new(f)),
+            ..Self::default()
         }
     }
 
-    pub fn with_delay(mut self, delay: std::time::Duration) -> Self {
-        self.artificial_delay = delay;
-        self
-    }
-
-    pub fn recorded_requests(&self) -> Vec<agy_switch_cli::transport::client::HttpRequest> {
+    pub fn recorded_requests(&self) -> Vec<HttpRequest> {
         self.recorded.lock().unwrap().clone()
     }
 
-    pub fn json_response(
-        status: u16,
-        value: serde_json::Value,
-    ) -> agy_switch_cli::transport::client::HttpResponse {
-        agy_switch_cli::transport::client::HttpResponse {
+    pub fn json_response(status: u16, value: serde_json::Value) -> HttpResponse {
+        HttpResponse {
             status,
-            headers: std::collections::HashMap::from([(
-                "content-type".into(),
-                "application/json".into(),
-            )]),
+            headers: HashMap::from([("content-type".into(), "application/json".into())]),
             body: serde_json::to_vec(&value).unwrap(),
         }
     }
 }
 
-impl agy_switch_cli::transport::client::HttpTransport for MockTransport {
-    fn execute<'a>(
-        &'a self,
-        req: agy_switch_cli::transport::client::HttpRequest,
-    ) -> agy_switch_cli::transport::client::BoxFuture<
-        'a,
-        Result<
-            agy_switch_cli::transport::client::HttpResponse,
-            agy_switch_cli::transport::client::TransportError,
-        >,
-    > {
+impl HttpTransport for MockTransport {
+    fn execute<'a>(&'a self, req: HttpRequest) -> BoxFuture<'a, MockResult> {
         Box::pin(async move {
-            if !self.artificial_delay.is_zero() {
-                tokio::time::sleep(self.artificial_delay).await;
-            }
             self.recorded.lock().unwrap().push(req.clone());
             if let Some(ref h) = self.handler {
                 return h(&req);
             }
             self.queued.lock().unwrap().pop_front().unwrap_or_else(|| {
-                Err(agy_switch_cli::transport::client::TransportError {
+                Err(TransportError {
                     message: format!(
                         "MockTransport queue exhausted for URL {}",
-                        agy_switch_cli::transport::client::redact_url_for_debug(&req.url)
+                        redact_url_for_debug(&req.url)
                     ),
                 })
             })

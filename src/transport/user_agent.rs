@@ -9,32 +9,35 @@ use std::time::Duration;
 /// `agy-switch-cli` own package version (`CARGO_PKG_VERSION`), strictly for `--version` and diagnostics.
 pub const CLI_PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+fn skip_digits(b: &[u8], mut i: usize) -> Option<usize> {
+    let start = i;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    (i > start).then_some(i)
+}
+
 /// Extract the first ASCII `major.minor.patch` triplet (`\d+\.\d+\.\d+`) from `text`.
 pub fn parse_semver_triplet(text: &str) -> Option<String> {
     let b = text.as_bytes();
     let mut i = 0;
     while i < b.len() {
-        if !b[i].is_ascii_digit() {
+        let Some(p1) = skip_digits(b, i) else {
             i += 1;
             continue;
-        }
-        let start = i;
-        while i < b.len() && b[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i < b.len() && b[i] == b'.' && i + 1 < b.len() && b[i + 1].is_ascii_digit() {
-            i += 1;
-            while i < b.len() && b[i].is_ascii_digit() {
-                i += 1;
-            }
-            if i < b.len() && b[i] == b'.' && i + 1 < b.len() && b[i + 1].is_ascii_digit() {
-                i += 1;
-                while i < b.len() && b[i].is_ascii_digit() {
-                    i += 1;
+        };
+        if b.get(p1) == Some(&b'.') {
+            if let Some(p2) = skip_digits(b, p1 + 1) {
+                if b.get(p2) == Some(&b'.') {
+                    if let Some(p3) = skip_digits(b, p2 + 1) {
+                        return Some(text[i..p3].to_string());
+                    }
                 }
-                return Some(text[start..i].to_string());
+                i = p2;
+                continue;
             }
         }
+        i = p1;
     }
     None
 }
@@ -64,36 +67,20 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
     buf
 }
 
-/// Probe the local `agy` executable version via `agy --version` with bounded output, 3s timeout,
-/// and D-Bus isolation (`DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null`).
-pub async fn probe_local_agy_for_status() -> LocalAgyProbeOutcome {
+async fn run_agy_version_probe(bin: &Path) -> Result<String, String> {
     const MAX_PROBE_OUTPUT_BYTES: u64 = 64 * 1024;
-
-    let Some(bin) = resolve_agy_executable() else {
-        return LocalAgyProbeOutcome::NotFound;
-    };
-
-    let mut cmd = tokio::process::Command::new(&bin);
-    cmd.arg("--version")
+    let disp = bin.display();
+    let mut child = tokio::process::Command::new(bin)
+        .arg("--version")
         .kill_on_drop(true)
         .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null")
         .env("NO_PROXY", "*")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            return LocalAgyProbeOutcome::Failed {
-                executable: bin.clone(),
-                error: format!("Failed to execute `{} --version`: {e}", bin.display()),
-            };
-        }
-    };
-
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to execute `{disp} --version`: {e}"))?;
+    let (stdout_pipe, stderr_pipe) = (child.stdout.take(), child.stderr.take());
     let wait_res = tokio::time::timeout(Duration::from_secs(3), async {
         tokio::join!(
             child.wait(),
@@ -102,49 +89,41 @@ pub async fn probe_local_agy_for_status() -> LocalAgyProbeOutcome {
         )
     })
     .await;
-
     let (status, out_bytes, err_bytes) = match wait_res {
         Ok((Ok(st), out_b, err_b)) => (st, out_b, err_b),
         Ok((Err(e), _, _)) => {
             let _ = child.kill().await;
-            return LocalAgyProbeOutcome::Failed {
-                executable: bin.clone(),
-                error: format!("Failed waiting for `{} --version`: {e}", bin.display()),
-            };
+            return Err(format!("Failed waiting for `{disp} --version`: {e}"));
         }
         Err(_) => {
             let _ = child.kill().await;
-            return LocalAgyProbeOutcome::Failed {
-                executable: bin.clone(),
-                error: format!("Timed out running `{} --version`.", bin.display()),
-            };
+            return Err(format!("Timed out running `{disp} --version`."));
         }
     };
-
     if !status.success() {
-        return LocalAgyProbeOutcome::Failed {
-            executable: bin.clone(),
-            error: format!("`{} --version` exited with status {status}.", bin.display()),
-        };
+        return Err(format!("`{disp} --version` exited with status {status}."));
     }
-
     let combined = format!(
         "{}\n{}",
         String::from_utf8_lossy(&out_bytes),
         String::from_utf8_lossy(&err_bytes)
     );
-    match parse_semver_triplet(&combined) {
-        Some(version) => LocalAgyProbeOutcome::Detected {
-            executable: bin,
+    parse_semver_triplet(&combined)
+        .ok_or_else(|| format!("Could not parse version from `{disp} --version` output."))
+}
+
+/// Probe the local `agy` executable version via `agy --version` with bounded output, 3s timeout,
+/// and D-Bus isolation (`DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null`).
+pub async fn probe_local_agy_for_status() -> LocalAgyProbeOutcome {
+    let Some(executable) = resolve_agy_executable() else {
+        return LocalAgyProbeOutcome::NotFound;
+    };
+    match run_agy_version_probe(&executable).await {
+        Ok(version) => LocalAgyProbeOutcome::Detected {
+            executable,
             version,
         },
-        None => LocalAgyProbeOutcome::Failed {
-            executable: bin.clone(),
-            error: format!(
-                "Could not parse version from `{} --version` output.",
-                bin.display()
-            ),
-        },
+        Err(error) => LocalAgyProbeOutcome::Failed { executable, error },
     }
 }
 
@@ -172,20 +151,22 @@ pub(crate) fn is_wsl_drvfs_path(path: &Path) -> bool {
         })
 }
 
+pub(crate) fn path_candidates<'a>(
+    path_var: &'a OsStr,
+    binary_name: &'a str,
+    skip_wsl_drvfs: bool,
+) -> impl Iterator<Item = PathBuf> + 'a {
+    std::env::split_paths(path_var)
+        .filter(move |dir| !(skip_wsl_drvfs && is_wsl_drvfs_path(dir)))
+        .map(move |dir| dir.join(binary_name))
+        .filter(|candidate| candidate.is_file())
+}
+
 pub(crate) fn resolve_agy_executable_in_path(
     path_var: &OsStr,
     skip_wsl_drvfs: bool,
 ) -> Option<PathBuf> {
-    for dir in std::env::split_paths(path_var) {
-        if skip_wsl_drvfs && is_wsl_drvfs_path(&dir) {
-            continue;
-        }
-        let candidate = dir.join("agy");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+    path_candidates(path_var, "agy", skip_wsl_drvfs).next()
 }
 
 pub fn resolve_agy_executable() -> Option<PathBuf> {
@@ -382,32 +363,21 @@ pub fn probe_local_antigravity_app_for_status() -> LocalAntigravityAppProbeOutco
     }
 
     if let Some(path_var) = std::env::var_os("PATH") {
-        let skip_drvfs = is_wsl_environment();
-        for dir in std::env::split_paths(&path_var) {
-            if skip_drvfs && is_wsl_drvfs_path(&dir) {
-                continue;
-            }
-            let candidate = dir.join("antigravity");
-            if !candidate.is_file() {
-                continue;
-            }
+        for candidate in path_candidates(&path_var, "antigravity", is_wsl_environment()) {
             let resolved = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
             if let Some(parent) = resolved.parent() {
-                if let Some(version) = probe_antigravity_app_install_dir(parent) {
+                let grandparent = (parent.file_name().and_then(|n| n.to_str()) == Some("bin"))
+                    .then(|| parent.parent())
+                    .flatten();
+                if let Some(version) = [Some(parent), grandparent]
+                    .into_iter()
+                    .flatten()
+                    .find_map(probe_antigravity_app_install_dir)
+                {
                     return LocalAntigravityAppProbeOutcome::Detected {
                         path: candidate,
                         version,
                     };
-                }
-                if parent.file_name().and_then(|n| n.to_str()) == Some("bin") {
-                    if let Some(version) =
-                        parent.parent().and_then(probe_antigravity_app_install_dir)
-                    {
-                        return LocalAntigravityAppProbeOutcome::Detected {
-                            path: candidate,
-                            version,
-                        };
-                    }
                 }
             }
         }
