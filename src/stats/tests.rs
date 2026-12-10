@@ -102,7 +102,7 @@ fn open_live_db(path: impl AsRef<Path>, preamble_sql: &str) -> Connection {
 const STEPS_META_SQL: &str =
     "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB);";
 const STEPS_STATUS_SQL: &str =
-    "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB, status INTEGER);";
+  "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB, status INTEGER);";
 
 fn insert_live_gen(conn: &Connection, idx: i64, data: Option<&[u8]>) {
     conn.execute(
@@ -1371,6 +1371,9 @@ fn stats_list_recent_cap_archive_budget_and_null_ordinal_pairing() {
 
     for cols in [120usize, 95, 80, 48] {
         let rendered = list_all.render_human_for_width(Some(cols));
+        let styled = list_all.render_human_styled(Some(cols), crate::terminal::Style::COLOR);
+        assert!(styled.contains('\x1b'));
+        assert_eq!(crate::terminal::strip_ansi_codes(&styled), rendered);
         for line in rendered.lines() {
             assert!(
                 UnicodeWidthStr::width(line) <= cols,

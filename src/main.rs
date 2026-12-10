@@ -1,11 +1,18 @@
 use agy_switch_cli::cli::args::Cli;
 use agy_switch_cli::cli::commands::dispatch;
+use agy_switch_cli::cli::shortcuts::expand_shortcut_args;
 use agy_switch_cli::error::{format_safe_clap_error, CliError, ExitCode};
+use agy_switch_cli::terminal::Style;
 use clap::{error::ErrorKind, CommandFactory, FromArgMatches};
 use std::ffi::OsString;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static PANIC_JSON_MODE: AtomicBool = AtomicBool::new(false);
+
+fn print_human_error(message: &str) {
+    let style = Style::stderr();
+    eprintln!("{} {}", style.bold_red("error:"), message);
+}
 
 fn install_secret_safe_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
@@ -22,7 +29,7 @@ fn install_secret_safe_panic_hook() {
         if PANIC_JSON_MODE.load(Ordering::SeqCst) {
             eprintln!("{}", err.to_json_line());
         } else {
-            eprintln!("error: {}", err.message);
+            print_human_error(&err.message);
         }
     }));
 }
@@ -54,7 +61,7 @@ async fn main() {
                     if json_flag_present {
                         eprintln!("{}", err.to_json_line());
                     } else {
-                        eprintln!("error: {}", err.message);
+                        print_human_error(&err.message);
                     }
                     std::process::exit(ExitCode::InvalidUsageOrAmbiguous.as_i32());
                 }
@@ -71,17 +78,18 @@ async fn main() {
             .try_init();
     }
 
+    let expanded_args = expand_shortcut_args(&raw_args);
     let mut cmd = Cli::command();
-    let cli = match cmd.try_get_matches_from_mut(&raw_args) {
+    let cli = match cmd.try_get_matches_from_mut(&expanded_args) {
         Ok(matches) => match Cli::from_arg_matches(&matches) {
             Ok(p) => p,
             Err(clap_err) => {
-                let safe_msg = format_safe_clap_error(&cmd, &raw_args, &clap_err);
+                let safe_msg = format_safe_clap_error(&cmd, &expanded_args, &clap_err);
                 if json_flag_present {
                     let structured = CliError::usage(safe_msg);
                     eprintln!("{}", structured.to_json_line());
                 } else {
-                    eprintln!("error: {}", safe_msg.trim());
+                    print_human_error(safe_msg.trim());
                 }
                 std::process::exit(ExitCode::InvalidUsageOrAmbiguous.as_i32());
             }
@@ -92,12 +100,12 @@ async fn main() {
                 std::process::exit(ExitCode::Ok.as_i32());
             }
             _ => {
-                let safe_msg = format_safe_clap_error(&cmd, &raw_args, &clap_err);
+                let safe_msg = format_safe_clap_error(&cmd, &expanded_args, &clap_err);
                 if json_flag_present {
                     let structured = CliError::usage(safe_msg);
                     eprintln!("{}", structured.to_json_line());
                 } else {
-                    eprintln!("error: {}", safe_msg.trim());
+                    print_human_error(safe_msg.trim());
                 }
                 std::process::exit(ExitCode::InvalidUsageOrAmbiguous.as_i32());
             }
@@ -112,7 +120,7 @@ async fn main() {
             if use_json {
                 eprintln!("{}", err.to_json_line());
             } else {
-                eprintln!("error: {}", err.message);
+                print_human_error(&err.message);
             }
             std::process::exit(err.exit_code.as_i32());
         }

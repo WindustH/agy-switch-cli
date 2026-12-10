@@ -76,30 +76,36 @@ pub(super) fn handle_current(
             "supported_models": current.supported_models,
         }))?;
     } else {
+        let style = Style::stdout();
         match &current.view.selected_account {
             Some(sel) => {
                 let label_part = sel
                     .custom_label
                     .as_deref()
                     .filter(|s| !s.is_empty())
-                    .map(|l| format!("  ({})", terminal_text(l)))
+                    .map(|l| format!("  {}", style.yellow(&format!("({})", terminal_text(l)))))
                     .unwrap_or_default();
                 let flag_part = if sel.disabled {
-                    "  [disabled]"
+                    format!("  {}", style.bold_red("[disabled]"))
                 } else if sel.validation_blocked {
-                    "  [verification required]"
+                    format!("  {}", style.bold_yellow("[verification required]"))
                 } else {
-                    ""
+                    String::new()
                 };
                 println!(
-                    "Selected account : {}{}{}  ({})",
-                    terminal_text(&sel.email),
+                    "{} {}{}{}  {}",
+                    style.bold_blue("Selected account :"),
+                    style.bold_cyan(&terminal_text(&sel.email)),
                     label_part,
                     flag_part,
-                    terminal_text(&sel.id)
+                    style.dim(&format!("({})", terminal_text(&sel.id)))
                 );
             }
-            None => println!("Selected account : none"),
+            None => println!(
+                "{} {}",
+                style.bold_blue("Selected account :"),
+                style.dim("none")
+            ),
         }
         let (slot_row_label, runtime_row_label) = if paths.slot_kind.is_app() {
             ("Active app slot  :", "Live app runtime :")
@@ -107,21 +113,28 @@ pub(super) fn handle_current(
             ("Active agy slot  :", "Live agy runtime :")
         };
         println!(
-            "{slot_row_label} {}",
-            format_session_identity_human(&current.view.session_identity)
+            "{} {}",
+            style.bold_blue(slot_row_label),
+            format_session_identity_human_styled(&current.view.session_identity, style)
         );
         println!(
-            "{runtime_row_label} {}",
-            format_runtime_state_human(&current.view.runtime_state)
+            "{} {}",
+            style.bold_blue(runtime_row_label),
+            format_runtime_state_human_styled(&current.view.runtime_state, style)
         );
         if current.journal_diag != JournalDiagnosis::Clean {
-            println!("Pending journal  : {:?}", current.journal_diag);
+            println!(
+                "{} {}",
+                style.bold_yellow("Pending journal  :"),
+                style.yellow(&format!("{:?}", current.journal_diag))
+            );
         }
         if current.has_model_source_acc {
-            for line in format_supported_models_or_display_groups_human(
+            for line in format_supported_models_or_display_groups_human_styled(
                 current.supported_models.as_deref(),
                 &current.display_groups,
                 detect_stdout_terminal_cols(),
+                style,
             ) {
                 println!("{line}");
             }
@@ -287,47 +300,99 @@ pub(super) async fn handle_status(
     if json_mode {
         print_json(&report)?;
     } else {
-        println!("agy-switch-cli status (v{CLI_PKG_VERSION})");
-        println!("  Backend:           {}", backend.name());
+        let style = Style::stdout();
         println!(
-            "  Slot:              {} ({})",
-            paths.slot_kind.as_str(),
-            terminal_text(&paths.active_slot_file.to_string_lossy())
+            "{} {}",
+            style.bold_cyan("agy-switch-cli status"),
+            style.dim(&format!("(v{CLI_PKG_VERSION})"))
         );
-        println!("  Store status:      OK");
-        println!("  Journal status:    {:?}", journal_diag);
-        println!("  Slot initialized:  {}", slot_initialized);
+        println!(
+            "  {} {}",
+            style.bold_blue("Backend:          "),
+            backend.name()
+        );
+        println!(
+            "  {} {} {}",
+            style.bold_blue("Slot:             "),
+            style.cyan(paths.slot_kind.as_str()),
+            style.dim(&format!(
+                "({})",
+                terminal_text(&paths.active_slot_file.to_string_lossy())
+            ))
+        );
+        println!(
+            "  {} {}",
+            style.bold_blue("Store status:     "),
+            style.bold_green("OK")
+        );
+        let journal_str = format!("{:?}", journal_diag);
+        println!(
+            "  {} {}",
+            style.bold_blue("Journal status:   "),
+            if journal_diag == JournalDiagnosis::Clean {
+                style.green(&journal_str)
+            } else {
+                style.bold_yellow(&journal_str)
+            }
+        );
+        println!(
+            "  {} {}",
+            style.bold_blue("Slot initialized: "),
+            if slot_initialized {
+                style.green("true")
+            } else {
+                style.dim("false")
+            }
+        );
         match &agy_probe {
             LocalAgyProbeOutcome::Detected {
                 executable,
                 version,
             } => {
                 println!(
-                    "  Antigravity CLI:   {} v{}",
+                    "  {} {} {}",
+                    style.bold_blue("Antigravity CLI:  "),
                     terminal_text(&executable.to_string_lossy()),
-                    terminal_text(version)
+                    style.green(&format!("v{}", terminal_text(version)))
                 );
             }
             LocalAgyProbeOutcome::NotFound => {
-                println!("  Antigravity CLI:   not found in PATH");
+                println!(
+                    "  {} {}",
+                    style.bold_blue("Antigravity CLI:  "),
+                    style.yellow("not found in PATH")
+                );
             }
             LocalAgyProbeOutcome::Failed { .. } => unreachable!(),
         }
         if let LocalAntigravityAppProbeOutcome::Detected { path, version } = &app_probe {
             println!(
-                "  Antigravity App:   {} v{}",
+                "  {} {} {}",
+                style.bold_blue("Antigravity App:  "),
                 terminal_text(&path.to_string_lossy()),
-                terminal_text(version)
+                style.green(&format!("v{}", terminal_text(version)))
             );
         }
         for cw in &config_warnings {
-            println!("  Config warning:    {}", terminal_text(cw));
+            println!(
+                "  {} {}",
+                style.bold_yellow("Config warning:   "),
+                style.yellow(&terminal_text(cw))
+            );
         }
         if let Some(ref w) = dbus_warning {
-            println!("  D-Bus note:        {}", terminal_text(w));
+            println!(
+                "  {} {}",
+                style.bold_yellow("D-Bus note:       "),
+                style.yellow(&terminal_text(w))
+            );
         }
         if let Some(ref kw) = keyring_warning {
-            println!("  Keyring note:      {}", terminal_text(kw));
+            println!(
+                "  {} {}",
+                style.bold_yellow("Keyring note:     "),
+                style.yellow(&terminal_text(kw))
+            );
         }
     }
 

@@ -9,6 +9,7 @@ pub(super) async fn dispatch_accounts(
         AccountsCommand::Add(args) => handle_accounts_add(ctx, args).await,
         AccountsCommand::Import(args) => handle_accounts_import(ctx, args),
         AccountsCommand::Export(args) => handle_accounts_export(ctx, args),
+        AccountsCommand::Label(args) => handle_accounts_label(ctx, args),
         AccountsCommand::Enable { .. } | AccountsCommand::Disable { .. } => {
             handle_accounts_toggle_disable(ctx, sub)
         }
@@ -18,8 +19,14 @@ pub(super) async fn dispatch_accounts(
 
 fn handle_accounts_list(ctx: &CommandCtx<'_>, args: &AccountsListArgs) -> CliResult<i32> {
     let (cli, repo, backend, now_unix) = (ctx.cli, ctx.repo, ctx.backend, ctx.now_unix);
+    let repl_mode = ctx.repl_codes.is_some();
     if args.move_target.is_none() && args.order.is_none() {
-        print_accounts_list(&repo.read_snapshot()?, None, cli.json, now_unix)?;
+        let snap = repo.read_snapshot()?;
+        if let Some(codes) = ctx.repl_codes {
+            crate::cli::repl::lock_codes(codes)
+                .set(snap.accounts.iter().map(|a| a.id.clone()).collect());
+        }
+        print_accounts_list(&snap, None, cli.json, now_unix, repl_mode)?;
         return Ok(ExitCode::Ok.as_i32());
     }
 
@@ -56,7 +63,12 @@ fn handle_accounts_list(ctx: &CommandCtx<'_>, args: &AccountsListArgs) -> CliRes
     };
 
     let updated = repo.with_write_lock(|tx| tx.reorder_accounts(resolved_ids, now_unix))?;
-    print_accounts_list(&repo.read_snapshot()?, Some(updated), cli.json, now_unix)?;
+    let refreshed = repo.read_snapshot()?;
+    if let Some(codes) = ctx.repl_codes {
+        crate::cli::repl::lock_codes(codes)
+            .set(refreshed.accounts.iter().map(|a| a.id.clone()).collect());
+    }
+    print_accounts_list(&refreshed, Some(updated), cli.json, now_unix, repl_mode)?;
     Ok(ExitCode::Ok.as_i32())
 }
 
@@ -75,6 +87,11 @@ async fn handle_accounts_add(ctx: &CommandCtx<'_>, args: &AccountsAddArgs) -> Cl
             SystemClock.now_unix(),
         )?;
         let dto = account_view_from_repo(repo, &saved)?;
+        if created {
+            if let Some(codes) = ctx.repl_codes {
+                crate::cli::repl::lock_codes(codes).clear();
+            }
+        }
         if cli.json {
             print_json(&serde_json::json!({
                 "created": created,
@@ -82,11 +99,14 @@ async fn handle_accounts_add(ctx: &CommandCtx<'_>, args: &AccountsAddArgs) -> Cl
                 "local_source": local_source_tag,
             }))?;
         } else {
+            let style = Style::stdout();
+            let verb = if created { "Added" } else { "Updated" };
             println!(
-                "{} account {} ({}) from local credential ({local_source_tag})",
-                if created { "Added" } else { "Updated" },
-                terminal_text(&dto.id),
-                terminal_text(&dto.email)
+                "{} account {} ({}) from local credential {}",
+                style.bold_green(verb),
+                style.dim(&terminal_text(&dto.id)),
+                style.bold_cyan(&terminal_text(&dto.email)),
+                style.dim(&format!("({local_source_tag})"))
             );
         }
         return Ok(ExitCode::Ok.as_i32());
@@ -121,6 +141,11 @@ async fn handle_accounts_add(ctx: &CommandCtx<'_>, args: &AccountsAddArgs) -> Cl
         .await?;
 
         let dto = account_view_from_repo(repo, &saved)?;
+        if created {
+            if let Some(codes) = ctx.repl_codes {
+                crate::cli::repl::lock_codes(codes).clear();
+            }
+        }
 
         if cli.json {
             print_json(&serde_json::json!({
@@ -128,11 +153,13 @@ async fn handle_accounts_add(ctx: &CommandCtx<'_>, args: &AccountsAddArgs) -> Cl
                 "account": dto,
             }))?;
         } else {
+            let style = Style::stdout();
+            let verb = if created { "Added" } else { "Updated" };
             println!(
                 "{} account {} ({})",
-                if created { "Added" } else { "Updated" },
-                terminal_text(&dto.id),
-                terminal_text(&dto.email)
+                style.bold_green(verb),
+                style.dim(&terminal_text(&dto.id)),
+                style.bold_cyan(&terminal_text(&dto.email))
             );
         }
         return Ok(ExitCode::Ok.as_i32());
@@ -162,13 +189,14 @@ async fn handle_accounts_add(ctx: &CommandCtx<'_>, args: &AccountsAddArgs) -> Cl
                     updated_count += 1;
                 }
                 if !cli.json {
+                    let style = Style::stdout();
+                    let verb = if created { "Added" } else { "Updated" };
                     println!(
-                        "[{}/{}] {} {} ({})",
-                        idx + 1,
-                        total,
-                        if created { "Added" } else { "Updated" },
-                        terminal_text(&saved.id),
-                        terminal_text(&saved.email)
+                        "{} {} {} ({})",
+                        style.dim(&format!("[{}/{total}]", idx + 1)),
+                        style.bold_green(verb),
+                        style.dim(&terminal_text(&saved.id)),
+                        style.bold_cyan(&terminal_text(&saved.email))
                     );
                 }
                 saved_ids_and_flags.push((saved.id, created));
@@ -178,10 +206,11 @@ async fn handle_accounts_add(ctx: &CommandCtx<'_>, args: &AccountsAddArgs) -> Cl
                     return Err(err);
                 }
                 if !cli.json {
+                    let err_style = Style::stderr();
                     eprintln!(
-                        "[{}/{}] Failed: {}",
-                        idx + 1,
-                        total,
+                        "{} {} {}",
+                        err_style.dim(&format!("[{}/{total}]", idx + 1)),
+                        err_style.bold_red("Failed:"),
                         terminal_text(&err.message)
                     );
                 }
@@ -202,6 +231,12 @@ async fn handle_accounts_add(ctx: &CommandCtx<'_>, args: &AccountsAddArgs) -> Cl
         })
         .collect();
 
+    if added_count > 0 {
+        if let Some(codes) = ctx.repl_codes {
+            crate::cli::repl::lock_codes(codes).clear();
+        }
+    }
+
     if cli.json {
         let fail_json: Vec<serde_json::Value> = failures
             .iter()
@@ -216,9 +251,15 @@ async fn handle_accounts_add(ctx: &CommandCtx<'_>, args: &AccountsAddArgs) -> Cl
             "failures": fail_json,
         }))?;
     } else {
+        let style = Style::stdout();
+        let failed_part = if failures.is_empty() {
+            "0 failed".to_string()
+        } else {
+            style.bold_red(&format!("{} failed", failures.len()))
+        };
         println!(
-            "Batch add complete: {added_count} added, {updated_count} updated, {} failed.",
-            failures.len()
+            "{} {added_count} added, {updated_count} updated, {failed_part}.",
+            style.bold_green("Batch add complete:")
         );
     }
 
@@ -250,21 +291,34 @@ fn handle_accounts_import(ctx: &CommandCtx<'_>, args: &AccountsImportArgs) -> Cl
         unreachable!()
     };
 
+    if report.imported_count > 0 {
+        if let Some(codes) = ctx.repl_codes {
+            crate::cli::repl::lock_codes(codes).clear();
+        }
+    }
+
     if cli.json {
         print_json(&serde_json::json!({ "report": report }))?;
     } else {
+        let style = Style::stdout();
+        let err_style = Style::stderr();
+        let failed_part = if report.failed_count == 0 {
+            "0 failed".to_string()
+        } else {
+            style.bold_red(&format!("{} failed", report.failed_count))
+        };
         println!(
-            "Import complete from {}: {} imported, {} updated, {} skipped, {} failed.",
-            terminal_text(&report.source),
+            "{} from {}: {} imported, {} updated, {} skipped, {failed_part}.",
+            style.bold_green("Import complete"),
+            style.cyan(&terminal_text(&report.source)),
             report.imported_count,
             report.updated_count,
             report.skipped_count,
-            report.failed_count
         );
         for f in &report.failures {
             eprintln!(
-                "  item #{} ({}): {}",
-                f.index,
+                "  {} ({}): {}",
+                err_style.bold_red(&format!("item #{}", f.index)),
                 f.identifier.as_deref().unwrap_or("?"),
                 terminal_text(&f.reason)
             );
@@ -293,10 +347,47 @@ fn handle_accounts_export(ctx: &CommandCtx<'_>, args: &AccountsExportArgs) -> Cl
             "output_file": out_file,
         }))?;
     } else {
+        let style = Style::stdout();
         println!(
-            "Exported {exported_count} account(s) privately (0600) to {}",
-            terminal_text(&out_file.to_string_lossy())
+            "{} {exported_count} account(s) privately (0600) to {}",
+            style.bold_green("Exported"),
+            style.cyan(&terminal_text(&out_file.to_string_lossy()))
         );
+    }
+    Ok(ExitCode::Ok.as_i32())
+}
+
+fn handle_accounts_label(ctx: &CommandCtx<'_>, args: &AccountsLabelArgs) -> CliResult<i32> {
+    let (cli, repo, backend, now_unix) = (ctx.cli, ctx.repo, ctx.backend, ctx.now_unix);
+    reconcile_pending_journal_before_write(repo, backend, now_unix)?;
+    let snap = repo.read_snapshot()?;
+    let target = snap.select(&args.selector)?;
+    let desired = if args.clear {
+        None
+    } else {
+        args.label.as_deref()
+    };
+    let updated = repo.with_write_lock(|tx| tx.set_account_custom_label(&target.id, desired))?;
+    let is_sel = snap.index.selected_account_id.as_deref() == Some(updated.id.as_str());
+    let dto = AccountViewDto::from_record_at(&updated, is_sel, now_unix);
+    if cli.json {
+        print_json(&serde_json::json!({ "account": dto }))?;
+    } else {
+        let style = Style::stdout();
+        let tid = style.dim(&terminal_text(&dto.id));
+        let temail = style.bold_cyan(&terminal_text(&dto.email));
+        if let Some(ref lbl) = dto.custom_label {
+            println!(
+                "{} for {tid} ({temail}) to \"{}\".",
+                style.bold_green("Updated label"),
+                style.yellow(&terminal_text(lbl))
+            );
+        } else {
+            println!(
+                "{} for {tid} ({temail}).",
+                style.bold_yellow("Cleared label")
+            );
+        }
     }
     Ok(ExitCode::Ok.as_i32())
 }
@@ -323,11 +414,16 @@ fn handle_accounts_toggle_disable(ctx: &CommandCtx<'_>, sub: &AccountsCommand) -
     if cli.json {
         print_json(&serde_json::json!({ "account": dto }))?;
     } else {
-        let verb = if disable { "Disabled" } else { "Enabled" };
+        let style = Style::stdout();
+        let verb = if disable {
+            style.bold_yellow("Disabled")
+        } else {
+            style.bold_green("Enabled")
+        };
         println!(
             "{verb} account {} ({}).",
-            terminal_text(&dto.id),
-            terminal_text(&dto.email)
+            style.dim(&terminal_text(&dto.id)),
+            style.bold_cyan(&terminal_text(&dto.email))
         );
     }
     Ok(ExitCode::Ok.as_i32())
@@ -344,16 +440,22 @@ fn handle_accounts_delete(ctx: &CommandCtx<'_>, args: &AccountsDeleteArgs) -> Cl
         now_unix,
     )?;
 
+    if let Some(codes) = ctx.repl_codes {
+        crate::cli::repl::lock_codes(codes).clear();
+    }
+
     if cli.json {
         print_json(&serde_json::json!({
             "deleted_account_id": target.id,
             "cleared_active_slot": cleared_slot,
         }))?;
     } else {
+        let style = Style::stdout();
         println!(
-            "Deleted account {} ({}){}.",
-            terminal_text(&target.id),
-            terminal_text(&target.email),
+            "{} account {} ({}){}.",
+            style.bold_yellow("Deleted"),
+            style.dim(&terminal_text(&target.id)),
+            style.bold_cyan(&terminal_text(&target.email)),
             if cleared_slot {
                 " and cleared active slot"
             } else {
@@ -364,10 +466,14 @@ fn handle_accounts_delete(ctx: &CommandCtx<'_>, args: &AccountsDeleteArgs) -> Cl
     Ok(ExitCode::Ok.as_i32())
 }
 
-fn print_numbered_accounts_human(snap: &crate::store::repository::StoreSnapshot, now_unix: i64) {
+pub(crate) fn format_numbered_accounts_human(
+    snap: &crate::store::repository::StoreSnapshot,
+    now_unix: i64,
+    style: Style,
+    repl_codes: bool,
+) -> Vec<String> {
     if snap.accounts.is_empty() {
-        println!("No accounts saved.");
-        return;
+        return vec![style.dim("No accounts saved.")];
     }
     let selected_id = snap.index.selected_account_id.as_deref();
     let email_w = snap
@@ -376,36 +482,61 @@ fn print_numbered_accounts_human(snap: &crate::store::repository::StoreSnapshot,
         .map(|a| terminal_text(&a.email).chars().count())
         .max()
         .unwrap_or(10);
+    let mut lines = Vec::with_capacity(snap.accounts.len());
     for (idx, acc) in snap.accounts.iter().enumerate() {
-        let mark = if selected_id == Some(acc.id.as_str()) {
-            "*"
+        let is_selected = selected_id == Some(acc.id.as_str());
+        let mark = if is_selected {
+            style.bold_green("*")
         } else {
-            " "
+            " ".to_string()
         };
         let label = acc
             .custom_label
             .as_deref()
             .filter(|s| !s.is_empty())
-            .map(|l| format!("  ({})", terminal_text(l)))
+            .map(|l| format!("  {}", style.yellow(&format!("({})", terminal_text(l)))))
             .unwrap_or_default();
         let status_flag = if acc.disabled {
-            match acc.disabled_code {
-                Some(DisableReasonCode::RevokedOrExpiredGrant) => "  [disabled: reauth required]",
-                Some(DisableReasonCode::ScopeReauthRequired) => "  [disabled: scope update needed]",
-                _ => "  [disabled]",
-            }
+            let tag = match acc.disabled_code {
+                Some(DisableReasonCode::RevokedOrExpiredGrant) => "[disabled: reauth required]",
+                Some(DisableReasonCode::ScopeReauthRequired) => "[disabled: scope update needed]",
+                _ => "[disabled]",
+            };
+            format!("  {}", style.bold_red(tag))
         } else if acc.is_validation_blocked_at(now_unix) {
-            "  [verification required]"
+            format!("  {}", style.bold_yellow("[verification required]"))
         } else {
-            ""
+            String::new()
         };
         let email_clean = terminal_text(&acc.email);
         let pad = " ".repeat(email_w.saturating_sub(email_clean.chars().count()));
-        println!(
-            "{:>2}. {mark} {email_clean}{pad}{label}{status_flag}  ({})",
-            idx + 1,
-            terminal_text(&acc.id)
-        );
+        let email_styled = if acc.disabled {
+            style.dim(&email_clean)
+        } else if is_selected {
+            style.bold_green(&email_clean)
+        } else {
+            style.bold_cyan(&email_clean)
+        };
+        let prefix = if repl_codes {
+            style.bold_cyan(&format!("a{:<2}", idx + 1))
+        } else {
+            style.dim(&format!("{:>2}.", idx + 1))
+        };
+        lines.push(format!(
+            "{prefix} {mark} {email_styled}{pad}{label}{status_flag}  {}",
+            style.dim(&format!("({})", terminal_text(&acc.id)))
+        ));
+    }
+    lines
+}
+
+fn print_numbered_accounts_human(
+    snap: &crate::store::repository::StoreSnapshot,
+    now_unix: i64,
+    repl_codes: bool,
+) {
+    for line in format_numbered_accounts_human(snap, now_unix, Style::stdout(), repl_codes) {
+        println!("{line}");
     }
 }
 
@@ -414,6 +545,7 @@ fn print_accounts_list(
     updated: Option<crate::domain::account::StoreIndex>,
     json: bool,
     now_unix: i64,
+    repl_codes: bool,
 ) -> CliResult<()> {
     if json {
         let selected_id = snap.index.selected_account_id.as_deref();
@@ -435,12 +567,14 @@ fn print_accounts_list(
         print_json(&obj)
     } else {
         if let Some(u) = updated {
+            let style = Style::stdout();
             println!(
-                "Updated account order ({} accounts):",
+                "{} ({} accounts):",
+                style.bold_green("Updated account order"),
                 u.account_order.len()
             );
         }
-        print_numbered_accounts_human(snap, now_unix);
+        print_numbered_accounts_human(snap, now_unix, repl_codes);
         Ok(())
     }
 }

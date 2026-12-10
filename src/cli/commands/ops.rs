@@ -8,7 +8,11 @@ pub(super) async fn dispatch_ops(ctx: &CommandCtx<'_>, cmd: &Commands) -> CliRes
         Commands::Refresh(args) => handle_refresh(ctx, args).await,
         Commands::Stats(sub) => handle_stats(ctx, sub).await,
         Commands::Tui => handle_tui(ctx).await,
-        Commands::Status | Commands::Auth(_) | Commands::Accounts(_) | Commands::Current => {
+        Commands::Status
+        | Commands::Auth(_)
+        | Commands::Accounts(_)
+        | Commands::Current
+        | Commands::Repl => {
             unreachable!("handled by top-level dispatcher")
         }
     }
@@ -45,21 +49,35 @@ fn handle_switch(ctx: &CommandCtx<'_>, args: &SwitchArgs) -> CliResult<i32> {
     if cli.json {
         print_json(&serde_json::json!({ "switch": outcome }))?;
     } else {
+        let style = Style::stdout();
+        let err_style = Style::stderr();
         for warn in outcome
             .runtime_warning
             .iter()
             .chain(outcome.validation_warning.iter())
         {
-            eprintln!("{}", terminal_text(warn));
+            eprintln!("{}", err_style.yellow(&terminal_text(warn)));
         }
-        let tid = terminal_text(&outcome.target_account_id);
-        let temail = terminal_text(&outcome.target_email);
+        let tid = style.dim(&terminal_text(&outcome.target_account_id));
+        let temail = style.bold_cyan(&terminal_text(&outcome.target_email));
         let msg = if args.dry_run {
-            format!("[dry-run] Ready to switch active slot to {tid} ({temail}).")
+            format!(
+                "{} Ready to switch active slot to {tid} ({temail}).",
+                style.bold_cyan("[dry-run]")
+            )
         } else if paths.slot_kind.is_app() {
-            format!("Switched active Antigravity App credential slot to {tid} ({temail}). Reopen Antigravity App (after closing any running session) to use this account.")
+            format!(
+        "{} active Antigravity App credential slot to {tid} ({temail}). {}",
+        style.bold_green("Switched"),
+        style
+          .dim("Reopen Antigravity App (after closing any running session) to use this account.")
+      )
         } else {
-            format!("Switched active agy credential slot to {tid} ({temail}). New `agy` invocations will use this account.")
+            format!(
+                "{} active agy credential slot to {tid} ({temail}). {}",
+                style.bold_green("Switched"),
+                style.dim("New `agy` invocations will use this account.")
+            )
         };
         println!("{msg}");
     }
@@ -96,6 +114,7 @@ async fn handle_quota(ctx: &CommandCtx<'_>, args: &QuotaArgs) -> CliResult<i32> 
         backend,
         explicit_file_backend,
         now_unix,
+        repl_codes,
     } = *ctx;
     let mut effective_now = now_unix;
     let mut refreshed_active_id: Option<String> = None;
@@ -125,6 +144,10 @@ async fn handle_quota(ctx: &CommandCtx<'_>, args: &QuotaArgs) -> CliResult<i32> 
     let snap = repo.read_snapshot()?;
     let monitored_model = "all";
     if args.all {
+        if let Some(codes) = repl_codes {
+            crate::cli::repl::lock_codes(codes)
+                .set(snap.accounts.iter().map(|a| a.id.clone()).collect());
+        }
         let items: Vec<serde_json::Value> = snap
             .accounts
             .iter()
@@ -150,8 +173,9 @@ async fn handle_quota(ctx: &CommandCtx<'_>, args: &QuotaArgs) -> CliResult<i32> 
                 "accounts": items,
             }))?;
         } else if snap.accounts.is_empty() {
-            println!("No accounts saved.");
+            println!("{}", Style::stdout().dim("No accounts saved."));
         } else {
+            let style = Style::stdout();
             for (idx, acc) in snap.accounts.iter().enumerate() {
                 if idx > 0 {
                     println!();
@@ -169,16 +193,19 @@ async fn handle_quota(ctx: &CommandCtx<'_>, args: &QuotaArgs) -> CliResult<i32> 
                 {
                     Some(q) => println!(
                         "{}",
-                        QuotaViewDto::from_observation(q).human_multiline_at(
+                        QuotaViewDto::from_observation(q).human_multiline_styled_at(
                             &acc.email,
                             Some((&eval, monitored_model)),
                             effective_now,
+                            style,
                         )
                     ),
                     None => println!(
-                        "{}: Status: {} — no cached quota.",
-                        terminal_text(&acc.email),
-                        format_quota_eval_human(&eval, monitored_model)
+                        "{}: {} {} {}",
+                        style.bold_cyan(&terminal_text(&acc.email)),
+                        style.bold_blue("Status:"),
+                        format_quota_eval_human_styled(&eval, monitored_model, style),
+                        style.dim("— no cached quota.")
                     ),
                 }
             }
@@ -278,7 +305,12 @@ async fn handle_quota(ctx: &CommandCtx<'_>, args: &QuotaArgs) -> CliResult<i32> 
     } else {
         println!(
             "{}",
-            q_dto.human_multiline_at(&target.email, Some((&eval, monitored_model)), effective_now,)
+            q_dto.human_multiline_styled_at(
+                &target.email,
+                Some((&eval, monitored_model)),
+                effective_now,
+                Style::stdout(),
+            )
         );
     }
     Ok(ExitCode::Ok.as_i32())
@@ -292,6 +324,7 @@ async fn handle_refresh(ctx: &CommandCtx<'_>, args: &RefreshArgs) -> CliResult<i
         backend,
         explicit_file_backend,
         now_unix,
+        ..
     } = *ctx;
     if paths.slot_kind.is_app() {
         return Err(CliError::usage(
@@ -320,15 +353,18 @@ async fn handle_refresh(ctx: &CommandCtx<'_>, args: &RefreshArgs) -> CliResult<i
             "failures": [],
         }))?;
     } else {
+        let style = Style::stdout();
+        let err_style = Style::stderr();
         println!(
-            "Refreshed {} ({})",
-            terminal_text(&dto.id),
-            terminal_text(&dto.email)
+            "{} {} ({})",
+            style.bold_green("Refreshed"),
+            style.dim(&terminal_text(&dto.id)),
+            style.bold_cyan(&terminal_text(&dto.email))
         );
         if outcome.validation_blocked {
             eprintln!(
                 "{}",
-                terminal_text(&format_validation_blocked_warning(&dto.id))
+                err_style.yellow(&terminal_text(&format_validation_blocked_warning(&dto.id)))
             );
         }
     }
@@ -349,8 +385,8 @@ async fn handle_stats(ctx: &CommandCtx<'_>, sub: &StatsCommand) -> CliResult<i32
         if let Some(interval_secs) = args.watch {
             if cli.json {
                 return Err(CliError::usage(
-                    "`stats --watch` is an interactive terminal view and cannot be combined with `--json`.",
-                ));
+          "`stats --watch` is an interactive terminal view and cannot be combined with `--json`.",
+        ));
             }
             crate::stats::watch::run_stats_watch(paths, args, view_kind, interval_secs).await?;
         } else if view_kind == crate::stats::watch::StatsWatchView::Summary {

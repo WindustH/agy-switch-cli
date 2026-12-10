@@ -6,7 +6,7 @@
 - **双槽位支持（`--slot auto|cli|app`）**：支持 `agy` CLI 槽位与 WSL2 / 独立版 Antigravity App 2.x 槽位，双槽位共存时拒绝盲猜并提示显式指定。
 - **离线优先切号与按需查额**：已移除内部后端直连与后台守护进程；日常切号、本机槽位入库与备份导入均纯本地运行（裸 `refresh_token` 入库仍需请求 Google OAuth 端点），切出前回采已确认归属的更新鲜凭据；配额刷新仅在按需触发时委托本机官方 `agy -p "/usage"`。
 - **终端粘贴回调 OAuth 登录**：CLI 端默认零端口监听，在任意可用浏览器完成 Google 授权后粘贴回调 URL 即可登录（亦支持 `--ssh` 本地回环回调）；令牌落盘采用 `0600` 权限并受防回退摘要保护。
-- **TUI 看板与本地统计**：内置 SSH 交互式看板 `tui` 与纯本地用量统计 `stats`；切号后 `cli` 槽位对新启动的 `agy` 进程或新会话立即生效，`app` 槽位需重启 Antigravity App 生效。
+- **TUI 看板、REPL 交互壳与本地统计**：内置 SSH 交互式看板 `tui`、短命令交互式 `repl`（支持 `ls`/`sw`/`qt`/`label`、`a1`/`@label` 选择与行内语法高亮）、自动适配 TTY/`NO_COLOR`/`CLICOLOR_FORCE` 的命令行高亮与纯本地用量统计 `stats`；切号后 `cli` 槽位对新启动的 `agy` 进程或新会话立即生效，`app` 槽位需重启 Antigravity App 生效。
 
 > [!IMPORTANT]
 > **许可证与非商业声明（`CC-BY-NC-SA-4.0`）**：本项目基于上游 [`agy-switch`](https://github.com/anglee0323/agy-switch)（基线提交 [`e5c8eaf5`](https://github.com/anglee0323/agy-switch/commit/e5c8eaf5f7d24b6609a33956cdff5103fd9e61ad)，v4.10.15）独立重构衍生，遵循 `CC-BY-NC-SA-4.0`。复制、修改与再分发**仅限非商业用途**，商业使用须事先取得上游著作权人书面授权，详见 [`LICENSE`](LICENSE) 与 [`PROVENANCE.md`](PROVENANCE.md)。
@@ -84,7 +84,8 @@ agy-switch-cli tui
 |---|---|
 | `agy-switch-cli status` | 只读巡检生效后端、槽位（`cli`/`app`）、本地仓库与官方客户端版本 |
 | `agy-switch-cli auth login [--ssh]` | 通过 PKCE 添加 Google 账号（重新授权用 `auth reauthorize`） |
-| `agy-switch-cli accounts list / add / import / export` | 管理账号列表与顺序，离线导入本机槽位或备份包，联网兑换并入库裸 Token，导出备份 |
+| `agy-switch-cli accounts list / add / label / import / export` | 管理账号列表与顺序，设置或清除账号备注（`label`），离线导入本机槽位或备份包，联网兑换并入库裸 Token，导出备份 |
+| `agy-switch-cli repl` | 启动交互式短命令 REPL（`ls` / `sw` / `cur` / `label` / `qt` / `qa` / `ss` / `sl` / `h` / `q`，支持 `a1`/`a2` 操作码与 `@label` 选择） |
 | `agy-switch-cli current` | 查看当前生效账号、运行中进程状态与模型分组信息 |
 | `agy-switch-cli quota [--refresh \| <ID\|EMAIL> \| --all]` | 查看双窗口配额表；加 `--refresh` 委托官方 `agy` 刷新活跃 `cli` 槽位 |
 | `agy-switch-cli refresh [<ACTIVE_ID\|EMAIL>]` | 委托官方 `agy` 刷新当前活跃 `cli` 槽位配额并回采最新令牌 |

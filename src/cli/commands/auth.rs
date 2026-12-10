@@ -8,6 +8,9 @@ pub(super) async fn dispatch_auth(ctx: &CommandCtx<'_>, sub: &AuthCommand) -> Cl
             let transport =
                 build_network_transport(ctx.repo, ctx.cli.proxy.as_deref(), ctx.cli.json)?;
             handle_auth_login(ctx.repo, ctx.backend, &transport, args, ctx.cli.json).await?;
+            if let Some(codes) = ctx.repl_codes {
+                crate::cli::repl::lock_codes(codes).clear();
+            }
             Ok(ExitCode::Ok.as_i32())
         }
         AuthCommand::Reauthorize(args) => {
@@ -32,17 +35,24 @@ fn handle_auth_clients(ctx: &CommandCtx<'_>) -> CliResult<i32> {
             "warnings": reg.warnings(),
         }))?;
     } else {
+        let style = Style::stdout();
+        let err_style = Style::stderr();
         for c in &clients {
-            let active = if c.is_active { "*" } else { " " };
+            let active = if c.is_active {
+                style.bold_green("*")
+            } else {
+                " ".to_string()
+            };
             let kind = if c.is_builtin { "builtin" } else { "custom" };
             println!(
-                "{active} {}  {} ({kind})",
-                terminal_text(&c.key),
-                terminal_text(&c.label)
+                "{active} {}  {} {}",
+                style.bold_cyan(&terminal_text(&c.key)),
+                terminal_text(&c.label),
+                style.dim(&format!("({kind})"))
             );
         }
         for w in reg.warnings() {
-            eprintln!("warning: {}", terminal_text(w));
+            eprintln!("{} {}", err_style.bold_yellow("warning:"), terminal_text(w));
         }
     }
     Ok(ExitCode::Ok.as_i32())
@@ -57,7 +67,11 @@ async fn handle_auth_pending(ctx: &CommandCtx<'_>, args: &AuthPendingArgs) -> Cl
         if cli.json {
             print_json(&serde_json::json!({ "purged_count": removed }))?;
         } else {
-            println!("Purged {removed} staged pending_auth record(s).");
+            let style = Style::stdout();
+            println!(
+                "{} {removed} staged pending_auth record(s).",
+                style.bold_green("Purged")
+            );
         }
         return Ok(ExitCode::Ok.as_i32());
     }
@@ -96,13 +110,24 @@ async fn handle_auth_pending(ctx: &CommandCtx<'_>, args: &AuthPendingArgs) -> Cl
                 "failures": fail_json,
             }))?;
         } else {
+            let style = Style::stdout();
+            let err_style = Style::stderr();
+            let failed_str = if report.failures.is_empty() {
+                "0 failed".to_string()
+            } else {
+                style.bold_red(&format!("{} failed", report.failures.len()))
+            };
             println!(
-                "Resumed {} pending auth record(s) ({} failed).",
-                views.len(),
-                report.failures.len()
+                "{} {} pending auth record(s) ({failed_str}).",
+                style.bold_green("Resumed"),
+                views.len()
             );
             for (pid, msg) in &report.failures {
-                eprintln!("  {}: {}", terminal_text(pid), terminal_text(msg));
+                eprintln!(
+                    "  {}: {}",
+                    err_style.bold_red(&terminal_text(pid)),
+                    terminal_text(msg)
+                );
             }
         }
         if !report.failures.is_empty() {
@@ -133,14 +158,18 @@ async fn handle_auth_pending(ctx: &CommandCtx<'_>, args: &AuthPendingArgs) -> Cl
             "pending_auth": items,
         }))?;
     } else if items.is_empty() {
-        println!("No pending_auth records.");
+        println!("{}", Style::stdout().dim("No pending_auth records."));
     } else {
+        let style = Style::stdout();
         for r in &records {
             println!(
-                "{}  flow={:?}  created_at={}",
-                terminal_text(&r.id),
-                r.flow,
-                format_unix_local_minute(r.created_at)
+                "{}  {}  {}",
+                style.bold_cyan(&terminal_text(&r.id)),
+                style.yellow(&format!("flow={:?}", r.flow)),
+                style.dim(&format!(
+                    "created_at={}",
+                    format_unix_local_minute(r.created_at)
+                ))
             );
         }
     }
@@ -179,11 +208,15 @@ async fn handle_auth_login(
     if json_mode {
         print_json(&serde_json::json!({ "created": created, "account": dto }))?;
     } else {
+        let style = Style::stdout();
         println!(
-            "Authorized account {} ({}) via client '{}'.",
-            terminal_text(&dto.id),
-            terminal_text(&dto.email),
-            terminal_text(dto.oauth_client_key.as_deref().unwrap_or("default"))
+            "{} account {} ({}) via client '{}'.",
+            style.bold_green("Authorized"),
+            style.dim(&terminal_text(&dto.id)),
+            style.bold_cyan(&terminal_text(&dto.email)),
+            style.cyan(&terminal_text(
+                dto.oauth_client_key.as_deref().unwrap_or("default")
+            ))
         );
     }
     Ok(())
@@ -226,10 +259,12 @@ async fn handle_auth_reauthorize(
     if json_mode {
         print_json(&serde_json::json!({ "account": dto }))?;
     } else {
+        let style = Style::stdout();
         println!(
-            "Reauthorized account {} ({}).",
-            terminal_text(&dto.id),
-            terminal_text(&dto.email)
+            "{} account {} ({}).",
+            style.bold_green("Reauthorized"),
+            style.dim(&terminal_text(&dto.id)),
+            style.bold_cyan(&terminal_text(&dto.email))
         );
     }
     Ok(())

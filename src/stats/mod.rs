@@ -14,7 +14,8 @@ use crate::error::{CliError, CliResult};
 use crate::paths::HeadlessPaths;
 use crate::store::fs_atomic::map_io_error;
 use crate::terminal::{
-    detect_stdout_terminal_cols, pad_right_display_width, terminal_text, truncate_display_width,
+    detect_stdout_terminal_cols, pad_right_display_width, terminal_text,
+    truncate_ansi_display_width, truncate_display_width, Style,
 };
 pub use aggregate::{collect_token_stats_at, collect_token_stats_list_at};
 pub use render::{format_compact_tokens, format_u64_commas};

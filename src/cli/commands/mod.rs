@@ -73,6 +73,7 @@ pub(super) struct CommandCtx<'a> {
     pub(super) backend: &'a dyn CredentialBackend,
     pub(super) explicit_file_backend: bool,
     pub(super) now_unix: i64,
+    pub(super) repl_codes: Option<&'a crate::cli::repl::SharedAccountCodes>,
 }
 
 fn command_uses_backend(cmd: &Commands) -> bool {
@@ -84,7 +85,7 @@ fn command_uses_backend(cmd: &Commands) -> bool {
         }
         Commands::Accounts(AccountsCommand::Export(_)) => false,
         Commands::Quota(args) => args.refresh,
-        Commands::Stats(_) => false,
+        Commands::Stats(_) | Commands::Repl => false,
         _ => true,
     }
 }
@@ -105,111 +106,129 @@ fn command_directly_uses_slot(cmd: &Commands) -> bool {
 }
 
 pub async fn dispatch(cli: Cli) -> CliResult<i32> {
-    let base_paths = HeadlessPaths::resolve(cli.data_dir.as_deref())?;
-    if cli.backend.is_some() || std::env::var_os("AGY_SWITCH_CLI_BACKEND").is_some() {
-        validate_backend_choice(cli.backend.as_deref(), None)?;
-    }
-    if cli.slot.is_some() || std::env::var_os("AGY_SWITCH_CLI_SLOT").is_some() {
-        validate_slot_choice_syntax(cli.slot.as_deref(), None)?;
-    }
-    let base_repo = StoreRepository::new(base_paths.clone());
+    dispatch_with_repl_codes(cli, None).await
+}
 
-    let (cfg_backend, cfg_slot) = if matches!(cli.command, Commands::Status) {
-        let cfg = base_repo.read_config().ok();
-        (
-            cfg.as_ref().and_then(|c| c.backend.clone()),
-            cfg.as_ref().and_then(|c| c.slot.clone()),
-        )
-    } else if matches!(cli.command, Commands::Stats(_)) {
-        match base_repo.read_config() {
-            Ok(cfg) => (cfg.backend, cfg.slot),
-            Err(e) if e.message.contains("Unsupported `backend` setting") => {
-                return Err(CliError::data(
+pub(crate) fn dispatch_with_repl_codes<'a>(
+    cli: Cli,
+    repl_codes: Option<&'a crate::cli::repl::SharedAccountCodes>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = CliResult<i32>> + 'a>> {
+    Box::pin(async move {
+        if cli.backend.is_some() || std::env::var_os("AGY_SWITCH_CLI_BACKEND").is_some() {
+            validate_backend_choice(cli.backend.as_deref(), None)?;
+        }
+        if cli.slot.is_some() || std::env::var_os("AGY_SWITCH_CLI_SLOT").is_some() {
+            validate_slot_choice_syntax(cli.slot.as_deref(), None)?;
+        }
+        if matches!(cli.command, Commands::Repl) {
+            return crate::cli::repl::run_repl(&cli).await;
+        }
+        let base_paths = HeadlessPaths::resolve(cli.data_dir.as_deref())?;
+        let base_repo = StoreRepository::new(base_paths.clone());
+
+        let (cfg_backend, cfg_slot) = if matches!(cli.command, Commands::Status) {
+            let cfg = base_repo.read_config().ok();
+            (
+                cfg.as_ref().and_then(|c| c.backend.clone()),
+                cfg.as_ref().and_then(|c| c.slot.clone()),
+            )
+        } else if matches!(cli.command, Commands::Stats(_)) {
+            match base_repo.read_config() {
+                Ok(cfg) => (cfg.backend, cfg.slot),
+                Err(e) if e.message.contains("Unsupported `backend` setting") => {
+                    return Err(CliError::data(
                     "Unsupported `backend` setting in `config.json`. Supported values: `auto`, `dual`, `file`, `keyring`.",
                 ));
+                }
+                Err(e) if e.message.contains("Unsupported `slot` setting") => {
+                    return Err(CliError::data(
+            "Unsupported `slot` setting in `config.json`. Supported values: `auto`, `cli`, `app`.",
+          ));
+                }
+                Err(_) => (None, None),
             }
-            Err(e) if e.message.contains("Unsupported `slot` setting") => {
-                return Err(CliError::data(
-                    "Unsupported `slot` setting in `config.json`. Supported values: `auto`, `cli`, `app`.",
-                ));
-            }
-            Err(_) => (None, None),
-        }
-    } else {
-        let cfg = base_repo.read_config()?;
-        (cfg.backend, cfg.slot)
-    };
+        } else {
+            let cfg = base_repo.read_config()?;
+            (cfg.backend, cfg.slot)
+        };
 
-    let slot_choice = validate_slot_choice_syntax(cli.slot.as_deref(), cfg_slot.as_deref())?;
-    let slot_kind = match slot_choice {
-        SlotChoice::Cli => SlotKind::Cli,
-        SlotChoice::App => SlotKind::App,
-        SlotChoice::Auto => {
-            if command_directly_uses_slot(&cli.command)
-                || (command_uses_backend(&cli.command)
-                    && (fs::symlink_metadata(base_paths.switch_journal_file_for(SlotKind::Cli))
+        let slot_choice = validate_slot_choice_syntax(cli.slot.as_deref(), cfg_slot.as_deref())?;
+        let slot_kind = match slot_choice {
+            SlotChoice::Cli => SlotKind::Cli,
+            SlotChoice::App => SlotKind::App,
+            SlotChoice::Auto => {
+                if command_directly_uses_slot(&cli.command)
+                    || (command_uses_backend(&cli.command)
+                        && (fs::symlink_metadata(
+                            base_paths.switch_journal_file_for(SlotKind::Cli),
+                        )
                         .is_ok()
-                        || fs::symlink_metadata(base_paths.switch_journal_file_for(SlotKind::App))
+                            || fs::symlink_metadata(
+                                base_paths.switch_journal_file_for(SlotKind::App),
+                            )
                             .is_ok()))
-            {
-                resolve_slot_kind_for_home(
-                    &base_paths.home_dir,
-                    SlotChoice::Auto,
-                    resolve_agy_executable().is_some(),
-                )?
-            } else {
-                SlotKind::Cli
+                {
+                    resolve_slot_kind_for_home(
+                        &base_paths.home_dir,
+                        SlotChoice::Auto,
+                        resolve_agy_executable().is_some(),
+                    )?
+                } else {
+                    SlotKind::Cli
+                }
             }
-        }
-    };
-    let paths = base_paths.with_slot_kind(slot_kind);
-    let repo = StoreRepository::new(paths.clone());
+        };
+        let paths = base_paths.with_slot_kind(slot_kind);
+        let repo = StoreRepository::new(paths.clone());
 
-    let backend_choice = validate_backend_choice(cli.backend.as_deref(), cfg_backend.as_deref())?;
-    let explicit_file_backend =
-        command_uses_backend(&cli.command) && backend_choice == BackendChoice::File;
-    let backend_box: Box<dyn CredentialBackend> = if matches!(cli.command, Commands::Status)
-        || command_uses_backend(&cli.command)
-    {
-        resolve_credential_backend_for_slot(
-            cli.backend.as_deref(),
-            cfg_backend.as_deref(),
-            paths.slot_kind,
-        )?
-    } else {
-        if paths.slot_kind.is_app()
-            && matches!(backend_choice, BackendChoice::Dual | BackendChoice::Keyring)
+        let backend_choice =
+            validate_backend_choice(cli.backend.as_deref(), cfg_backend.as_deref())?;
+        let explicit_file_backend =
+            command_uses_backend(&cli.command) && backend_choice == BackendChoice::File;
+        let backend_box: Box<dyn CredentialBackend> = if matches!(cli.command, Commands::Status)
+            || command_uses_backend(&cli.command)
         {
-            return Err(CliError::usage(
+            resolve_credential_backend_for_slot(
+                cli.backend.as_deref(),
+                cfg_backend.as_deref(),
+                paths.slot_kind,
+            )?
+        } else {
+            if paths.slot_kind.is_app()
+                && matches!(backend_choice, BackendChoice::Dual | BackendChoice::Keyring)
+            {
+                return Err(CliError::usage(
                     "Credential slot `app` (`~/.gemini/jetski-standalone-oauth-token`) is file-backed and does not use Linux Secret Service keyring. Pass `--backend auto` or `--backend file`.",
                 ));
-        }
-        Box::new(FileSessionBackend)
-    };
-    let backend: &dyn CredentialBackend = backend_box.as_ref();
-    let now_unix = crate::domain::clock::current_unix_seconds();
+            }
+            Box::new(FileSessionBackend)
+        };
+        let backend: &dyn CredentialBackend = backend_box.as_ref();
+        let now_unix = crate::domain::clock::current_unix_seconds();
 
-    let ctx = CommandCtx {
-        cli: &cli,
-        paths: &paths,
-        repo: &repo,
-        backend,
-        explicit_file_backend,
-        now_unix,
-    };
-    match &cli.command {
-        Commands::Status => {
-            diagnostics::handle_status(&repo, backend, cli.json).await?;
-            Ok(ExitCode::Ok.as_i32())
+        let ctx = CommandCtx {
+            cli: &cli,
+            paths: &paths,
+            repo: &repo,
+            backend,
+            explicit_file_backend,
+            now_unix,
+            repl_codes,
+        };
+        match &cli.command {
+            Commands::Status => {
+                diagnostics::handle_status(&repo, backend, cli.json).await?;
+                Ok(ExitCode::Ok.as_i32())
+            }
+            Commands::Auth(sub) => auth::dispatch_auth(&ctx, sub).await,
+            Commands::Accounts(sub) => accounts::dispatch_accounts(&ctx, sub).await,
+            Commands::Current => {
+                diagnostics::handle_current(&repo, backend, cli.json, now_unix)?;
+                Ok(ExitCode::Ok.as_i32())
+            }
+            cmd => ops::dispatch_ops(&ctx, cmd).await,
         }
-        Commands::Auth(sub) => auth::dispatch_auth(&ctx, sub).await,
-        Commands::Accounts(sub) => accounts::dispatch_accounts(&ctx, sub).await,
-        Commands::Current => {
-            diagnostics::handle_current(&repo, backend, cli.json, now_unix)?;
-            Ok(ExitCode::Ok.as_i32())
-        }
-        cmd => ops::dispatch_ops(&ctx, cmd).await,
-    }
+    })
 }
 
 pub(super) fn build_network_transport(
@@ -221,8 +240,9 @@ pub(super) fn build_network_transport(
     let (proxy_mode, warnings) =
         ProxyMode::resolve_with_config_and_warnings(cli_proxy, Some(&cfg.network))?;
     if !json_mode {
+        let err_style = Style::stderr();
         for w in &warnings {
-            eprintln!("warning: {}", terminal_text(w));
+            eprintln!("{} {}", err_style.bold_yellow("warning:"), terminal_text(w));
         }
     }
     ReqwestTransport::build(proxy_mode)

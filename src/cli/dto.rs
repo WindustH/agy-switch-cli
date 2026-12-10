@@ -7,7 +7,7 @@ use crate::domain::quota::{
 };
 use serde::Serialize;
 
-pub use crate::terminal::{detect_stdout_terminal_cols, terminal_text};
+pub use crate::terminal::{detect_stdout_terminal_cols, strip_ansi_codes, terminal_text, Style};
 pub(crate) use crate::terminal::{pad_right_display_width, terminal_display_width};
 
 #[derive(Debug, Clone, Serialize)]
@@ -131,22 +131,79 @@ pub struct BucketViewDto {
 }
 
 pub fn format_quota_eval_human(eval: &QuotaEval, monitored_model: &str) -> String {
+    format_quota_eval_human_styled(eval, monitored_model, Style::PLAIN)
+}
+
+pub fn format_quota_eval_human_styled(
+    eval: &QuotaEval,
+    monitored_model: &str,
+    style: Style,
+) -> String {
     let safe_model = terminal_text(monitored_model);
     match eval {
         QuotaEval::Known {
             remaining_percentage,
-        } => format!("known ({remaining_percentage:.1}% effective on {safe_model})"),
+        } => format!(
+            "{} ({remaining_percentage:.1}% effective on {safe_model})",
+            style.bold_green("known")
+        ),
         QuotaEval::Unknown { reason } => {
-            format!("unknown ({}, model={safe_model})", terminal_text(reason))
+            format!(
+                "{} ({}, model={safe_model})",
+                style.bold_yellow("unknown"),
+                terminal_text(reason)
+            )
         }
         QuotaEval::Stale { reason } => {
-            format!("stale ({}, model={safe_model})", terminal_text(reason))
+            format!(
+                "{} ({}, model={safe_model})",
+                style.bold_yellow("stale"),
+                terminal_text(reason)
+            )
         }
         QuotaEval::Unavailable { reason } => {
             format!(
-                "unavailable ({}, model={safe_model})",
+                "{} ({}, model={safe_model})",
+                style.bold_red("unavailable"),
                 terminal_text(reason)
             )
+        }
+    }
+}
+
+fn format_bar_and_pct_styled(pct: Option<i32>, blocks: usize, style: Style) -> String {
+    let width = blocks.max(1);
+    match pct {
+        Some(p) => {
+            let clamped = p.clamp(0, 100);
+            let mut filled = (((clamped as usize) * width + 50) / 100).min(width);
+            if clamped > 0 && filled == 0 {
+                filled = 1;
+            }
+            let empty = width.saturating_sub(filled);
+            let filled_str = "█".repeat(filled);
+            let empty_str = "░".repeat(empty);
+            let pct_str = format!("{clamped:>3}%");
+            if !style.enabled() {
+                return format!("[{filled_str}{empty_str}] {pct_str}");
+            }
+            let (styled_filled, styled_pct) = if clamped >= 50 {
+                (style.green(&filled_str), style.bold_green(&pct_str))
+            } else if clamped >= 20 {
+                (style.yellow(&filled_str), style.bold_yellow(&pct_str))
+            } else {
+                (style.red(&filled_str), style.bold_red(&pct_str))
+            };
+            format!(
+                "{}{styled_filled}{}{} {styled_pct}",
+                style.dim("["),
+                style.dim(&empty_str),
+                style.dim("]")
+            )
+        }
+        None => {
+            let plain = format!("[{}]    —", "·".repeat(width));
+            style.dim(&plain)
         }
     }
 }
@@ -172,30 +229,52 @@ impl QuotaViewDto {
         eval_ctx: Option<(&QuotaEval, &str)>,
         now_unix: i64,
     ) -> String {
-        let age_str = format_relative_age(self.last_updated, now_unix);
+        self.human_multiline_styled_at(email, eval_ctx, now_unix, Style::PLAIN)
+    }
 
-        let mut lines = vec![format!("Account : {}", terminal_text(email))];
+    pub fn human_multiline_styled_at(
+        &self,
+        email: &str,
+        eval_ctx: Option<(&QuotaEval, &str)>,
+        now_unix: i64,
+        style: Style,
+    ) -> String {
+        let age_str = format_relative_age(self.last_updated, now_unix);
+        let safe_email = terminal_text(email);
+
+        let mut lines = vec![format!(
+            "{} {}",
+            style.bold_blue("Account :"),
+            style.bold_cyan(&safe_email)
+        )];
         if let Some((eval, monitored_model)) = eval_ctx {
             let refresh_hint = if matches!(eval, QuotaEval::Stale { .. }) {
-                " — add --refresh to refresh"
+                format!(" {}", style.bold_yellow("— add --refresh to refresh"))
             } else {
-                ""
+                String::new()
             };
+            let meta = format!("· updated {age_str} (source: {:?})", self.source_env);
             lines.push(format!(
-                "Status  : {} · updated {} (source: {:?}){}",
-                format_quota_eval_human(eval, monitored_model),
-                age_str,
-                self.source_env,
+                "{} {} {}{}",
+                style.bold_blue("Status  :"),
+                format_quota_eval_human_styled(eval, monitored_model, style),
+                style.dim(&meta),
                 refresh_hint
             ));
         } else {
             lines.push(format!(
-                "Updated : {} (source: {:?})",
-                age_str, self.source_env
+                "{} {} {}",
+                style.bold_blue("Updated :"),
+                age_str,
+                style.dim(&format!("(source: {:?})", self.source_env))
             ));
         }
         if self.is_forbidden {
-            lines.push("Notice  : Quota access is forbidden (HTTP 403).".into());
+            lines.push(format!(
+                "{} {}",
+                style.bold_red("Notice  :"),
+                style.bold_red("Quota access is forbidden (HTTP 403).")
+            ));
         }
 
         struct PoolRow {
@@ -248,7 +327,7 @@ impl QuotaViewDto {
             let bar_blocks = 10usize
                 .saturating_sub(max_paren_w.saturating_sub(7))
                 .clamp(6, 10);
-            let formatted_resets: Vec<String> = rows
+            let formatted_resets_plain: Vec<String> = rows
                 .iter()
                 .map(|r| match r.reset_paren.as_deref() {
                     Some(paren) => {
@@ -272,7 +351,7 @@ impl QuotaViewDto {
                 .unwrap_or(6)
                 .max("Window".len());
             let bar_w = bar_blocks + 7; // `[` + bar_blocks + `]` + ` ` + `100%`
-            let reset_w = formatted_resets
+            let reset_w = formatted_resets_plain
                 .iter()
                 .map(|s| terminal_display_width(s))
                 .max()
@@ -282,27 +361,44 @@ impl QuotaViewDto {
 
             lines.push(String::new());
             lines.push(format!(
-                "  {}  {}  {}  Resets (Local)",
-                pad_right_display_width("Pool", pool_w),
-                pad_right_display_width("Window", win_w),
-                pad_right_display_width("Remaining", bar_w),
+                "  {}  {}  {}  {}",
+                style.bold_blue(&pad_right_display_width("Pool", pool_w)),
+                style.bold_blue(&pad_right_display_width("Window", win_w)),
+                style.bold_blue(&pad_right_display_width("Remaining", bar_w)),
+                style.bold_blue("Resets (Local)"),
             ));
-            lines.push(format!("  {}", "─".repeat(divider_len)));
-            for (r, reset_col) in rows.iter().zip(formatted_resets.iter()) {
-                let bar_col = format_bar_and_pct_with_blocks(r.pct, bar_blocks);
+            lines.push(format!("  {}", style.dim(&"─".repeat(divider_len))));
+            for r in &rows {
+                let bar_col = format_bar_and_pct_styled(r.pct, bar_blocks, style);
+                let pool_padded = pad_right_display_width(&r.pool_col, pool_w);
+                let pool_styled = if r.pool_col.is_empty() {
+                    pool_padded
+                } else {
+                    style.bold_cyan(&pool_padded)
+                };
+                let win_padded = pad_right_display_width(&r.win_col, win_w);
+                let reset_styled = match r.reset_paren.as_deref() {
+                    Some(paren) => {
+                        let pad = max_paren_w.saturating_sub(terminal_display_width(paren));
+                        let paren_styled = if paren == "(expired)" {
+                            style.yellow(paren)
+                        } else {
+                            style.dim(paren)
+                        };
+                        format!("{} {}{paren_styled}", r.reset_dt, " ".repeat(pad))
+                    }
+                    None if r.reset_dt == "—" => style.dim(&r.reset_dt),
+                    None => r.reset_dt.clone(),
+                };
                 lines.push(format!(
-                    "  {}  {}  {}  {}",
-                    pad_right_display_width(&r.pool_col, pool_w),
-                    pad_right_display_width(&r.win_col, win_w),
-                    bar_col,
-                    reset_col
+                    "  {pool_styled}  {}  {bar_col}  {reset_styled}",
+                    style.dim(&win_padded),
                 ));
             }
         } else if !self.is_forbidden {
-            lines.push(
-                "  No pool quota observations recorded (run `agy-switch-cli quota --refresh` to refresh)."
-                    .into(),
-            );
+            lines.push(style.dim(
+        "  No pool quota observations recorded (run `agy-switch-cli quota --refresh` to refresh).",
+      ));
         }
 
         lines.join("\n")
@@ -365,25 +461,9 @@ pub(crate) fn format_window_label(window: &str, bucket_id: &str) -> String {
     }
 }
 
+#[cfg(feature = "tui")]
 pub(crate) fn format_bar_and_pct_with_blocks(pct: Option<i32>, blocks: usize) -> String {
-    let width = blocks.max(1);
-    match pct {
-        Some(p) => {
-            let clamped = p.clamp(0, 100);
-            let mut filled = (((clamped as usize) * width + 50) / 100).min(width);
-            if clamped > 0 && filled == 0 {
-                filled = 1;
-            }
-            let empty = width.saturating_sub(filled);
-            format!(
-                "[{}{}] {:>3}%",
-                "█".repeat(filled),
-                "░".repeat(empty),
-                clamped
-            )
-        }
-        None => format!("[{}]    —", "·".repeat(width)),
-    }
+    format_bar_and_pct_styled(pct, blocks, Style::PLAIN)
 }
 
 pub(crate) fn format_compact_reset_duration(reset_unix: i64, now_unix: i64) -> String {
@@ -677,6 +757,15 @@ pub fn format_model_groups_bullet_lines(
     label_w: usize,
     max_cols: Option<usize>,
 ) -> Vec<String> {
+    format_model_groups_bullet_lines_styled(groups, label_w, max_cols, Style::PLAIN)
+}
+
+pub fn format_model_groups_bullet_lines_styled(
+    groups: &[DisplayQuotaGroup],
+    label_w: usize,
+    max_cols: Option<usize>,
+    style: Style,
+) -> Vec<String> {
     let shared_left_w = groups
         .iter()
         .filter_map(|g| match &g.content {
@@ -693,8 +782,10 @@ pub fn format_model_groups_bullet_lines(
     let mut out = Vec::new();
     for g in groups {
         let clean_label = terminal_text(&g.label);
-        let first_prefix = format!("  {} : ", pad_right_display_width(&clean_label, label_w));
-        let prefix_w = terminal_display_width(&first_prefix);
+        let padded_label = pad_right_display_width(&clean_label, label_w);
+        let first_prefix_plain = format!("  {padded_label} : ");
+        let first_prefix = format!("  {}{} ", style.bold_cyan(&padded_label), style.dim(" :"));
+        let prefix_w = terminal_display_width(&first_prefix_plain);
         let cont_indent = " ".repeat(prefix_w);
         let body_budget = max_cols.map(|b| b.saturating_sub(prefix_w).max(1));
 
@@ -723,17 +814,20 @@ pub fn format_model_groups_bullet_lines(
                     None
                 };
 
+                let dot = style.dim("·");
                 let rows: Vec<String> = if let Some(col_w) = two_col_w {
                     items
                         .chunks(2)
                         .map(|pair| match pair {
-                            [l, r] => format!("· {}  · {r}", pad_right_display_width(l, col_w)),
-                            [l] => format!("· {l}"),
+                            [l, r] => {
+                                format!("{dot} {}  {dot} {r}", pad_right_display_width(l, col_w))
+                            }
+                            [l] => format!("{dot} {l}"),
                             _ => String::new(),
                         })
                         .collect()
                 } else {
-                    items.iter().map(|item| format!("· {item}")).collect()
+                    items.iter().map(|item| format!("{dot} {item}")).collect()
                 };
                 for (r_idx, row) in rows.into_iter().enumerate() {
                     let prefix = if r_idx == 0 {
@@ -795,8 +889,22 @@ pub fn format_supported_models_or_display_groups_human(
     display_groups: &[DisplayQuotaGroup],
     max_cols: Option<usize>,
 ) -> Vec<String> {
+    format_supported_models_or_display_groups_human_styled(
+        models,
+        display_groups,
+        max_cols,
+        Style::PLAIN,
+    )
+}
+
+pub fn format_supported_models_or_display_groups_human_styled(
+    models: Option<&[String]>,
+    display_groups: &[DisplayQuotaGroup],
+    max_cols: Option<usize>,
+    style: Style,
+) -> Vec<String> {
     if models.is_some_and(|list| !list.is_empty()) {
-        return format_supported_models_human_with_width(models, max_cols);
+        return format_supported_models_human_with_width_styled(models, max_cols, style);
     }
     if !display_groups.is_empty() {
         let max_name_w = display_groups
@@ -806,17 +914,20 @@ pub fn format_supported_models_or_display_groups_human(
             .unwrap_or(0)
             .max(14);
         let mut out = vec![format!(
-            "Model groups     : {} group(s) (from official agy /usage)",
-            display_groups.len()
+            "{} {} group(s) {}",
+            style.bold_blue("Model groups     :"),
+            style.bold(&display_groups.len().to_string()),
+            style.dim("(from official agy /usage)")
         )];
-        out.extend(format_model_groups_bullet_lines(
+        out.extend(format_model_groups_bullet_lines_styled(
             display_groups,
             max_name_w,
             max_cols,
+            style,
         ));
         return out;
     }
-    format_supported_models_human_with_width(models, max_cols)
+    format_supported_models_human_with_width_styled(models, max_cols, style)
 }
 
 /// Render cached supported models grouped by family (`Gemini`, `Claude/GPT`, `Other`) using
@@ -825,40 +936,62 @@ pub fn format_supported_models_human_with_width(
     models: Option<&[String]>,
     max_cols: Option<usize>,
 ) -> Vec<String> {
+    format_supported_models_human_with_width_styled(models, max_cols, Style::PLAIN)
+}
+
+pub fn format_supported_models_human_with_width_styled(
+    models: Option<&[String]>,
+    max_cols: Option<usize>,
+    style: Style,
+) -> Vec<String> {
     let Some(list) = models else {
-        return vec![
-            "Supported models : unknown (run `agy-switch-cli quota --refresh` to fetch catalog)"
-                .into(),
-        ];
+        return vec![format!(
+            "{} {}",
+            style.bold_blue("Supported models :"),
+            style.dim("unknown (run `agy-switch-cli quota --refresh` to fetch catalog)")
+        )];
     };
     if list.is_empty() {
-        return vec!["Supported models : none reported".into()];
+        return vec![format!(
+            "{} {}",
+            style.bold_blue("Supported models :"),
+            style.dim("none reported")
+        )];
     }
 
     let family_groups = group_supported_models_by_family(list);
     let mut out = vec![format!(
-        "Supported models : {} available (cached)",
-        list.len()
+        "{} {} available {}",
+        style.bold_blue("Supported models :"),
+        style.bold(&list.len().to_string()),
+        style.dim("(cached)")
     )];
-    out.extend(format_model_groups_bullet_lines(
+    out.extend(format_model_groups_bullet_lines_styled(
         &family_groups,
         14,
         max_cols,
+        style,
     ));
     out
 }
 
 pub fn format_session_identity_human(id: &SessionIdentity) -> String {
+    format_session_identity_human_styled(id, Style::PLAIN)
+}
+
+pub fn format_session_identity_human_styled(id: &SessionIdentity, style: Style) -> String {
     match id {
         SessionIdentity::Matched { email, expiry, .. } => format!(
-            "matched ({}, expires {})",
-            terminal_text(email),
-            format_rfc3339_local_minute(expiry)
+            "{} ({}, {})",
+            style.bold_green("matched"),
+            style.cyan(&terminal_text(email)),
+            style.dim(&format!("expires {}", format_rfc3339_local_minute(expiry)))
         ),
         SessionIdentity::DriftedKnown { email, expiry, .. } => format!(
-            "drifted_known ({}, expires {})",
-            terminal_text(email),
-            format_rfc3339_local_minute(expiry)
+            "{} ({}, {})",
+            style.bold_yellow("drifted_known"),
+            style.cyan(&terminal_text(email)),
+            style.dim(&format!("expires {}", format_rfc3339_local_minute(expiry)))
         ),
         SessionIdentity::DriftedExternal { email_hint, expiry } => {
             let hint = email_hint
@@ -869,40 +1002,73 @@ pub fn format_session_identity_human(id: &SessionIdentity) -> String {
                 .as_deref()
                 .map(format_rfc3339_local_minute)
                 .unwrap_or_else(|| "?".into());
-            format!("drifted_external ({hint}, expires {exp})")
+            format!(
+                "{} ({}, {})",
+                style.bold_yellow("drifted_external"),
+                style.yellow(&hint),
+                style.dim(&format!("expires {exp}"))
+            )
         }
-        SessionIdentity::Uninitialized => "uninitialized".into(),
-        SessionIdentity::Corrupt { detail } => format!("corrupt ({})", terminal_text(detail)),
-        SessionIdentity::Unverified { detail } => format!("unverified ({})", terminal_text(detail)),
+        SessionIdentity::Uninitialized => style.dim("uninitialized"),
+        SessionIdentity::Corrupt { detail } => {
+            format!("{} ({})", style.bold_red("corrupt"), terminal_text(detail))
+        }
+        SessionIdentity::Unverified { detail } => format!(
+            "{} ({})",
+            style.bold_yellow("unverified"),
+            terminal_text(detail)
+        ),
     }
 }
 
 pub fn format_runtime_state_human(rt: &RuntimeState) -> String {
+    format_runtime_state_human_styled(rt, Style::PLAIN)
+}
+
+pub fn format_runtime_state_human_styled(rt: &RuntimeState, style: Style) -> String {
     match rt {
-        RuntimeState::Idle => "idle".into(),
+        RuntimeState::Idle => style.green("idle"),
         RuntimeState::ManagedRunning {
             count,
             account_ids,
             pids,
         } => {
             let safe_ids: Vec<String> = account_ids.iter().map(|s| terminal_text(s)).collect();
-            format!("managed_running (count={count}, accounts={safe_ids:?}, pids={pids:?})")
+            format!(
+                "{} {}",
+                style.bold_cyan("managed_running"),
+                style.dim(&format!(
+                    "(count={count}, accounts={safe_ids:?}, pids={pids:?})"
+                ))
+            )
         }
         RuntimeState::UnmanagedRunning {
             pids,
             managed_account_ids,
         } => {
             if managed_account_ids.is_empty() {
-                format!("unmanaged_running (pids={pids:?})")
+                format!(
+                    "{} {}",
+                    style.bold_yellow("unmanaged_running"),
+                    style.dim(&format!("(pids={pids:?})"))
+                )
             } else {
                 let safe_ids: Vec<String> = managed_account_ids
                     .iter()
                     .map(|s| terminal_text(s))
                     .collect();
-                format!("unmanaged_running (pids={pids:?}, managed_accounts={safe_ids:?})")
+                format!(
+                    "{} {}",
+                    style.bold_yellow("unmanaged_running"),
+                    style.dim(&format!("(pids={pids:?}, managed_accounts={safe_ids:?})"))
+                )
             }
         }
-        RuntimeState::Unverified { detail } => format!("unverified ({})", terminal_text(detail)),
+        RuntimeState::Unverified { detail } => format!(
+            "{} ({})",
+            style.bold_yellow("unverified"),
+            terminal_text(detail)
+        ),
     }
 }
 
@@ -915,28 +1081,25 @@ mod tests {
         let now = 1_794_829_000i64;
         let mut obs = QuotaObservation::new(now - 120, QuotaSourceEnv::Daily);
         obs.quota_groups = Some(vec![
-            QuotaGroup {
-                display_name: "Gemini Models".into(),
-                description: Some(
-                    "Models within this group: Gemini 4 Hydrogen, Gemini 3.8 Flash".into(),
-                ),
-                buckets: vec![
-                    mk_bucket("gemini-5h", "5h", 1.0, "2026-11-16T16:34:28Z"),
-                    mk_bucket("gemini-weekly", "weekly", 0.72, "2026-11-23T11:34:28Z"),
-                ],
-            },
-            QuotaGroup {
-                display_name: "Claude and GPT models".into(),
-                description: Some(
-                    "  models WITHIN this GROUP:  Claude Sonnet 4.6, Claude Opus 4.6, GPT-OSS 120B "
-                        .into(),
-                ),
-                buckets: vec![
-                    mk_bucket("3p-weekly", "weekly", 0.37, "2026-11-21T13:22:36Z"),
-                    mk_bucket("3p-5h", "5h", 1.0, "2026-11-16T16:34:28Z"),
-                ],
-            },
-        ]);
+      QuotaGroup {
+        display_name: "Gemini Models".into(),
+        description: Some("Models within this group: Gemini 4 Hydrogen, Gemini 3.8 Flash".into()),
+        buckets: vec![
+          mk_bucket("gemini-5h", "5h", 1.0, "2026-11-16T16:34:28Z"),
+          mk_bucket("gemini-weekly", "weekly", 0.72, "2026-11-23T11:34:28Z"),
+        ],
+      },
+      QuotaGroup {
+        display_name: "Claude and GPT models".into(),
+        description: Some(
+          "  models WITHIN this GROUP:  Claude Sonnet 4.6, Claude Opus 4.6, GPT-OSS 120B ".into(),
+        ),
+        buckets: vec![
+          mk_bucket("3p-weekly", "weekly", 0.37, "2026-11-21T13:22:36Z"),
+          mk_bucket("3p-5h", "5h", 1.0, "2026-11-16T16:34:28Z"),
+        ],
+      },
+    ]);
         obs.models.push(ModelQuota {
             name: "gemini-3.8-flash-high".into(),
             percentage: 72,
@@ -1224,5 +1387,19 @@ mod tests {
         assert_eq!(terminal_display_width(table_lines[1]), 65);
         assert!(rendered.contains("(expired)"));
         assert!(rendered.contains("100%  —"));
+
+        let styled = QuotaViewDto::from_observation(&pro_obs).human_multiline_styled_at(
+            "bob@example.com",
+            Some((
+                &QuotaEval::Known {
+                    remaining_percentage: 75.0,
+                },
+                "all",
+            )),
+            now,
+            Style::COLOR,
+        );
+        assert!(styled.contains('\x1b'));
+        assert_eq!(strip_ansi_codes(&styled), rendered);
     }
 }

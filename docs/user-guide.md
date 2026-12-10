@@ -24,6 +24,7 @@
    - [4.6 指定凭据与后端启动包装器：`run`](#46-指定凭据与后端启动包装器run)
    - [4.7 SSH 交互式终端看板：`tui`（全键盘可视化操作）](#47-ssh-交互式终端看板tui全键盘可视化操作)
    - [4.8 本地 Token 用量统计与请求明细：`stats summary` / `stats list`](#48-本地-token-用量统计与请求明细stats-summary--stats-list)
+   - [4.9 交互式短命令模式：`repl` 与终端高亮](#49-交互式短命令模式repl-与终端高亮)
 5. [标准退出码（`0..=8`）与 `--json` 脚本集成契约](#5-标准退出码08与---json-脚本集成契约)
 6. [可选配置文件（`config.json` 代理、后端、槽位与自定义 OAuth 客户端）](#6-可选配置文件configjson-代理后端槽位与自定义-oauth-客户端)
 7. [Windows WSL2 使用与排障专章（Antigravity App WSL 模式与 WSL2 `agy` CLI）](#7-windows-wsl2-使用与排障专章antigravity-app-wsl-模式与-wsl2-agy-cli)
@@ -427,7 +428,15 @@ agy-switch-cli accounts import --from-file ~/agy-backup.json [--overwrite]
   ```
 *(补充说明：如果手头只有 `refresh_token` 而不知道对应的 `email`，请使用上一小节的 `accounts add --from-file` 联网自动识别邮箱导入。)*
 
-#### （4）启用、禁用与删除账号：`enable` / `disable` / `delete`
+#### （4）修改或清除账号备注：`label`
+
+```bash
+agy-switch-cli accounts label alice@example.com "主号"     # 为已有账号设置或修改自定义标签
+agy-switch-cli accounts label alice@example.com --clear   # 清除账号的自定义标签
+# 也可使用短命令：agy-switch-cli label alice@example.com "主号"
+```
+
+#### （5）启用、禁用与删除账号：`enable` / `disable` / `delete`
 
 ```bash
 agy-switch-cli accounts disable bob@example.com    # 手动禁用（填邮箱或 ID）
@@ -775,6 +784,27 @@ Requests (newest first, showing 5)
   - **`stats summary --json` 专属字段**：输出 `summary`、`performance` 与 `models` 数组（每项含 `model`、`request_count`、`total_input_tokens`、`uncached_input_tokens`、`cached_input_tokens`、`cache_hit_ratio`、`cache_hit_percent`、`output_tokens`、`total_tokens`）。
   - **`stats list --json` 专属字段**：输出 `total_matching`、`shown_count`、`truncated` 与 `items` 数组（每项含 `timestamp`、`local_time`、`model`、`uncached_input_tokens`、`cached_input_tokens`、`total_input_tokens`、`cache_hit_ratio`、`cache_hit_percent`、`output_tokens`、`total_tokens`、`ttft_seconds`、`duration_seconds`、`output_tps`、`status`）。
   - **隐私与模型名过滤约束**：结构中不导出 `source_key`、本机路径或账号邮箱。模型名经反秘密、路径、邮箱、URL、控制字符与非 ASCII 特征过滤，自动兼容上游新模型，异常或疑似敏感文本统一回退为 `"Unknown"`。
+
+---
+
+### 4.9 交互式短命令模式：`repl` 与终端高亮
+
+`agy-switch-cli repl` 提供面向日常高频操作的轻量交互式前端（纯内存历史、不写历史文件、不执行 shell 命令），同时支持在普通终端与 REPL 中复用同一套短命令：
+
+```bash
+agy-switch-cli repl
+```
+
+- **常用短命令**：
+  - 账号：`ls`（列表）、`sw <A>`（切号）、`cur`（当前状态）、`label <A> <TEXT|--clear>`（打标/清标）、`add`、`en` / `dis`、`rm`、`mv <A> --to <N>`、`imp` / `exp`
+  - 配额与统计：`qt [A]`（配额表）、`qa`（全部缓存配额）、`qr` / `rf`（委托刷新）、`ss`（用量汇总）、`sl`（调用明细）
+  - 认证与系统：`login`、`reauth`、`pending`、`clients`、`st`（状态）、`tui`
+  - 会话：`h` / `help` / `?`（查看短命令速查，`h sw` 查看子命令帮助）、`q` / `quit` / `exit` / `Ctrl-D`（退出）
+- **REPL 快捷选择器 `<A>`**：
+  - **`a1`、`a2`…**：执行 `ls` 或 `qa` 后自动绑定当次列表的 1-based 行操作码（如 `sw a2`、`label a1 work`）；增删账号后自动失效并提示重新 `ls`，防止序号漂移误操作。
+  - **`@label`**：按已设置的自定义标签精准选择账号（如 `sw @work`、`qt @personal`，不区分大小写，重名时拒绝盲猜）。
+  - 同时始终支持完整邮箱与账号 ID。
+- **终端彩色高亮**：交互终端（TTY）下自动启用语义配色（命令、状态、进度条按余量绿/黄/红分级、标签高亮与 REPL 输入行实时语法高亮）；管道或重定向输出默认保持纯文本，支持 `NO_COLOR=1` 禁用或 `CLICOLOR_FORCE=1` 强制开启。
 
 ---
 

@@ -1,10 +1,24 @@
+use clap::builder::styling::{AnsiColor, Styles};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
+
+pub fn clap_help_styles() -> Styles {
+    Styles::styled()
+        .header(AnsiColor::Blue.on_default().bold())
+        .usage(AnsiColor::Blue.on_default().bold())
+        .literal(AnsiColor::Cyan.on_default().bold())
+        .placeholder(AnsiColor::Magenta.on_default())
+        .valid(AnsiColor::Green.on_default().bold())
+        .invalid(AnsiColor::Red.on_default().bold())
+        .error(AnsiColor::Red.on_default().bold())
+}
 
 #[derive(Debug, Parser)]
 #[command(
     name = "agy-switch-cli",
     version,
+    styles = clap_help_styles(),
+    after_help = crate::cli::shortcuts::cli_help(),
     about = "Headless multi-account manager and credential switcher for Antigravity CLI (agy)"
 )]
 pub struct Cli {
@@ -66,6 +80,9 @@ pub enum Commands {
 
     /// Optional interactive SSH terminal dashboard
     Tui,
+
+    /// Interactive REPL shell with short commands (`ls`, `sw`, `qt`, `label`, `h` help, `q` quit)
+    Repl,
 }
 
 #[derive(Debug, Subcommand)]
@@ -144,6 +161,8 @@ pub enum AccountsCommand {
     Import(AccountsImportArgs),
     /// Export accounts to a `0600` private file (requires `--include-secrets`)
     Export(AccountsExportArgs),
+    /// Set or clear a custom label for an existing account
+    Label(AccountsLabelArgs),
     /// Enable a disabled account
     Enable {
         #[arg(value_name = "ID|EMAIL")]
@@ -238,6 +257,25 @@ pub struct AccountsExportArgs {
     /// Overwrite `--output` if it already exists
     #[arg(long)]
     pub overwrite: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct AccountsLabelArgs {
+    /// Account ID or case-insensitive Email
+    #[arg(value_name = "ID|EMAIL")]
+    pub selector: String,
+
+    /// Custom label text to assign (pass `--clear` instead to remove label)
+    #[arg(
+        value_name = "TEXT",
+        required_unless_present = "clear",
+        conflicts_with = "clear"
+    )]
+    pub label: Option<String>,
+
+    /// Clear any existing custom label from the account
+    #[arg(long)]
+    pub clear: bool,
 }
 
 #[derive(Debug, Args)]
@@ -347,8 +385,8 @@ pub fn parse_cli_stats_range(raw: &str) -> Result<CliStatsRange, String> {
                 }
             }
             Err(format!(
-                "expected `today`, `yesterday`, `all`, or `<N>d` (1 <= N <= {MAX_STATS_RANGE_DAYS})"
-            ))
+        "expected `today`, `yesterday`, `all`, or `<N>d` (1 <= N <= {MAX_STATS_RANGE_DAYS})"
+      ))
         }
     }
 }
